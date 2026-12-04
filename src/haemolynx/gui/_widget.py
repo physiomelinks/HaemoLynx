@@ -13431,6 +13431,11 @@ def _post_processing_controls(
     connectivity_row.addWidget(connectivity_map_button)
     connectivity_layout.addLayout(connectivity_row)
     connectivity_layout.addWidget(connectivity_status)
+    # Export to Circulatory Autogen format (gui/ca_tools.py).
+    from haemolynx.gui.ca_tools import ca_export_controls
+
+    ca_controls = ca_export_controls(viewer, lambda path: export_connectivity(path))
+    connectivity_layout.addWidget(ca_controls)
     regenerate_graph_button = QPushButton("Regenerate graph")
     regenerate_graph_button.setObjectName("haemolynx_post_processing_regenerate_graph")
     regenerate_graph_button.setToolTip(tips["regenerate_graph"])
@@ -16231,6 +16236,7 @@ def _post_processing_controls(
         connectivity_choice=connectivity_choice,
         connectivity_map_button=connectivity_map_button,
         connectivity_status=connectivity_status,
+        ca_controls=ca_controls,
         open_connectivity_map=open_connectivity_map,
         log_box=log_box,
         status=status,
