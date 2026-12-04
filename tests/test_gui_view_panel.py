@@ -1,8 +1,10 @@
-"""Floating view dock: Z-depth, scale bar, and snapshot, display-only.
+"""The view dock: Z-depth, scale bar, and snapshot, display-only.
 
 The pipeline still reads the full volume / full graph. These controls only
 change what napari shows. The snapshot is a cosmetic canvas TIFF. The dock
-floats over the canvas so it does not steal height from the bottom run log.
+is the first of the left panel's four tabs, before Statistics and napari's
+layer list and layer controls, and scrolls so it does not steal height from the bottom run
+log.
 """
 from __future__ import annotations
 
@@ -13,12 +15,16 @@ napari = pytest.importorskip("napari")
 pytest.importorskip("magicgui")
 
 from haemolynx.gui._widget import (  # noqa: E402
+    EVEN_TAB_WIDTH_PROPERTY,
+    LAYER_CONTROLS_TITLE,
+    LAYER_LIST_TITLE,
     SCALE_BAR_POSITION,
     SNAPSHOT_NO_OUTPUT_FOLDER,
     SNAPSHOT_STEM,
+    STATISTICS_DOCK_NAME,
     VIEW_DOCK_NAME,
     _apply_layers,
-    _float_dock_over_canvas,
+    _even_out_tabs,
     _scale_bar_overlay,
     _store_z_window_cache,
     data_for_pipeline,
@@ -31,6 +37,21 @@ from haemolynx.gui.results import IMAGE, NODES, VESSEL_TUBES, VESSELS  # noqa: E
 from test_gui_results_widget import a_run  # noqa: E402
 
 pytestmark = pytest.mark.gui
+
+
+def _tubes_of_the_shown_vessels(viewer) -> int:
+    """How many tube vertices the vessels layer as it now stands should give."""
+    from haemolynx.gui import _widget as widget_mod
+    from haemolynx.gui.vessel_tubes import vessel_tube_mesh
+
+    vessels = viewer.layers[VESSELS]
+    vertices, _faces, _index = vessel_tube_mesh(
+        vessels.data,
+        vessels.features,
+        quality=widget_mod._tube_quality,
+        edge_width=vessels.edge_width,
+    )
+    return len(vertices)
 
 
 def _stack_results():
@@ -73,7 +94,7 @@ def test_selecting_the_image_layer_gives_it_a_clearer_3d_render(make_napari_view
     )
 
     viewer = make_napari_viewer()
-    panel = settings_widget(napari_viewer=viewer)
+    settings_widget(napari_viewer=viewer)
     for group in a_run():
         _apply_layers(viewer, group)
 
@@ -91,14 +112,59 @@ def test_selecting_the_image_layer_gives_it_a_clearer_3d_render(make_napari_view
         assert getattr(image_layer, key) == value
 
 
-def test_the_view_panel_floats_over_the_canvas(make_napari_viewer):
-    viewer = make_napari_viewer()
+#: The left panel's tabs, in order.
+LEFT_TABS = [VIEW_DOCK_NAME, STATISTICS_DOCK_NAME, LAYER_LIST_TITLE, LAYER_CONTROLS_TITLE]
+
+
+def _settle() -> None:
+    from qtpy.QtWidgets import QApplication
+
+    for _ in range(5):
+        QApplication.processEvents()
+
+
+def _left_tab_bar(viewer):
+    """The tab bar of the docks the view dock is tabbed with, or None."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QTabBar
+
+    bars = viewer.window._qt_window.findChildren(
+        QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly
+    )
+    for bar in bars:
+        # Qt keeps the tab bars it no longer uses, hidden, for reuse.
+        texts = [bar.tabText(i) for i in range(bar.count())]
+        if not bar.isHidden() and VIEW_DOCK_NAME in texts:
+            return bar
+    return None
+
+
+def _left_tabs(viewer):
+    """(the left panel's tab labels in order, the open one's label)."""
+    bar = _left_tab_bar(viewer)
+    if bar is None:
+        return [], None
+    texts = [bar.tabText(i) for i in range(bar.count())]
+    return texts, texts[bar.currentIndex()]
+
+
+def test_the_view_panel_is_the_first_of_four_tabs_on_the_left(make_napari_viewer):
+    """One left panel, its tabs the view, Statistics, the layer list and the
+    layer controls, with the view's open. Regression: raised as soon as it was
+    tabbed, the view lost its tab again to the last dock tabbed."""
+    from qtpy.QtCore import Qt
+
+    viewer = make_napari_viewer(show=True)
     panel = settings_widget(napari_viewer=viewer)
+    _settle()
 
     dock = panel._haemolynx_view_dock
     assert dock is not None
     assert VIEW_DOCK_NAME in dock.windowTitle()
-    assert dock.isFloating()
+    assert not dock.isFloating()
+    main_window = viewer.window._qt_window
+    assert main_window.dockWidgetArea(dock) == Qt.DockWidgetArea.LeftDockWidgetArea
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
     assert panel._haemolynx_view_panel.objectName() == "haemolynx_view_panel"
     assert panel._haemolynx_z_depth_slider.objectName() == "haemolynx_z_depth_slider"
     assert panel._haemolynx_z_depth_row.parentWidget() is panel._haemolynx_display_group
@@ -113,12 +179,15 @@ def test_the_view_panel_floats_over_the_canvas(make_napari_viewer):
     assert snapshot.parentWidget() is panel._haemolynx_view_panel
     layout = panel._haemolynx_view_panel.layout()
     assert layout.indexOf(panel._haemolynx_display_group) >= 0
-    # Display, then a sweep perturbation's sliders (hidden until one is shown),
-    # then Snapshot.
+    # Display, then the canvas lamp, then a sweep perturbation's sliders
+    # (hidden until one is shown), then Snapshot.
+    illumination = panel._haemolynx_illumination_group
+    assert illumination.objectName() == "haemolynx_illumination_group"
+    assert layout.indexOf(illumination) == layout.indexOf(panel._haemolynx_display_group) + 1
     sweep = panel._haemolynx_sweep_group
     assert sweep.objectName() == "haemolynx_sweep_group"
     assert sweep.isHidden()
-    assert layout.indexOf(sweep) == layout.indexOf(panel._haemolynx_display_group) + 1
+    assert layout.indexOf(sweep) == layout.indexOf(illumination) + 1
     assert layout.indexOf(snapshot) == layout.indexOf(sweep) + 1
     button = panel._haemolynx_snapshot_button
     assert button.objectName() == "haemolynx_snapshot_button"
@@ -126,19 +195,27 @@ def test_the_view_panel_floats_over_the_canvas(make_napari_viewer):
     assert snapshot.layout().indexOf(button) >= 0
 
 
-def test_the_floating_view_panel_is_tall_enough_that_snapshot_is_not_clipped(
+def test_the_view_tab_scrolls_rather_than_holding_the_strip_as_tall_as_itself(
     make_napari_viewer,
 ):
-    """Regression: a fresh widget's sizeHint() used to under-report, so
-    "Save snapshot" sat partly below the floating dock's own bottom edge."""
-    from qtpy.QtWidgets import QApplication
+    """Tabbed, the four docks share one height, so the view panel's own
+    height would be the floor of the whole left strip, squeezing the run log
+    below it. With room, nothing is clipped and the boxes keep their size."""
+    from qtpy.QtWidgets import QScrollArea
 
-    viewer = make_napari_viewer()
+    viewer = make_napari_viewer(show=True)
     panel = settings_widget(napari_viewer=viewer)
-    dock = panel._haemolynx_view_dock
-    QApplication.processEvents()
+    viewer.window._qt_window.resize(1200, 900)
+    _settle()
 
-    assert dock.height() >= 220
+    dock = panel._haemolynx_view_dock
+    view_panel = panel._haemolynx_view_panel
+    scroll = dock.widget()
+    assert isinstance(scroll, QScrollArea)
+    assert scroll.widget() is view_panel
+    assert dock.minimumSizeHint().height() < view_panel.sizeHint().height() / 2
+    # Not held to a scroll area's own size hint (24 lines) in a taller strip.
+    assert scroll.height() >= dock.height() - 40
 
     button = panel._haemolynx_snapshot_button
     bottom_in_dock = button.mapTo(dock, button.rect().bottomLeft()).y()
@@ -146,92 +223,272 @@ def test_the_floating_view_panel_is_tall_enough_that_snapshot_is_not_clipped(
         "Save snapshot's own bottom edge falls outside the dock "
         f"(button bottom={bottom_in_dock}, dock height={dock.height()})"
     )
+    snapshot = panel._haemolynx_snapshot_group
+    assert snapshot.height() <= snapshot.sizeHint().height() + 2
 
 
-def test_float_dock_over_canvas_pads_past_the_size_hint():
-    """The resize math itself, isolated from a real dock's own layout pass."""
-    from types import SimpleNamespace
+def test_a_short_strip_scrolls_the_view_tab_rather_than_squashing_its_boxes(
+    make_napari_viewer,
+):
+    """Regression: the Snapshot box's own minimum was 48 px, below its title
+    and button, so a strip shorter than the view panel squashed Save snapshot
+    until its label was cut through instead of scrolling."""
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    viewer.window._qt_window.resize(1200, 420)
+    _settle()
 
-    class FakeSize:
-        def __init__(self, width, height):
-            self._width, self._height = width, height
-
-        def width(self):
-            return self._width
-
-        def height(self):
-            return self._height
-
-    class FakeInner:
-        def sizeHint(self):
-            return FakeSize(300, 150)
-
-    class FakeDock:
-        def __init__(self):
-            self.floated = False
-            self.resized = None
-
-        def setFloating(self, value):
-            self.floated = value
-
-        def widget(self):
-            return FakeInner()
-
-        def resize(self, width, height):
-            self.resized = (width, height)
-
-    dock = FakeDock()
-    viewer = SimpleNamespace(window=SimpleNamespace())
-    _float_dock_over_canvas(viewer, dock)
-
-    assert dock.floated is True
-    width, height = dock.resized
-    assert width == 300
-    assert height >= 150 + 24, "should pad past the hint, not just floor it"
+    view_panel = panel._haemolynx_view_panel
+    assert view_panel.height() < view_panel.sizeHint().height()
+    button = panel._haemolynx_snapshot_button
+    assert button.height() >= button.sizeHint().height(), (
+        f"Save snapshot squashed to {button.height()} px "
+        f"(needs {button.sizeHint().height()} px)"
+    )
+    for group in (
+        panel._haemolynx_display_group,
+        panel._haemolynx_illumination_group,
+        panel._haemolynx_snapshot_group,
+    ):
+        assert group.height() >= group.minimumSizeHint().height(), group.objectName()
 
 
-def test_the_view_button_sits_left_of_edit_and_has_a_tooltip(make_napari_viewer):
+def test_the_four_tabs_are_equal_and_fill_the_panel(make_napari_viewer):
+    """Qt sizes a dock tab to its label and leaves the rest of the bar empty."""
+    from qtpy.QtCore import Qt
+
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    main_window = viewer.window._qt_window
+    main_window.resize(1400, 900)
+    _settle()
+
+    dock = panel._haemolynx_view_dock
+    for strip in (300, 420):
+        main_window.resizeDocks([dock], [strip], Qt.Orientation.Horizontal)
+        _settle()
+        bar = _left_tab_bar(viewer)
+        widths = [bar.tabRect(i).width() for i in range(bar.count())]
+        assert len(widths) == 4
+        assert max(widths) - min(widths) <= 1, widths
+        assert sum(widths) == bar.width(), (widths, bar.width())
+        assert abs(bar.width() - dock.width()) <= 2, (bar.width(), dock.width())
+
+
+class _TabBarQtMade:
+    """A dock tab bar as PyQt hands over one Qt made itself, on Linux: its
+    protected tabSizeHint refuses to be called. Each tab is the rule's width
+    plus *border*."""
+
+    def __init__(self, count: int, width: int, border: int) -> None:
+        self._count, self._width, self._border = count, width, border
+        self._properties: dict = {}
+        self.sheet = ""
+        self.expanding = False
+
+    def count(self):
+        return self._count
+
+    def width(self):
+        return self._width
+
+    def property(self, name):
+        return self._properties.get(name)
+
+    def setProperty(self, name, value):  # noqa: N802 - Qt's name
+        self._properties[name] = value
+
+    def setStyleSheet(self, sheet):  # noqa: N802 - Qt's name
+        self.sheet = sheet
+
+    def setExpanding(self, on):  # noqa: N802 - Qt's name
+        self.expanding = on
+
+    def tabSizeHint(self, index):  # noqa: N802 - Qt's name
+        raise RuntimeError("no access to protected functions or signals for objects not created from Python")
+
+    def sizeHint(self):  # noqa: N802 - Qt's name
+        from qtpy.QtCore import QSize
+
+        return QSize((self._properties[EVEN_TAB_WIDTH_PROPERTY] + self._border) * self._count, 20)
+
+
+def test_the_tabs_are_evened_without_the_protected_tab_size_hint():
+    """Regression: a tab's width came from QTabBar.tabSizeHint, protected, which
+    PyQt on Linux refuses on a tab bar Qt made itself. Raised there, it
+    stopped the view's tab opening and the four tabs evening out, on Linux
+    alone (the napari-gui CI job, 2026-11-04)."""
+    bar = _TabBarQtMade(count=4, width=300, border=6)
+
+    _even_out_tabs(bar)
+
+    assert bar.property(EVEN_TAB_WIDTH_PROPERTY) == 300 // 4 - 6
+    assert "width: 69px" in bar.sheet and bar.expanding
+
+
+def test_tabs_of_other_docks_keep_their_own_widths(make_napari_viewer):
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QDockWidget, QLabel, QTabBar
+
+    viewer = make_napari_viewer(show=True)
+    settings_widget(napari_viewer=viewer)
+    main_window = viewer.window._qt_window
+    docks = []
+    for title in ("First", "Second"):
+        dock = QDockWidget(title, main_window)
+        dock.setObjectName(title)
+        dock.setWidget(QLabel(title))
+        main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        docks.append(dock)
+    main_window.tabifyDockWidget(*docks)
+    _settle()
+
+    bars = [
+        bar
+        for bar in main_window.findChildren(
+            QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly
+        )
+        if not bar.isHidden() and "First" in [bar.tabText(i) for i in range(bar.count())]
+    ]
+    assert len(bars) == 1
+    assert bars[0].property(EVEN_TAB_WIDTH_PROPERTY) is None
+    assert bars[0].styleSheet() == ""
+
+
+def test_naparis_layer_docks_are_titled_with_a_capital(make_napari_viewer):
+    """On their tabs and their title bars, including the title bar napari
+    builds again from the dock's name when it floats."""
+    viewer = make_napari_viewer()
+    settings_widget(napari_viewer=viewer)
+    qt_viewer = viewer.window._qt_viewer
+
+    for dock, title in (
+        (qt_viewer.dockLayerList, LAYER_LIST_TITLE),
+        (qt_viewer.dockLayerControls, LAYER_CONTROLS_TITLE),
+    ):
+        assert title[0].isupper()
+        assert dock.windowTitle() == title
+        assert dock.title.title.text() == title
+        dock.setFloating(True)
+        _settle()
+        assert dock.title.title.text() == title
+
+
+def test_the_view_button_sits_left_of_the_run_file_buttons_and_has_a_tooltip(make_napari_viewer):
     viewer = make_napari_viewer()
     panel = settings_widget(napari_viewer=viewer)
     view_button = panel._haemolynx_view_button
-    edit_button = panel._haemolynx_edit_button
 
-    assert view_button.text == "View"
+    assert view_button.text == "View controls"
     assert view_button.tooltip == REOPEN_VIEW_TOOLTIP
     assert view_button.enabled
 
     row = panel._haemolynx_run_file_row
     layout = row.layout()
-    assert layout.indexOf(view_button.native) < layout.indexOf(edit_button.native)
+    assert layout.indexOf(view_button.native) < layout.indexOf(panel._haemolynx_save_run_button.native)
 
 
-def test_the_view_button_is_disabled_with_no_viewer():
+def test_the_view_button_is_disabled_with_no_viewer(qapp):
     panel = settings_widget(napari_viewer=None)
     assert panel._haemolynx_view_dock is None
     assert not panel._haemolynx_view_button.enabled
 
 
-def test_reopening_an_already_open_view_panel_is_a_no_op(make_napari_viewer):
-    viewer = make_napari_viewer()
+def test_view_controls_with_everything_open_moves_nothing(make_napari_viewer):
+    viewer = make_napari_viewer(show=True)
     panel = settings_widget(napari_viewer=viewer)
+    _settle()
     dock = panel._haemolynx_view_dock
-    assert dock.isVisible()
 
     panel._haemolynx_reopen_view()
+    _settle()
 
+    assert panel._haemolynx_view_dock is dock
     assert dock.isVisible()
+    assert not dock.isFloating()
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
+
+
+def test_view_controls_brings_the_view_tab_to_the_front(make_napari_viewer):
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    _settle()
+    _left_tab_bar(viewer).setCurrentIndex(LEFT_TABS.index(LAYER_LIST_TITLE))
+    _settle()
+    assert _left_tabs(viewer)[1] == LAYER_LIST_TITLE
+
+    panel._haemolynx_view_button.native.click()
+    _settle()
+
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
 
 
 def test_the_view_button_reopens_a_closed_view_panel(make_napari_viewer):
-    viewer = make_napari_viewer()
+    viewer = make_napari_viewer(show=True)
     panel = settings_widget(napari_viewer=viewer)
+    _settle()
     dock = panel._haemolynx_view_dock
     dock.hide()
-    assert not dock.isVisible()
+    _settle()
+    assert dock.isHidden()
 
     panel._haemolynx_view_button.native.click()
+    _settle()
 
-    assert dock.isVisible()
+    assert not dock.isHidden()
+    assert panel._haemolynx_view_dock is dock
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
+
+
+def test_view_controls_reopens_the_whole_left_panel(make_napari_viewer):
+    """The view, Statistics, the layer list and the layer controls, each closed."""
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    _settle()
+    qt_viewer = viewer.window._qt_viewer
+    docks = (
+        panel._haemolynx_view_dock,
+        panel._haemolynx_statistics_dock,
+        qt_viewer.dockLayerList,
+        qt_viewer.dockLayerControls,
+    )
+    for dock in docks:
+        dock.hide()
+    _settle()
+    assert _left_tabs(viewer) == ([], None)
+
+    panel._haemolynx_view_button.native.click()
+    _settle()
+
+    for dock in docks:
+        assert not dock.isHidden(), dock.windowTitle()
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
+
+
+def test_the_view_button_rebuilds_a_dock_the_close_button_deleted(make_napari_viewer):
+    """The dock's close button deletes the dock. View used to ask that
+    deleted object if it was visible, which raises. Rebuilt, it is the first
+    tab again, and a layer dock that was closed too comes back with it."""
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    _settle()
+    dock = panel._haemolynx_view_dock
+    dock.destroyOnClose()
+    viewer.window._qt_viewer.dockLayerControls.hide()
+    _settle()
+
+    panel._haemolynx_view_button.native.click()
+    _settle()
+
+    rebuilt = panel._haemolynx_view_dock
+    assert rebuilt is not dock
+    assert rebuilt.isVisible()
+    assert rebuilt.widget().widget() is panel._haemolynx_view_panel
+    assert panel._haemolynx_illumination_group.parentWidget() is panel._haemolynx_view_panel
+    assert _left_tabs(viewer) == (LEFT_TABS, VIEW_DOCK_NAME)
+
+    panel._haemolynx_view_button.native.click()
+    assert panel._haemolynx_view_dock is rebuilt
 
 
 def test_the_view_panel_is_not_on_the_right_settings_column(make_napari_viewer):
@@ -249,7 +506,7 @@ def test_the_view_panel_is_not_on_the_right_settings_column(make_napari_viewer):
             ancestor = ancestor.parentWidget()
 
 
-def test_the_panel_still_builds_the_view_chrome_with_no_viewer():
+def test_the_panel_still_builds_the_view_chrome_with_no_viewer(qapp):
     panel = settings_widget(napari_viewer=None)
     assert panel._haemolynx_view_dock is None
     assert panel._haemolynx_view_panel is not None
@@ -276,6 +533,63 @@ def test_z_depth_filter_is_on_the_left_panel_not_the_right(make_napari_viewer):
         ancestor = ancestor.parentWidget()
     assert found_view
     assert panel.layout().indexOf(row) == -1
+
+
+def test_z_depth_labels_show_the_selected_microns(make_napari_viewer):
+    """Before a stack the handles are labelled min and max. Afterwards they
+    show the window in microns, and follow the handles."""
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    slider = panel._haemolynx_z_depth_slider
+    assert slider.edge_labels() == ("min", "max")
+
+    panel._haemolynx_view.results = _stack_results()
+    panel._haemolynx_after_layers_applied()
+    assert slider.edge_labels() == ("0 µm", "8 µm")
+
+    slider.setValue((2.5, 5.0))
+    assert slider.edge_labels() == ("2.5 µm", "5 µm")
+
+
+def test_the_view_tab_fits_its_width_with_a_run_shown(make_napari_viewer):
+    """Regression: once a run coloured the vessels, the colour range's 150 px
+    bar beside its label held the view panel at 439 px in a 286 px tab, so
+    the Z-depth min and max bars ran past the tab's edge. The Z-depth and
+    colour range labels sit above their controls. Later, "Segmented image"
+    under "Skeleton" beside "Flow direction arrows" held it at 327 px: the
+    Show boxes' labels are short."""
+    from qtpy.QtCore import Qt
+
+    viewer = make_napari_viewer(show=True)
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    main_window = viewer.window._qt_window
+    main_window.resize(1400, 900)
+    dock = panel._haemolynx_view_dock
+    main_window.resizeDocks([dock], [300], Qt.Orientation.Horizontal)
+    _settle()
+
+    colour_range = panel._haemolynx_view_panel.findChild(
+        type(panel._haemolynx_view_panel), "haemolynx_colour_range_row"
+    )
+    assert colour_range is not None and not colour_range.isHidden()
+    viewport = dock.widget().viewport()
+    # 10% over the tab is allowed: Linux's fonts widen the Show grid (287 px
+    # in 285), and the regressions above were 14% and 53% over.
+    room = viewport.width() * 1.1
+    assert panel._haemolynx_view_panel.width() <= room, (
+        panel._haemolynx_view_panel.width(), viewport.width())
+    slider = panel._haemolynx_z_depth_slider
+    for bar in (slider._lo, slider._hi):
+        right = bar.mapTo(viewport, bar.rect().topRight()).x()
+        assert right <= room, (right, viewport.width())
+
+    row = panel._haemolynx_z_depth_row
+    label = row.layout().itemAt(0).widget()
+    assert label.text().startswith("Z-depth filter")
+    assert row.layout().itemAt(1).widget() is slider
+    assert label.geometry().bottom() <= slider.geometry().top()
 
 
 def test_z_depth_clips_every_layer_and_full_range_restores(make_napari_viewer):
@@ -451,20 +765,19 @@ def test_scale_bar_is_bottom_right_and_in_microns_once_layers_exist(
         assert visuals[0].node.visible is False
 
 
-def test_output_folder_is_the_vtk_prefix_parent(tmp_path):
+def test_output_folder_is_the_output_dir_setting(tmp_path):
     from pathlib import Path
 
-    assert output_folder_from_settings({"vtk_output_prefix": Path("out/run")}) == Path(
-        "out"
-    )
-    assert output_folder_from_settings({"vtk_output_prefix": None}) is None
-    assert output_folder_from_settings({"vtk_output_prefix": ""}) is None
-    assert output_folder_from_settings({"vtk_output_prefix": "."}) is None
+    assert output_folder_from_settings({"output_dir": Path("out")}) == Path("out")
+    assert output_folder_from_settings({"output_dir": "out"}) == Path("out")
+    assert output_folder_from_settings({"output_dir": None}) is None
+    assert output_folder_from_settings({"output_dir": ""}) is None
+    assert output_folder_from_settings({"output_dir": "."}) is None
     assert output_folder_from_settings({}) is None
     # A FileEdit left blank resolves to the working directory.
-    assert output_folder_from_settings({"vtk_output_prefix": Path.cwd()}) is None
-    chosen = tmp_path / "artifacts" / "run"
-    assert output_folder_from_settings({"vtk_output_prefix": chosen}) == tmp_path / "artifacts"
+    assert output_folder_from_settings({"output_dir": Path.cwd()}) is None
+    chosen = tmp_path / "artifacts"
+    assert output_folder_from_settings({"output_dir": chosen}) == tmp_path / "artifacts"
 
 
 def test_snapshot_filename_is_timestamped_and_unique(tmp_path):
@@ -480,7 +793,7 @@ def test_snapshot_filename_is_timestamped_and_unique(tmp_path):
 
 def _point_snapshot_at(panel, tmp_path):
     rows = panel._haemolynx_rows()
-    rows["vtk_output_prefix"].value = tmp_path / "artifacts" / "run"
+    rows["output_dir"].value = tmp_path / "artifacts"
     return tmp_path / "artifacts"
 
 
@@ -601,7 +914,7 @@ def test_snapshot_is_the_displayed_view_not_the_volume_cache(
 def test_snapshot_without_output_folder_does_not_crash(make_napari_viewer):
     viewer = make_napari_viewer()
     panel = settings_widget(napari_viewer=viewer)
-    panel._haemolynx_rows()["vtk_output_prefix"].value = ""
+    panel._haemolynx_rows()["output_dir"].value = ""
     assert output_folder_from_settings(panel._haemolynx_values()) is None
 
     panel._haemolynx_snapshot_button.click()
@@ -641,9 +954,8 @@ def test_vessels_default_to_tubes_and_toggle_to_lines(make_napari_viewer):
     assert viewer.layers[VESSEL_TUBES].visible is True
     assert panel._haemolynx_vessel_draw.currentText() == "Tubes"
 
-    n_segments = len(viewer.layers[VESSELS].data)
     n_verts = len(viewer.layers[VESSEL_TUBES].data[0])
-    assert n_verts == n_segments * 6 * 2
+    assert n_verts == _tubes_of_the_shown_vessels(viewer) > 0
 
     panel._haemolynx_vessel_draw.setCurrentText("Lines")
     assert viewer.layers[VESSELS].visible is True
@@ -661,9 +973,9 @@ def test_vessel_draw_activated_toggles_visibility_both_ways(make_napari_viewer):
     for group in a_run():
         _apply_layers(viewer, group)
     combo = panel._haemolynx_vessel_draw
-    n_segments = len(viewer.layers[VESSELS].data)
-    assert n_segments > 0
-    assert len(viewer.layers[VESSEL_TUBES].data[0]) == n_segments * 12
+    n_verts = _tubes_of_the_shown_vessels(viewer)
+    assert n_verts > 0
+    assert len(viewer.layers[VESSEL_TUBES].data[0]) == n_verts
 
     _choose_vessel_draw(combo, "Lines")
     assert combo.currentText() == "Lines"
@@ -675,7 +987,7 @@ def test_vessel_draw_activated_toggles_visibility_both_ways(make_napari_viewer):
     assert combo.currentText() == "Tubes"
     assert viewer.layers[VESSELS].visible is False
     assert viewer.layers[VESSEL_TUBES].visible is True
-    assert len(viewer.layers[VESSEL_TUBES].data[0]) == n_segments * 12
+    assert len(viewer.layers[VESSEL_TUBES].data[0]) == n_verts
 
     _choose_vessel_draw(combo, "Lines")
     _choose_vessel_draw(combo, "Tubes")
@@ -711,12 +1023,13 @@ def test_z_depth_filter_rebuilds_tubes_from_filtered_vectors(make_napari_viewer)
     assert panel._haemolynx_vessel_draw.currentText() == "Tubes"
     full_segments = len(viewer.layers[VESSELS].data)
     full_verts = len(viewer.layers[VESSEL_TUBES].data[0])
-    assert full_verts == full_segments * 12
+    assert full_verts == _tubes_of_the_shown_vessels(viewer)
 
     panel._haemolynx_z_depth_slider.setValue((0.0, 5.0))
     clipped_segments = len(viewer.layers[VESSELS].data)
     assert clipped_segments < full_segments
-    assert len(viewer.layers[VESSEL_TUBES].data[0]) == clipped_segments * 12
+    clipped_verts = len(viewer.layers[VESSEL_TUBES].data[0])
+    assert clipped_verts == _tubes_of_the_shown_vessels(viewer) < full_verts
     assert viewer.layers[VESSEL_TUBES].visible is True
     assert viewer.layers[VESSELS].visible is False
 
@@ -823,17 +1136,17 @@ def test_a_3d_snap_turns_the_camera_and_recentres(make_napari_viewer, plane, vie
     viewer = _snap_viewer(make_napari_viewer)
     viewer.dims.ndisplay = 3
     viewer.reset_view()
-    centre = tuple(viewer.camera.center)
+    centre = tuple(viewer.scene.camera.center)
     # Somewhere else entirely, as a user leaves it after orbiting and panning.
-    viewer.camera.angles = (35.0, -20.0, 70.0)
-    viewer.camera.center = (0.0, 0.0, 0.0)
+    viewer.scene.camera.angles = (35.0, -20.0, 70.0)
+    viewer.scene.camera.center = (0.0, 0.0, 0.0)
     viewer.dims.order = (2, 1, 0)
 
     viewer._haemolynx_view_snap_buttons.buttons[plane].click()
 
-    np.testing.assert_allclose(viewer.camera.view_direction, view, atol=1e-9)
-    np.testing.assert_allclose(viewer.camera.up_direction, up, atol=1e-9)
-    np.testing.assert_allclose(viewer.camera.center, centre)
+    np.testing.assert_allclose(viewer.scene.camera.view_direction, view, atol=1e-9)
+    np.testing.assert_allclose(viewer.scene.camera.up_direction, up, atol=1e-9)
+    np.testing.assert_allclose(viewer.scene.camera.center, centre)
     assert tuple(viewer.dims.order) == (0, 1, 2)
 
 
@@ -845,12 +1158,12 @@ def test_a_2d_snap_shows_the_planes_axes(make_napari_viewer, plane, displayed):
 
     viewer = _snap_viewer(make_napari_viewer)
     viewer.dims.ndisplay = 2
-    viewer.camera.zoom = 50.0
+    viewer.scene.camera.zoom = 50.0
 
     assert snap_view_to_plane(viewer, plane)
 
     assert tuple(viewer.dims.displayed) == displayed
-    assert viewer.camera.zoom != 50.0  # refitted to the data
+    assert viewer.scene.camera.zoom != 50.0  # refitted to the data
 
 
 def test_tubes_stay_on_the_vessel_lines_after_a_2d_snap_then_3d(make_napari_viewer):
@@ -1108,6 +1421,326 @@ def test_a_sweep_layer_keeps_its_grid_point_through_a_z_depth_change(make_napari
     np.testing.assert_allclose(shown(), expected(0))
 
 
+def test_a_sweeps_nodes_and_arrows_follow_its_slider(make_napari_viewer, tmp_path):
+    """Showing a sweep greyed the Nodes and Flow arrows boxes: it
+    drew neither. Its nodes now take each grid point's pressures and its
+    arrows that point's flows as the slider moves."""
+    from qtpy.QtWidgets import QAbstractSlider
+
+    from haemolynx.gui._widget import OURS as RESULT_OURS
+    from haemolynx.gui.results import (
+        ResultLayers,
+        perturbation_flow_direction_layer_name,
+        perturbation_layer_names,
+    )
+    from haemolynx.pipeline import PerturbationRun
+    from test_perturbation_stage import PRESSURE_SWEEP, _run
+
+    result = _run(tmp_path, [PRESSURE_SWEEP]).results[0]
+    sweep = result.sweep_flows
+    last = len(sweep.axis_values[sweep.axis_names[0]]) - 1
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    _apply_layers(viewer, ResultLayers().stage_finished(
+        "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)))
+    panel._haemolynx_after_layers_applied()
+    panel._haemolynx_choose_layer_set(result.name)
+    vessels, nodes = perturbation_layer_names(result.name)
+    arrows = perturbation_flow_direction_layer_name(result.name)
+
+    boxes = _show_boxes(panel)
+    assert boxes["nodes"].isEnabled() and boxes["flow direction"].isEnabled()
+    boxes["nodes"].setChecked(True)
+    boxes["flow direction"].setChecked(True)
+    assert viewer.layers[nodes].visible and viewer.layers[arrows].visible
+
+    _key, sliders = panel._haemolynx_sweep_controls[vessels]
+    (grid_slider,) = sliders.native.findChildren(QAbstractSlider)
+    for point in (last, 0):
+        grid_slider.setValue(point)
+        node_rows = viewer.layers[nodes].metadata[RESULT_OURS]["sweep_rows"]
+        np.testing.assert_array_equal(
+            viewer.layers[nodes].features["pressure"], node_rows.at(point)[1]["pressure"]
+        )
+        arrow_rows = viewer.layers[arrows].metadata[RESULT_OURS]["sweep_rows"]
+        np.testing.assert_array_equal(viewer.layers[arrows].data, arrow_rows.at(point)[0])
+        np.testing.assert_array_equal(
+            viewer.layers[arrows].features["flow_abs"], arrow_rows.at(point)[1]["flow_abs"]
+        )
+    # The inlet's pressure is the grid point's.
+    inlet = list(viewer.layers[nodes].features["node_id"]).index(0)
+    grid_slider.setValue(last)
+    assert viewer.layers[nodes].features["pressure"][inlet] == pytest.approx(
+        float(sweep.axis_values["inlet_pressure_pa"][last])
+    )
+
+
+def _baseline_and_sweep(make_napari_viewer, tmp_path):
+    """A panel showing a baseline run beside a pressure-sweep perturbation."""
+    from haemolynx.gui.results import ResultLayers, perturbation_layer_names
+    from haemolynx.pipeline import PerturbationRun
+    from test_perturbation_stage import PRESSURE_SWEEP, _run
+
+    result = _run(tmp_path, [PRESSURE_SWEEP]).results[0]
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    _apply_layers(viewer, ResultLayers().stage_finished(
+        "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)))
+    panel._haemolynx_after_layers_applied()
+    return panel, viewer, result, perturbation_layer_names(result.name)[0]
+
+
+def test_a_sweep_opens_on_the_colour_range_of_its_whole_grid(make_napari_viewer, tmp_path):
+    """A layer's own controls fit a new colouring to the values it holds,
+    which for a sweep are one grid point's -- here every vessel one flow -- so
+    the grid-wide range the layer was drawn with, and its slider keeps, was
+    lost the moment the controls were attached."""
+    from haemolynx.gui._widget import _active_column
+    from haemolynx.gui.results import sweep_flow_colour_limits
+
+    _panel, viewer, result, name = _baseline_and_sweep(make_napari_viewer, tmp_path)
+    layer = viewer.layers[name]
+    grid = sweep_flow_colour_limits(result.sweep_flows, "flow_abs_log10")
+
+    assert _active_column(layer) == "flow_abs_log10"
+    assert grid[1] - grid[0] > 0.05, "the grid's points differ; one point's vessels do not"
+    assert tuple(layer.edge_contrast_limits) == pytest.approx(grid)
+
+
+def _typed_range(colour_range, low, high):
+    """Type a range into the view panel's boxes, as a user does."""
+    colour_range.low.setText(repr(low))
+    colour_range.high.setText(repr(high))
+    colour_range.high.editingFinished.emit()
+
+
+def test_colour_range_sets_the_range_of_the_tubes_on_screen(make_napari_viewer):
+    panel, viewer = _flow_panel(make_napari_viewer)
+    colour_range = panel._haemolynx_colour_range
+    _pick(panel._haemolynx_colour_by, "flow_abs_log10")
+    vessels, tubes = viewer.layers[VESSELS], viewer.layers[VESSEL_TUBES]
+    assert tubes.visible and not vessels.visible
+    assert colour_range.shown and not colour_range.row.isHidden()
+    assert colour_range.row.parentWidget() is panel._haemolynx_display_group
+    low, high = vessels.edge_contrast_limits
+    assert float(colour_range.low.text()) == pytest.approx(low, rel=1e-3)
+    assert float(colour_range.high.text()) == pytest.approx(high, rel=1e-3)
+    before = np.asarray(tubes.vertex_colors, dtype=float).copy()
+
+    _typed_range(colour_range, -12.0, -11.0)
+
+    assert tuple(vessels.edge_contrast_limits) == pytest.approx((-12.0, -11.0))
+    after = np.asarray(tubes.vertex_colors, dtype=float)
+    assert not np.allclose(after, before)
+    segment_index = tubes.metadata["haemolynx"]["segment_index"]
+    np.testing.assert_allclose(after, np.asarray(vessels.edge_color)[segment_index])
+
+    colour_range.trim_button.click()
+    log10 = np.asarray(vessels.features["flow_abs_log10"], dtype=float)
+    assert tuple(vessels.edge_contrast_limits) == pytest.approx(
+        tuple(np.nanpercentile(log10, [1.0, 99.0])))
+
+
+def test_colour_range_hides_for_a_colouring_without_a_scale(make_napari_viewer):
+    panel, _viewer = _flow_panel(make_napari_viewer)
+    colour_range = panel._haemolynx_colour_range
+    _pick(panel._haemolynx_colour_by, "flow_abs")
+    assert colour_range.shown
+    _pick(panel._haemolynx_colour_by, "branch_order")
+    assert not colour_range.shown
+    assert colour_range.row.isHidden()
+
+
+def test_the_canvas_colour_bar_follows_tubes_and_lines(make_napari_viewer):
+    """napari draws no colour bar for a hidden layer, and in Tubes mode the
+    vessels layer is hidden: the bar has to be the tubes' own."""
+    panel, viewer = _flow_panel(make_napari_viewer)
+    colour_range = panel._haemolynx_colour_range
+    _pick(panel._haemolynx_colour_by, "flow_abs_log10")
+    vessels, tubes = viewer.layers[VESSELS], viewer.layers[VESSEL_TUBES]
+
+    colour_range.in_viewer.setChecked(True)
+
+    assert tubes.visible and tubes.colorbar.visible
+    assert tuple(tubes.contrast_limits) == pytest.approx(tuple(vessels.edge_contrast_limits))
+    assert tubes.colormap.name == vessels.edge_colormap.name
+    _typed_range(colour_range, -12.5, -10.5)
+    assert tuple(tubes.contrast_limits) == pytest.approx((-12.5, -10.5))
+
+    panel._haemolynx_vessel_draw.setCurrentText("Lines")
+    assert vessels.visible and not tubes.visible
+    assert vessels._overlays["edge_colorbar"].visible
+    assert not tubes.colorbar.visible
+
+    panel._haemolynx_vessel_draw.setCurrentText("Tubes")
+    assert tubes.colorbar.visible
+
+    # A colouring with no continuous scale has no bar to draw.
+    _pick(panel._haemolynx_colour_by, "branch_order")
+    assert not tubes.colorbar.visible
+    _pick(panel._haemolynx_colour_by, "flow_abs")
+    assert tubes.colorbar.visible
+
+    colour_range.in_viewer.setChecked(False)
+    assert not tubes.colorbar.visible
+    assert not vessels._overlays["edge_colorbar"].visible
+
+
+def test_baseline_and_perturbation_each_keep_their_own_colour_range(make_napari_viewer, tmp_path):
+    from haemolynx.gui._widget import show_layer_set
+    from haemolynx.gui.vessel_tubes import vessel_tubes_layer_name
+
+    panel, viewer, result, name = _baseline_and_sweep(make_napari_viewer, tmp_path)
+    colour_range = panel._haemolynx_colour_range
+    colour_by = panel._haemolynx_colour_by
+    _pick(colour_by, "flow_abs")
+    baseline = viewer.layers[VESSELS]
+    _typed_range(colour_range, 1.0, 2.0)
+    assert tuple(baseline.edge_contrast_limits) == pytest.approx((1.0, 2.0))
+    colour_range.in_viewer.setChecked(True)
+
+    show_layer_set(viewer, result.name)
+    colour_range.follow_the_layer()
+    perturbation = viewer.layers[name]
+    from haemolynx.gui.results import sweep_flow_colour_limits
+
+    # Drawn by log flow, as the baseline's vessels are after a solve.
+    grid = sweep_flow_colour_limits(result.sweep_flows, "flow_abs_log10")
+    # The perturbation's own grid-wide range, not the baseline's, and not refitted.
+    assert tuple(perturbation.edge_contrast_limits) == pytest.approx(grid)
+    assert float(colour_range.low.text()) == pytest.approx(grid[0], rel=1e-3)
+    assert float(colour_range.high.text()) == pytest.approx(grid[1], rel=1e-3)
+    # The bar moved with the network: on the perturbation's tubes only.
+    tubes = viewer.layers[vessel_tubes_layer_name(name)]
+    assert tubes.visible and tubes.colorbar.visible
+    assert tuple(tubes.contrast_limits) == pytest.approx(grid)
+    assert not viewer.layers[VESSEL_TUBES].colorbar.visible
+
+    _typed_range(colour_range, grid[0], 0.5 * (grid[0] + grid[1]))
+    assert tuple(baseline.edge_contrast_limits) == pytest.approx((1.0, 2.0))
+
+    show_layer_set(viewer, None)
+    colour_range.follow_the_layer()
+    assert float(colour_range.low.text()) == pytest.approx(1.0)
+    assert float(colour_range.high.text()) == pytest.approx(2.0)
+    assert viewer.layers[VESSEL_TUBES].colorbar.visible
+
+
+def test_a_range_typed_on_a_sweep_survives_its_slider(make_napari_viewer, tmp_path):
+    from qtpy.QtWidgets import QAbstractSlider
+
+    from haemolynx.gui._widget import show_layer_set
+
+    panel, viewer, result, name = _baseline_and_sweep(make_napari_viewer, tmp_path)
+    show_layer_set(viewer, result.name)
+    colour_range = panel._haemolynx_colour_range
+    _pick(panel._haemolynx_colour_by, "flow_abs_log10")
+    vessels = viewer.layers[name]
+    _key, sliders = panel._haemolynx_sweep_controls[name]
+    (grid_slider,) = sliders.native.findChildren(QAbstractSlider)
+
+    _typed_range(colour_range, -14.0, -11.0)
+    for point in (1, 0):
+        grid_slider.setValue(point)
+        assert tuple(vessels.edge_contrast_limits) == pytest.approx((-14.0, -11.0))
+        assert float(colour_range.low.text()) == pytest.approx(-14.0)
+
+    # A Fit button's range is kept the same way.
+    colour_range.full_button.click()
+    fitted = tuple(vessels.edge_contrast_limits)
+    grid_slider.setValue(1)
+    assert tuple(vessels.edge_contrast_limits) == pytest.approx(fitted)
+
+
+def test_a_sweep_coloured_by_log_flow_stays_in_range_as_its_slider_moves(make_napari_viewer, tmp_path):
+    """Regression: with the sweep shown and coloured by log10 flow from the
+    view panel, the first slider move re-applied the layer's flow limits
+    (~1e-13 m^3/s) to the log10 column (~-13), so every vessel dropped below
+    the colormap and the network went dark."""
+    from qtpy.QtWidgets import QAbstractSlider
+
+    from haemolynx.gui._widget import _active_column, show_layer_set
+    from haemolynx.gui.results import ResultLayers, perturbation_layer_names
+    from haemolynx.haemodynamics.resistance import flow_abs_log10_value
+    from haemolynx.pipeline import PerturbationRun
+    from test_perturbation_stage import PRESSURE_SWEEP, _run
+
+    result = _run(tmp_path, [PRESSURE_SWEEP]).results[0]
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    _apply_layers(viewer, ResultLayers().stage_finished(
+        "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)))
+    panel._haemolynx_after_layers_applied()
+    name = perturbation_layer_names(result.name)[0]
+    show_layer_set(viewer, result.name)
+    colour_by = panel._haemolynx_colour_by
+    colour_by.refresh()
+    _pick(colour_by, "flow_abs_log10")
+    vessels = viewer.layers[name]
+    assert _active_column(vessels) == "flow_abs_log10"
+    _key, sliders = panel._haemolynx_sweep_controls[name]
+    (grid_slider,) = sliders.native.findChildren(QAbstractSlider)
+
+    for point in (1, 0):
+        grid_slider.setValue(point)
+        assert _active_column(vessels) == "flow_abs_log10"
+        low, high = vessels.edge_contrast_limits
+        shown = np.asarray(vessels.features["flow_abs_log10"], dtype=float)
+        assert low <= np.nanmin(shown) and np.nanmax(shown) <= high
+    grid = result.sweep_flows.global_flow_abs_limits()
+    assert tuple(vessels.edge_contrast_limits) == pytest.approx(
+        tuple(flow_abs_log10_value(v) for v in grid))
+
+
+def test_a_sweeps_pericytes_follow_its_slider_inside_a_z_depth_window(make_napari_viewer, tmp_path):
+    """A spacing sweep moves the pericytes themselves. Moved inside a depth
+    window, only the moved points in the window show; widened again, the
+    window gives back that grid point's points, not the first one's."""
+    from qtpy.QtWidgets import QAbstractSlider
+
+    from haemolynx.gui._widget import OURS as RESULT_OURS
+    from haemolynx.gui.results import (
+        ResultLayers,
+        perturbation_layer_names,
+        perturbation_pericyte_layer_name,
+    )
+    from haemolynx.pipeline import PerturbationRun
+    from test_perturbation_stage import SPACING_SWEEP, _run
+
+    result = _run(tmp_path, [SPACING_SWEEP]).results[0]
+    # Along z, as in the test above, so a depth window leaves some out.
+    for _node, data in result.graph.nodes(data=True):
+        data["pos"] = np.asarray(data["pos"], dtype=float)[::-1].copy()
+    for *_ends, data in result.graph.edges(keys=True, data=True):
+        data["voxels"] = [list(point)[::-1] for point in data["voxels"]]
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    _apply_layers(viewer, ResultLayers().stage_finished(
+        "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)))
+    panel._haemolynx_after_layers_applied()
+    name = perturbation_pericyte_layer_name(result.name)
+    _key, sliders = panel._haemolynx_sweep_controls[perturbation_layer_names(result.name)[0]]
+    (grid_slider,) = sliders.native.findChildren(QAbstractSlider)
+    first, second = viewer.layers[name].metadata[RESULT_OURS]["sweep_points"]
+    assert len(first[0]) > len(second[0])  # spacing 50, then 100 µm
+    full = panel._haemolynx_z_depth_slider.value()
+
+    panel._haemolynx_z_depth_slider.setValue((0.0, 900.0))
+    grid_slider.setValue(1)
+
+    shown = np.asarray(viewer.layers[name].data)
+    np.testing.assert_allclose(shown, second[0][second[0][:, 0] <= 900.0])
+    assert 0 < len(shown) < len(second[0])
+    assert set(viewer.layers[name].features["branch_order"]) <= {"Art1", "B01", "Ven1"}
+
+    panel._haemolynx_z_depth_slider.setValue(full)
+    np.testing.assert_allclose(viewer.layers[name].data, second[0])
+
+
 def _sweep_sliders(panel, viewer) -> list[str]:
     """The layers with sweep sliders: in the view panel, or any stray dock."""
     docks = [name for name in viewer.window._wrapped_dock_widgets if name.endswith(" sweep")]
@@ -1313,14 +1946,18 @@ def test_colour_by_acts_on_the_network_showing_names(make_napari_viewer):
     _pick(colour_by, "flow_abs")
 
     panel._haemolynx_choose_layer_set("dilate")
-    assert colour_by.button.text() == _active_column(dilate) == "flow_abs"
-    _pick(colour_by, "flow_abs_log10")
-
-    assert _active_column(dilate) == "flow_abs_log10"
-    assert _active_column(baseline) == "flow_abs"
+    # The perturbation's own colouring (log flow, as it was drawn), not the
+    # baseline's pick.
+    assert colour_by.button.text() == _active_column(dilate) == "flow_abs_log10"
+    _pick(colour_by, "flow_abs")
+    assert _active_column(dilate) == "flow_abs"
 
     panel._haemolynx_choose_layer_set(None)
     assert colour_by.button.text() == "flow_abs"
+    _pick(colour_by, "flow_abs_log10")
+
+    assert _active_column(baseline) == "flow_abs_log10"
+    assert _active_column(dilate) == "flow_abs"
 
 
 def test_clear_hides_colour_by(make_napari_viewer):
@@ -1333,3 +1970,184 @@ def test_clear_hides_colour_by(make_napari_viewer):
     assert colour_by.shown is False
     assert colour_by.row.isHidden()
     assert _offered(colour_by) == []
+
+
+def test_the_layer_controls_tab_scrolls_rather_than_holding_the_strip_tall(
+    make_napari_viewer,
+):
+    """An image layer's controls are ~310 px at their smallest, and the four
+    tabs share one height; scrolled, they no longer set its floor."""
+    import numpy as np
+    from qtpy.QtWidgets import QScrollArea
+
+    viewer = make_napari_viewer(show=True)
+    viewer.add_image(np.zeros((10, 10)))
+    settings_widget(napari_viewer=viewer)
+    _settle()
+    qt_viewer = viewer.window._qt_viewer
+    controls = qt_viewer.dockLayerControls
+
+    assert isinstance(controls.widget(), QScrollArea)
+    assert controls.widget().widget() is qt_viewer.controls
+    natural = qt_viewer.controls.minimumSizeHint().height()
+    assert controls.minimumSizeHint().height() < natural / 2
+
+
+# --- the Display box's "Show" checkboxes -------------------------------------
+
+
+def _show_boxes(panel):
+    return panel._haemolynx_view_toggles
+
+
+def test_the_show_boxes_sit_in_the_display_box_greyed_out_before_a_run(make_napari_viewer):
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+
+    boxes = _show_boxes(panel)
+    assert list(boxes) == [
+        "flow direction", "nodes", "terminal nodes", "skeleton", "segmented image",
+    ]
+    assert [box.text() for box in boxes.values()] == [
+        "Flow arrows", "Nodes", "Terminal nodes", "Skeleton", "Segmentation",
+    ]
+    assert boxes["nodes"].objectName() == "haemolynx_show_nodes"
+    assert boxes["terminal nodes"].objectName() == "haemolynx_show_terminal_nodes"
+    assert boxes["segmented image"].objectName() == "haemolynx_show_segmented_image"
+    assert panel._haemolynx_view_toggle_row.parentWidget() is panel._haemolynx_display_group
+    for box in boxes.values():
+        assert not box.isEnabled()
+        assert not box.isChecked()
+        assert box.toolTip()
+
+
+def test_the_segmented_image_box_sits_under_the_skeleton_box(qapp):
+    panel = settings_widget(napari_viewer=None)
+    layout = panel._haemolynx_view_toggle_row.layout()
+    boxes = _show_boxes(panel)
+
+    def cell(role):
+        row, column, _rows, _columns = layout.getItemPosition(layout.indexOf(boxes[role]))
+        return row, column
+
+    assert cell("skeleton") == (1, 1)
+    assert cell("segmented image") == (2, 1)
+    assert cell("terminal nodes") == (1, 0)
+
+
+def test_the_scale_bar_box_sits_beside_the_segmented_image_box(qapp):
+    panel = settings_widget(napari_viewer=None)
+    layout = panel._haemolynx_view_toggle_row.layout()
+    index = layout.indexOf(panel._haemolynx_scale_bar)
+    assert index >= 0
+    row, column, _rows, _columns = layout.getItemPosition(index)
+    assert (row, column) == (2, 0)
+    assert layout.rowCount() == 3
+
+
+def test_the_show_boxes_are_built_and_greyed_out_with_no_viewer(qapp):
+    panel = settings_widget(napari_viewer=None)
+    for box in _show_boxes(panel).values():
+        assert not box.isEnabled()
+    panel._haemolynx_refresh_view_toggles()
+    _show_boxes(panel)["skeleton"].setChecked(True)  # nothing to show: no error
+
+
+def test_each_show_box_is_ticked_as_its_layer_is_once_the_run_draws_it(make_napari_viewer):
+    from haemolynx.gui.results import SKELETON
+
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+
+    boxes = _show_boxes(panel)
+    assert boxes["nodes"].isEnabled()
+    assert boxes["nodes"].isChecked() is bool(viewer.layers[NODES].visible)
+    assert boxes["skeleton"].isEnabled()
+    assert boxes["skeleton"].isChecked() is bool(viewer.layers[SKELETON].visible)
+    assert boxes["segmented image"].isEnabled()
+    assert boxes["segmented image"].isChecked() is bool(viewer.layers[IMAGE].visible)
+    # This run assigned no boundaries and solved no flow.
+    assert not boxes["flow direction"].isEnabled()
+    assert not boxes["terminal nodes"].isEnabled()
+
+
+def test_ticking_a_show_box_shows_and_hides_its_layer(make_napari_viewer):
+    from haemolynx.gui.results import SKELETON
+
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    boxes = _show_boxes(panel)
+
+    boxes["skeleton"].setChecked(True)
+    assert viewer.layers[SKELETON].visible is True
+    boxes["skeleton"].setChecked(False)
+    assert viewer.layers[SKELETON].visible is False
+
+    boxes["nodes"].setChecked(False)
+    assert viewer.layers[NODES].visible is False
+    boxes["nodes"].setChecked(True)
+    assert viewer.layers[NODES].visible is True
+    # The vessels are not the boxes' business.
+    assert viewer.layers[VESSEL_TUBES].visible is True
+
+
+def test_the_layer_list_s_eye_icon_ticks_the_show_box_back(make_napari_viewer):
+    from haemolynx.gui.results import SKELETON
+
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    boxes = _show_boxes(panel)
+
+    viewer.layers[SKELETON].visible = True
+    assert boxes["skeleton"].isChecked() is True
+    viewer.layers[NODES].visible = False
+    assert boxes["nodes"].isChecked() is False
+
+    viewer.layers.remove(viewer.layers[SKELETON])
+    assert not boxes["skeleton"].isEnabled()
+    assert not boxes["skeleton"].isChecked()
+
+
+def test_the_segmented_image_box_shows_and_hides_the_image_layer(make_napari_viewer):
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    box = _show_boxes(panel)["segmented image"]
+
+    box.setChecked(False)
+    assert viewer.layers[IMAGE].visible is False
+    box.setChecked(True)
+    assert viewer.layers[IMAGE].visible is True
+
+    viewer.layers[IMAGE].visible = False
+    assert box.isChecked() is False
+
+    viewer.layers.remove(viewer.layers[IMAGE])
+    assert not box.isEnabled()
+    assert not box.isChecked()
+
+
+def test_the_terminal_nodes_box_toggles_the_boundary_nodes_layer(make_napari_viewer):
+    from haemolynx.gui._widget import OURS
+    from haemolynx.gui.results import BOUNDARY_NODES
+
+    viewer = make_napari_viewer()
+    panel = settings_widget(napari_viewer=viewer)
+    for group in a_run():
+        _apply_layers(viewer, group)
+    viewer.add_points(
+        np.zeros((2, 3)), name=BOUNDARY_NODES, visible=False, metadata={OURS: {"stage": "assign_boundaries"}}
+    )
+    boxes = _show_boxes(panel)
+
+    assert boxes["terminal nodes"].isEnabled()
+    assert boxes["terminal nodes"].isChecked() is False
+    boxes["terminal nodes"].setChecked(True)
+    assert viewer.layers[BOUNDARY_NODES].visible is True

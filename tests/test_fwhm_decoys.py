@@ -2,11 +2,10 @@
 the decoy check that asks how often FWHM gives vessel-free tissue a width."""
 from __future__ import annotations
 
-import networkx as nx
 import numpy as np
 import pytest
 
-from haemolynx.haemodynamics import automated
+from haemolynx.haemodynamics import fwhm_diameter
 from haemolynx.haemodynamics.fwhm_decoys import decoy_centrelines, fwhm_decoy_check
 from test_raw_section_diameter import VOXEL, _graph, _render  # noqa: E402
 
@@ -25,7 +24,7 @@ def _vessel_at_one_sample_only(seed=41):
 
 
 def _fwhm(graph, raw, mask, **kwargs):
-    return automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    return fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         graph, raw_tiff_path="unused", raw_volume=raw, vessel_mask=mask, voxel_size_zyx=VOXEL,
         sample_spacing_along_edge_um=7.0, transverse_profile_step_um=0.25,
         transverse_half_extent_um=6.0, **kwargs,
@@ -182,6 +181,58 @@ def test_the_sample_size_caps_the_decoys():
     assert report["decoys"] == 3
 
 
+def test_decoys_are_made_only_beside_the_edges_given():
+    """What a run passes when its haemodynamics will remove a branch without
+    an inlet and an outlet: the vessels it keeps. The speck range is the
+    image's, so every measured vessel is still judged by it; the share in
+    range is the kept vessels'."""
+    widths = [2.5, 3.0, 8.0, 12.0, 3.5, 20.0, 2.8, 9.0, 4.0, 6.0]
+    graph, mask = _measured_network(widths)
+    kept = [(2 * i, 2 * i + 1, 0) for i in range(6)]  # 2.5, 3.0, 8.0, 12.0, 3.5, 20.0
+    measure, seen = _fake_measure([2.0, 3.0, 2.5, 4.0, 3.5, 2.2])
+
+    report = fwhm_decoy_check(
+        graph, measure, vessel_mask=mask, voxel_size_zyx=VOXEL, edges=kept[::-1],
+    )
+
+    (probe,) = seen
+    assert probe.number_of_edges() == report["decoys"] == 6
+    beside = sorted(float(np.mean(np.asarray(d["voxels"])[:, 1])) for _u, _v, d in probe.edges(data=True))
+    assert all(abs(y - (20.0 + 25.0 * i)) < 12.5 for i, y in enumerate(beside))
+    flagged = {graph[u][v][k]["fwhm_diameter_um"] for u, v, k in graph.edges(keys=True)
+               if graph[u][v][k]["fwhm_in_speck_width_range"]}
+    assert flagged == {2.5, 3.0, 3.5, 2.8}  # the removed 2.8 um vessel too
+    assert report["measured_in_speck_width_range"] == pytest.approx(3 / 6)
+
+
+def test_a_decoy_carries_a_first_guess_only_where_its_vessel_has_one():
+    """Regression: a vessel with no mask width (a run with the EDT
+    cross-check off measures none) gave its decoy 4 um as FWHM's first
+    guess, so the run's decoy check measured decoys from another first guess
+    than the vessels it judges."""
+    graph, mask = _measured_network([3.0, 4.0])
+    del graph[0][1][0]["edt_diameter_um"]
+    measure, seen = _fake_measure([None])
+
+    fwhm_decoy_check(graph, measure, vessel_mask=mask, voxel_size_zyx=VOXEL)
+
+    (probe,) = seen
+    assert sorted(data.get("edt_diameter_um", 0.0) for _u, _v, data in probe.edges(data=True)) == [
+        0.0, 5.0,
+    ]
+
+
+def test_no_measured_vessel_among_the_edges_given_makes_no_decoys():
+    graph, mask = _measured_network([3.0, 4.0])
+    del graph[0][1][0]["fwhm_diameter_um"]
+    measure, seen = _fake_measure([3.0])
+
+    report = fwhm_decoy_check(graph, measure, vessel_mask=mask, voxel_size_zyx=VOXEL, edges=[(0, 1, 0)])
+
+    assert report["skipped"] and "none of the edges" in report["reason"]
+    assert seen == []
+
+
 # --- in a run ---------------------------------------------------------------------
 
 
@@ -249,7 +300,7 @@ def test_fwhm_measures_a_vessel_running_along_z():
     raw, mask, lines = _render([(6.0, (1, 0.05, 0.05), (0, 0, 0))], seed=61)
     graph = _graph(lines, [6.0])
 
-    automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         graph, raw_tiff_path="unused", raw_volume=raw, vessel_mask=mask, voxel_size_zyx=VOXEL,
         sample_spacing_along_edge_um=2.0, transverse_profile_step_um=0.25,
         transverse_half_extent_um=6.0, min_accepted_samples=2,

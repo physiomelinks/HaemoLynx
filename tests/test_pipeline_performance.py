@@ -270,8 +270,10 @@ def test_connect_skeleton_components_weight_by_segmentation_off_by_default():
 
 
 def test_connect_skeleton_components_weight_by_segmentation_falls_back_without_a_mask():
-    """Defensive: the toggle with no mask (or a mismatched one) must still
-    bridge via the straight-line fallback rather than raising."""
+    """Defensive: the toggle with no mask must still bridge via the
+    straight-line fallback rather than raising. A mask of another shape is
+    an error since PLAN_bridging.md F9 (it used to fall back quietly too,
+    leaving every bridge ungated without a word)."""
     from scipy.ndimage import generate_binary_structure, label
 
     volume = np.zeros((5, 5, 12), dtype=bool)
@@ -285,13 +287,13 @@ def test_connect_skeleton_components_weight_by_segmentation_falls_back_without_a
     assert label(result, structure=structure)[1] == 1
 
     mismatched_mask = np.zeros((3, 3, 3), dtype=bool)
-    result2 = connect_skeleton_components(
-        volume,
-        max_bridge_distance=10,
-        segmentation_mask=mismatched_mask,
-        weight_by_segmentation=True,
-    )
-    assert label(result2, structure=structure)[1] == 1
+    with pytest.raises(ValueError, match="voxels but the skeleton is"):
+        connect_skeleton_components(
+            volume,
+            max_bridge_distance=10,
+            segmentation_mask=mismatched_mask,
+            weight_by_segmentation=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +303,6 @@ def test_windowed_cost_matches_the_global_field_away_from_the_pad(
     scattered_skeleton,
 ):
     """Inside the pad the windowed transform is exact; that is the guarantee."""
-    from haemolynx.graph import reconnect as reconnect_mod
 
     skeleton = scattered_skeleton
     global_cost = 1 + distance_transform_edt(~skeleton) ** 2
@@ -340,7 +341,7 @@ def test_reconnect_secondary_loop_edges_still_runs_on_a_tiny_skeleton(tiny_skele
     )
 
     sk = csr.Skeleton(tiny_skeleton)
-    G, _, _ = build_graph_segment_skan_stitched_loops(sk, tiny_skeleton)
+    G = build_graph_segment_skan_stitched_loops(sk, tiny_skeleton)
     G = nx.MultiGraph(G)
     result = reconnect_secondary_loop_edges(G, tiny_skeleton, debug=False)
     assert result.number_of_nodes() == G.number_of_nodes()
@@ -533,7 +534,6 @@ def test_reconnect_falls_back_to_one_global_field_when_windows_get_large(
     monkeypatch.setattr(reconnect_mod, "COST_WINDOW_PAD", max(scattered_skeleton.shape))
 
     G = nx.MultiGraph()
-    shape = np.array(scattered_skeleton.shape)
     for node, position in enumerate([(5, 5, 5), (5, 20, 20), (12, 40, 8), (30, 12, 45)]):
         G.add_node(node, pos=np.array(position, dtype=float))
     for u, v in [(0, 1), (1, 2), (2, 3)]:

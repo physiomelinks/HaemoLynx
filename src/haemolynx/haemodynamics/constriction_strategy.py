@@ -21,12 +21,12 @@ from typing import Any, Mapping
 import networkx as nx
 import numpy as np
 
-from haemolynx.io.axis_order import CANONICAL_AXIS_ORDER
+from haemolynx.io.axis_order import CANONICAL_AXIS_ORDER, axis_order_for_run
 
-from .constriction import resolve_generator
 from . import pericyte_mask as pericyte_mask_strategy
 from . import probability as probability_strategy
 from .poiseuille import PoiseuilleModel
+from .viscosity import run_diameter_basis, run_viscosity_law
 
 #: Result keys, one per strategy, so a run summary says which model produced it.
 PERICYTE_MASK_STRATEGY = "pericyte_mask"
@@ -95,13 +95,16 @@ def constriction_strategy_kwargs(
     diameter_by_branch_order: Mapping[str, float],
     constriction_length: float | None = None,
     constriction_spacing: float | None = None,
+    pericyte_mask_placed: pericyte_mask_strategy.PlacedPericyteMask | None = None,
 ) -> dict[str, Any]:
     """Every :func:`set_resistances_for_constriction_strategy` argument a
     perturbation takes from its merged *settings* -- one place, so a pericyte
     diameter change and every pericyte sweep configure the strategy alike.
 
     *constriction_length*/*constriction_spacing* override the settings' own
-    values for a geometry sweep's grid point.
+    values for a geometry sweep's grid point. *pericyte_mask_placed* is the
+    mask :func:`placed_pericyte_mask` read and placed once for the whole
+    perturbation.
     """
     probability = settings.get("pericyte_constriction_probability")
     factor = settings.get("pericyte_constriction_factor")
@@ -112,7 +115,7 @@ def constriction_strategy_kwargs(
         use_probabilistic_constriction=bool(
             settings.get("use_probabilistic_pericyte_constriction", False)
         ),
-        prefer_edge_fwhm_baseline=bool(settings.get("use_fwhm_edge_diameters", False)),
+        prefer_edge_fwhm_baseline=bool(settings.get("measure_diameters_from_raw_image", False)),
         constriction_length=float(
             settings.get("constriction_length_um", 40.0)
             if constriction_length is None
@@ -123,9 +126,9 @@ def constriction_strategy_kwargs(
             if constriction_spacing is None
             else constriction_spacing
         ),
-        viscosity_law=settings.get("viscosity_law", "pries"),
+        viscosity_law=run_viscosity_law(settings),
         haematocrit=float(settings.get("haematocrit", 0.45)),
-        diameter_basis=settings.get("diameter_basis", "plasma_column"),
+        diameter_basis=run_diameter_basis(settings),
         constriction_probability=1.0 if probability is None else float(probability),
         default_constriction_factor=1.0 if factor is None else float(factor),
         pericyte_mask_path=settings.get("pericyte_mask_path"),
@@ -133,10 +136,37 @@ def constriction_strategy_kwargs(
         max_assignment_distance_um=settings.get("pericyte_max_assignment_distance_um", 3.0),
         min_pericyte_diameter_um=settings.get("pericyte_min_diameter_um", 5.0),
         max_pericyte_diameter_um=settings.get("pericyte_max_diameter_um", 12.0),
-        axis_order=settings.get("image_axis_order", CANONICAL_AXIS_ORDER),
+        axis_order=axis_order_for_run(settings),
         seed=settings.get("pericyte_constriction_seed"),
         voxel_size_override_xyz=settings.get("voxel_size_override_xyz"),
         voxel_size_policy=settings.get("voxel_size_policy", "auto"),
+        pericyte_mask_placed=pericyte_mask_placed,
+    )
+
+
+def placed_pericyte_mask(
+    graph: nx.MultiGraph, settings: Mapping[str, Any]
+) -> pericyte_mask_strategy.PlacedPericyteMask | None:
+    """The pericyte mask *settings* constrict from, read and placed on
+    *graph* once (:func:`~haemolynx.haemodynamics.pericyte_mask.place_pericyte_mask`)
+    with the arguments :func:`constriction_strategy_kwargs` gives the
+    strategy, and on disk under the low-RAM option (``use_memmap_loading``);
+    None when the settings take no mask."""
+    arguments = constriction_strategy_kwargs(settings, diameter_by_branch_order={})
+    if not arguments["use_pericyte_mask_constriction"] or arguments["pericyte_mask_path"] in (None, ""):
+        return None
+    return pericyte_mask_strategy.place_pericyte_mask(
+        graph,
+        arguments["pericyte_mask_path"],
+        h5_dataset_name=arguments["pericyte_mask_h5_dataset_name"],
+        axis_order=arguments["axis_order"],
+        voxel_size_override_xyz=arguments["voxel_size_override_xyz"],
+        voxel_size_policy=arguments["voxel_size_policy"],
+        max_assignment_distance_um=arguments["max_assignment_distance_um"],
+        min_pericyte_diameter_um=arguments["min_pericyte_diameter_um"],
+        max_pericyte_diameter_um=arguments["max_pericyte_diameter_um"],
+        use_memmap=bool(settings.get("use_memmap_loading")),
+        memmap_directory=settings.get("memmap_directory"),
     )
 
 
@@ -167,6 +197,7 @@ def set_resistances_for_constriction_strategy(
     seed: int | None = None,
     voxel_size_override_xyz=None,
     voxel_size_policy: str = "auto",
+    pericyte_mask_placed: pericyte_mask_strategy.PlacedPericyteMask | None = None,
 ) -> tuple[nx.MultiGraph, str, dict[str, Any]]:
     """Apply one constriction strategy to ``graph``.
 
@@ -183,6 +214,10 @@ def set_resistances_for_constriction_strategy(
     *default_constriction_factor* (settings: ``pericyte_constriction_factor``)
     applies to every branch order; keys in *constriction_factor_by_branch_order*
     replace that base for the listed orders only.
+
+    *pericyte_mask_placed* is the mask already read and placed on this
+    network (:func:`placed_pericyte_mask`); the mask strategy reads it from
+    disk without one.
     """
     # Every order on the graph, not only the table's: a vessel past
     # max_branch_order still has its own diameter, and it takes the default
@@ -228,6 +263,7 @@ def set_resistances_for_constriction_strategy(
             seed=seed,
             voxel_size_override_xyz=voxel_size_override_xyz,
             voxel_size_policy=voxel_size_policy,
+            placed=pericyte_mask_placed,
         )
         return graph, PERICYTE_MASK_STRATEGY, results
 

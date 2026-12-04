@@ -4,19 +4,18 @@ from __future__ import annotations
 import inspect
 import pickle
 from pathlib import Path
-from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
+import pytest
 
 from haemolynx.graph import cut_graph_at_large_vessel_volumes
 from haemolynx.gui.results import NODES, VESSELS, ResultLayers, edge_polylines
-from haemolynx.pipeline import default_schema
+from haemolynx.pipeline import default_schema, preflight
 from haemolynx.pipeline.checks import (
-    check_ilastik_vessel_mask_prerequisites,
     check_large_vessel_branch_order_mode_prerequisites,
-    check_large_vessel_cut_when_masks_enabled,
     check_thick_vessel_restriction_prerequisites,
+    ilastik_segments_vessel_masks,
 )
 from haemolynx.pipeline.stages import (
     BoundaryNodes,
@@ -117,7 +116,7 @@ def _through_volume_orphan_graph() -> tuple[nx.MultiGraph, np.ndarray, np.ndarra
 
 def test_schema_defaults_and_requires_for_volume_cut():
     schema = default_schema()
-    assert schema["cut_network_at_large_vessel_volumes"].default is True
+    assert schema["cut_network_at_large_vessel_volumes"].default is False
     assert schema["remove_orphaned_branches_outside_large_vessel_volumes"].default is False
     assert schema["orphaned_branch_max_edge_count"].default == 3
     assert schema["cut_network_at_large_vessel_volumes"].requires == (
@@ -396,6 +395,8 @@ def _assign_boundaries_settings(**overrides):
         {
             "automated_vessel_assignment": True,
             "use_large_vessel_masks": True,
+            # An arteriole/venule pair: with no venule mask the masks are global.
+            "large_venule_mask_path": "large_venule_mask.tif",
             "cut_network_at_large_vessel_volumes": True,
             "remove_orphaned_branches_outside_large_vessel_volumes": False,
             "orphaned_branch_max_edge_count": 3,
@@ -415,7 +416,7 @@ def _assign_boundaries_settings(**overrides):
             "venule_boundary_node_volumes": [],
             "inlet_node_coordinates": [],
             "outlet_node_coordinates": [],
-            "remove_disconnected_io_components_after_final_assignment": False,
+            "boundary_handling": "leave_unsolved",
         }
     )
     settings.update(overrides)
@@ -719,7 +720,7 @@ def test_preflight_warns_below_threshold_and_names_the_source_data_tier(tmp_path
             "input_path": str(real_input),
             "use_ilastik_segmentation": False,
             "image_axis_order": "zyx",
-            "vtk_output_prefix": str(tmp_path / "out" / "run"),
+            "output_dir": str(tmp_path / "out"),
             "final_render_mode": "3d",
             "voxel_size_override_xyz": None,
             "voxel_size_policy": "auto",
@@ -755,7 +756,7 @@ def test_preflight_passes_above_threshold(tmp_path, monkeypatch):
             "input_path": str(real_input),
             "use_ilastik_segmentation": False,
             "image_axis_order": "zyx",
-            "vtk_output_prefix": str(tmp_path / "out" / "run"),
+            "output_dir": str(tmp_path / "out"),
             "final_render_mode": "3d",
             "voxel_size_override_xyz": None,
             "voxel_size_policy": "auto",
@@ -814,40 +815,44 @@ def test_napari_empty_post_cut_graph_emits_empty_vessel_and_node_layers():
     assert results._graph is post_cut
 
 
-def test_default_schema_cuts_interior_edges_with_large_mask_assignment(
+def test_large_mask_assignment_cuts_only_once_the_cut_is_ticked(
     tmp_path, monkeypatch
 ):
-    """Large-mask assignment with schema defaults must cut without a second opt-in."""
-    G, arteriole, venule = _crossing_chain_graph()
-    network = _network_for_cut(G, arteriole, venule, tmp_path)
-    schema = default_schema()
-    settings = schema.defaults()
-    settings.update(
-        {
-            "input_path": tmp_path / "stack.tif",
-            "plot_dir": tmp_path,
-            "automated_vessel_assignment": True,
-            "use_large_vessel_masks": True,
-            "automated_vessel_assignment_fast_mode": False,
-            "automated_vessel_assignment_enable_overlap_cleanup": False,
-            "automated_vessel_assignment_use_legacy_mode": True,
-            "large_vessel_assignment_max_dilation_microns": 0.0,
-            "write_fast_mode_preassignment_large_vessel_debug_3d_html": False,
-            "use_small_vessel_masks_for_boundary_assignment": False,
-            "inlet_nodes": [],
-            "outlet_nodes": [],
-            "arteriole_boundary_nodes": [],
-            "venule_boundary_nodes": [],
-            "arteriole_boundary_node_coordinates": [],
-            "venule_boundary_node_coordinates": [],
-            "arteriole_boundary_node_volumes": [],
-            "venule_boundary_node_volumes": [],
-            "inlet_node_coordinates": [],
-            "outlet_node_coordinates": [],
-            "remove_disconnected_io_components_after_final_assignment": False,
-        }
-    )
-    assert settings["cut_network_at_large_vessel_volumes"] is True
+    """The cut is off by default (Harvey, 2026-11-04): large-mask assignment
+    with the schema's defaults keeps the vessels inside the large masks, and
+    cuts them away only once the cut is ticked."""
+
+    def defaults_with_large_masks(**overrides):
+        settings = default_schema().defaults()
+        settings.update(
+            {
+                "input_path": tmp_path / "stack.tif",
+                "plot_dir": tmp_path,
+                "automated_vessel_assignment": True,
+                "use_large_vessel_masks": True,
+                # An arteriole/venule pair: with no venule mask the masks are global.
+                "large_venule_mask_path": "large_venule_mask.tif",
+                "automated_vessel_assignment_fast_mode": False,
+                "automated_vessel_assignment_enable_overlap_cleanup": False,
+                "automated_vessel_assignment_use_legacy_mode": True,
+                "large_vessel_assignment_max_dilation_microns": 0.0,
+                "write_fast_mode_preassignment_large_vessel_debug_3d_html": False,
+                "use_small_vessel_masks_for_boundary_assignment": False,
+                "inlet_nodes": [],
+                "outlet_nodes": [],
+                "arteriole_boundary_nodes": [],
+                "venule_boundary_nodes": [],
+                "arteriole_boundary_node_coordinates": [],
+                "venule_boundary_node_coordinates": [],
+                "arteriole_boundary_node_volumes": [],
+                "venule_boundary_node_volumes": [],
+                "inlet_node_coordinates": [],
+                "outlet_node_coordinates": [],
+                "boundary_handling": "leave_unsolved",
+                **overrides,
+            }
+        )
+        return settings
 
     monkeypatch.setattr(
         "haemolynx.graph.select_terminal_nodes_from_large_vessel_masks_progressive_dilation",
@@ -860,18 +865,37 @@ def test_default_schema_cuts_interior_edges_with_large_mask_assignment(
         "haemolynx.visualization.visualize_3d_plotly_large_vessel_assignment",
         lambda *args, **kwargs: None,
     )
-
-    assign_boundaries(settings, network)
-
+    G, arteriole, venule = _crossing_chain_graph()
     cut_volume = arteriole | venule
+
+    settings = defaults_with_large_masks()
+    assert settings["cut_network_at_large_vessel_volumes"] is False
+    kept = _network_for_cut(G.copy(), arteriole, venule, tmp_path)
+    assign_boundaries(settings, kept)
+    assert set(kept.graph.nodes) == {0, 1}
+    assert any(
+        _edge_has_interior_voxel(data, cut_volume)
+        for _u, _v, data in kept.graph.edges(data=True)
+    )
+
+    network = _network_for_cut(G.copy(), arteriole, venule, tmp_path)
+    assign_boundaries(
+        defaults_with_large_masks(cut_network_at_large_vessel_volumes=True), network
+    )
     assert network.graph.number_of_edges() == 1
     assert 1 not in network.graph.nodes
     for _u, _v, data in network.graph.edges(data=True):
         assert not _edge_has_interior_voxel(data, cut_volume)
 
 
-def test_assign_boundaries_rewrites_graph_pickle_after_cut(tmp_path, monkeypatch):
+def test_the_cut_leaves_graph_buildings_pickle_and_gives_its_ends_a_kind(tmp_path, monkeypatch):
+    """Regression: the cut wrote its network over ``{stem}_graph.pkl``, graph
+    building's own file, so a run loading it (``do_graph_building`` off) got
+    the large vessels already cut away whatever its masks and cut now said.
+    And the ends the cut made carried no dead-end kind, which every other
+    dead end does."""
     G, arteriole, venule = _crossing_chain_graph()
+    built = set(G.nodes)
     stem = "stack"
     input_path = tmp_path / f"{stem}.tif"
     input_path.write_bytes(b"x")
@@ -883,7 +907,6 @@ def test_assign_boundaries_rewrites_graph_pickle_after_cut(tmp_path, monkeypatch
     graph_path = tmp_path / f"{stem}_graph.pkl"
     with graph_path.open("wb") as handle:
         pickle.dump(G, handle)
-    assert G.number_of_edges() == 1
 
     monkeypatch.setattr(
         "haemolynx.graph.select_terminal_nodes_from_large_vessel_masks_progressive_dilation",
@@ -901,42 +924,63 @@ def test_assign_boundaries_rewrites_graph_pickle_after_cut(tmp_path, monkeypatch
 
     with graph_path.open("rb") as handle:
         restored = pickle.load(handle)
-    assert restored.number_of_edges() == network.graph.number_of_edges()
-    assert restored.number_of_edges() == 1
-    assert set(restored.nodes) == set(network.graph.nodes)
+    assert set(restored.nodes) == built
+    assert set(network.graph.nodes) != built, "the cut did change the network"
+    cut_ends = [
+        node for node, data in network.graph.nodes(data=True)
+        if data.get("cut_from_large_vessel") and network.graph.degree(node) == 1
+    ]
+    assert cut_ends
+    assert all(network.graph.nodes[node].get("dead_end_kind") for node in cut_ends)
 
 
-def test_preflight_warns_when_large_masks_on_and_cut_off():
-    report = check_large_vessel_cut_when_masks_enabled(
-        {
-            "use_large_vessel_masks": True,
-            "automated_vessel_assignment": True,
-            "cut_network_at_large_vessel_volumes": False,
-        }
-    )
-    assert report.warnings
-    assert any("cut_network_at_large_vessel_volumes" in warning for warning in report.warnings)
+def test_a_saved_graph_an_earlier_run_cut_is_warned_about_when_loaded(tmp_path, caplog):
+    """Graph files written before the cut stopped overwriting them hold the cut
+    network: loading one says so, since its large vessels are gone."""
+    import logging
 
-    clear = check_large_vessel_cut_when_masks_enabled(
-        {
-            "use_large_vessel_masks": True,
-            "automated_vessel_assignment": True,
-            "cut_network_at_large_vessel_volumes": True,
-        }
-    )
-    assert not clear.warnings
+    from haemolynx.pipeline.stages import build_network
+
+    G, arteriole, venule = _crossing_chain_graph()
+    cut = cut_graph_at_large_vessel_volumes(G, arteriole, venule, voxel_size_zyx=VOXEL_SIZE)
+    input_path = tmp_path / "stack.tif"
+    input_path.write_bytes(b"x")
+    with (tmp_path / "stack_graph.pkl").open("wb") as handle:
+        pickle.dump(cut, handle)
+    settings = {
+        **default_schema().defaults(),
+        "input_path": str(input_path),
+        "plot_dir": tmp_path,
+        "do_graph_building": False,
+        "visualize_results": False,
+    }
+    volume = _network_for_cut(G, arteriole, venule, tmp_path).volume
+
+    with caplog.at_level(logging.WARNING, logger="haemolynx.pipeline.stages"):
+        build_network(settings, volume, default_schema())
+
+    assert any("already cut at the large-vessel masks" in record.message for record in caplog.records)
 
 
-def test_preflight_softens_cut_off_warning_when_large_vessel_mode_is_on():
-    report = check_large_vessel_cut_when_masks_enabled(
-        {
-            "use_large_vessel_masks": True,
-            "automated_vessel_assignment": True,
-            "cut_network_at_large_vessel_volumes": False,
-            "assign_large_vessel_branch_orders": True,
-        }
-    )
-    assert not report.warnings
+def test_preflight_says_nothing_of_the_cut_left_off_by_default(tmp_path):
+    """Regression: preflight warned whenever the large masks were used with
+    the cut off, and told the user to turn it on. Off is the default now
+    (Harvey, 2026-11-04), so the large masks used at the defaults hear nothing
+    of the cut."""
+    schema = default_schema()
+    settings = {
+        **schema.defaults(),
+        "input_path": str(tmp_path / "stack.tif"),
+        "automated_vessel_assignment": True,
+        "use_large_vessel_masks": True,
+        "large_arteriole_mask_path": str(tmp_path / "large_arteriole.tif"),
+        "large_venule_mask_path": str(tmp_path / "large_venule.tif"),
+    }
+    assert settings["cut_network_at_large_vessel_volumes"] is False
+
+    report = preflight(settings, schema)
+
+    assert not [w for w in report.warnings if "cut_network_at_large_vessel_volumes" in w]
 
 
 _LARGE_VESSEL_MODE_SETTINGS = {
@@ -949,18 +993,27 @@ _LARGE_VESSEL_MODE_SETTINGS = {
 }
 
 
-def test_preflight_errors_when_large_vessel_mode_and_cut_are_both_on():
+def test_preflight_reads_large_vessel_mode_as_off_under_the_cut():
+    """Ticking the cut back on hides assign_large_vessel_branch_orders in the
+    panel (it requires the cut off), so the run reads it as off: no error on
+    a switch the user cannot see -- the cut simply runs."""
     settings = {**_LARGE_VESSEL_MODE_SETTINGS, "cut_network_at_large_vessel_volumes": True}
     report = check_large_vessel_branch_order_mode_prerequisites(settings)
-    assert report.errors
-    assert any("cut_network_at_large_vessel_volumes" in message for message in report.errors)
+    assert not report.errors
+    assert not report.warnings
 
 
-def test_preflight_errors_when_large_vessel_mode_missing_a_prerequisite():
-    settings = {**_LARGE_VESSEL_MODE_SETTINGS, "use_large_vessel_masks": False}
+@pytest.mark.parametrize(
+    "unticked", ["use_large_vessel_masks", "automated_vessel_assignment"]
+)
+def test_preflight_ignores_large_vessel_mode_left_on_under_an_unticked_gate(unticked):
+    """Regression: unticking "Use large vessel masks" (or the automated
+    assignment above it) hid this switch but kept it on, and preflight then
+    failed the run on it."""
+    settings = {**_LARGE_VESSEL_MODE_SETTINGS, unticked: False}
     report = check_large_vessel_branch_order_mode_prerequisites(settings)
-    assert report.errors
-    assert any("use_large_vessel_masks" in message for message in report.errors)
+    assert not report.errors
+    assert not report.warnings
 
 
 def test_preflight_large_vessel_mode_works_without_thick_vessel_skeletonisation():
@@ -997,60 +1050,30 @@ def test_preflight_large_vessel_mode_prerequisites_no_op_when_mode_is_off():
     assert not report.warnings
 
 
-def test_preflight_ilastik_vessel_mask_prerequisites_no_op_when_both_flags_off():
-    report = check_ilastik_vessel_mask_prerequisites({})
-    assert not report.errors
+def test_no_vessel_mask_is_segmented_with_both_ilastik_flags_off():
+    assert not ilastik_segments_vessel_masks({})
 
 
-def test_preflight_errors_when_ilastik_large_vessel_segmentation_missing_a_prerequisite():
-    """Regression: the schema's own `requires` only warns (IneffectiveSettingWarning)
-
-    for a raw settings dict, so this flag could reach the segmentation stage
-    as a silent no-op with no prerequisite check anywhere -- unlike the
-    structurally identical assign_large_vessel_branch_orders chain above.
-    """
-    settings = {
-        "use_ilastik_large_vessel_segmentation": True,
-        "use_large_vessel_masks": False,
-        "automated_vessel_assignment": True,
-    }
-    report = check_ilastik_vessel_mask_prerequisites(settings)
-    assert report.errors
-    assert any("use_large_vessel_masks" in message for message in report.errors)
-
-
-def test_preflight_ilastik_large_vessel_segmentation_clean_when_fully_configured():
-    settings = {
-        "use_ilastik_large_vessel_segmentation": True,
-        "use_large_vessel_masks": True,
-        "automated_vessel_assignment": True,
-    }
-    report = check_ilastik_vessel_mask_prerequisites(settings)
-    assert not report.errors
-
-
-def test_preflight_errors_when_ilastik_small_vessel_segmentation_missing_a_prerequisite():
-    settings = {
-        "use_ilastik_small_vessel_segmentation": True,
-        "use_small_vessel_masks_for_boundary_assignment": False,
-        "automated_vessel_assignment": True,
-    }
-    report = check_ilastik_vessel_mask_prerequisites(settings)
-    assert report.errors
-    assert any(
-        "use_small_vessel_masks_for_boundary_assignment" in message
-        for message in report.errors
+@pytest.mark.parametrize(
+    "flag, switch",
+    [
+        ("use_ilastik_large_vessel_segmentation", "use_large_vessel_masks"),
+        (
+            "use_ilastik_small_vessel_segmentation",
+            "use_small_vessel_masks_for_boundary_assignment",
+        ),
+    ],
+)
+def test_an_ilastik_mask_flag_counts_only_while_its_masks_are_in_use(flag, switch):
+    """A vessel-mask ilastik switch left on under an unticked mask switch (or
+    an unticked automated assignment) is hidden in the panel and runs
+    nothing; it used to fail preflight instead."""
+    in_use = {flag: True, switch: True, "automated_vessel_assignment": True}
+    assert ilastik_segments_vessel_masks(in_use)
+    assert not ilastik_segments_vessel_masks({**in_use, switch: False})
+    assert not ilastik_segments_vessel_masks(
+        {**in_use, "automated_vessel_assignment": False}
     )
-
-
-def test_preflight_ilastik_small_vessel_segmentation_clean_when_fully_configured():
-    settings = {
-        "use_ilastik_small_vessel_segmentation": True,
-        "use_small_vessel_masks_for_boundary_assignment": True,
-        "automated_vessel_assignment": True,
-    }
-    report = check_ilastik_vessel_mask_prerequisites(settings)
-    assert not report.errors
 
 
 def test_preflight_thick_vessel_restriction_no_op_when_off():
@@ -1069,7 +1092,11 @@ def test_preflight_thick_vessel_restriction_no_op_when_unset():
 
 def test_preflight_thick_vessel_restriction_errors_for_large_without_its_mask():
     report = check_thick_vessel_restriction_prerequisites(
-        {"skeleton_thick_vessel_restrict_to_mask": "large", "use_large_vessel_masks": False}
+        {
+            "use_thick_vessel_skeletonisation": True,
+            "skeleton_thick_vessel_restrict_to_mask": "large",
+            "use_large_vessel_masks": False,
+        }
     )
     assert report.errors
     assert any("use_large_vessel_masks" in message for message in report.errors)
@@ -1078,6 +1105,7 @@ def test_preflight_thick_vessel_restriction_errors_for_large_without_its_mask():
 def test_preflight_thick_vessel_restriction_errors_for_small_without_its_mask():
     report = check_thick_vessel_restriction_prerequisites(
         {
+            "use_thick_vessel_skeletonisation": True,
             "skeleton_thick_vessel_restrict_to_mask": "small",
             "use_small_vessel_masks_for_boundary_assignment": False,
         }
@@ -1091,7 +1119,9 @@ def test_preflight_thick_vessel_restriction_errors_for_small_without_its_mask():
 
 def test_preflight_thick_vessel_restriction_errors_for_both_missing_either():
     settings = {
+        "use_thick_vessel_skeletonisation": True,
         "skeleton_thick_vessel_restrict_to_mask": "both",
+        "automated_vessel_assignment": True,
         "use_large_vessel_masks": True,
         "use_small_vessel_masks_for_boundary_assignment": False,
     }
@@ -1104,9 +1134,41 @@ def test_preflight_thick_vessel_restriction_errors_for_both_missing_either():
     assert not any("use_large_vessel_masks" in message for message in report.errors)
 
 
+def test_preflight_thick_vessel_restriction_names_an_unticked_automated_assignment():
+    """The masks load only under automated_vessel_assignment, so a mask switch
+    left on under it unticked does not count."""
+    report = check_thick_vessel_restriction_prerequisites(
+        {
+            "use_thick_vessel_skeletonisation": True,
+            "skeleton_thick_vessel_restrict_to_mask": "large",
+            "automated_vessel_assignment": False,
+            "use_large_vessel_masks": True,
+        }
+    )
+    assert any("automated_vessel_assignment" in message for message in report.errors)
+    assert not any("use_large_vessel_masks" in message for message in report.errors)
+
+
+def test_preflight_thick_vessel_restriction_no_op_while_thick_skeletonisation_is_off():
+    """Only thickness-gated skeletonisation reads the restriction: with it off
+    the choice is greyed and keeps its value, and a run without the masks it
+    names must still pass. It used to be refused for them."""
+    settings = {
+        "use_thick_vessel_skeletonisation": False,
+        "skeleton_thick_vessel_restrict_to_mask": "both",
+        "use_large_vessel_masks": False,
+        "use_small_vessel_masks_for_boundary_assignment": False,
+    }
+    assert not check_thick_vessel_restriction_prerequisites(settings).errors
+    settings["use_thick_vessel_skeletonisation"] = True
+    assert check_thick_vessel_restriction_prerequisites(settings).errors
+
+
 def test_preflight_thick_vessel_restriction_clean_when_fully_configured():
     settings = {
+        "use_thick_vessel_skeletonisation": True,
         "skeleton_thick_vessel_restrict_to_mask": "both",
+        "automated_vessel_assignment": True,
         "use_large_vessel_masks": True,
         "use_small_vessel_masks_for_boundary_assignment": True,
     }
@@ -1288,7 +1350,7 @@ def _post_cut_pipeline_graphs():
 
 def test_post_cut_graph_identity_through_diameters_and_solve(tmp_path, monkeypatch):
     """One MultiGraph object from cut through diameters and solve."""
-    from haemolynx.pipeline.stages import HaemodynamicModel, assign_diameters, solve
+    from haemolynx.pipeline.stages import assign_diameters, solve
 
     pre_cut, post_cut, arteriole, venule = _post_cut_pipeline_graphs()
     network = _network_for_cut(pre_cut, arteriole, venule, tmp_path)
@@ -1398,3 +1460,77 @@ def test_napari_build_haemodynamic_model_does_not_restore_pre_cut_vessels():
         HaemodynamicModel(graph=pre_cut),
     )
     assert results._graph is post_cut
+
+
+# --- a cut terminal counts as inside the mask it was cut off at ------------------
+
+
+def _chain_through_both_masks():
+    """One edge along x from inside an arteriole mask (x < 10) to inside a
+    venule mask (x >= 30)."""
+    from haemolynx.graph.cut_at_large_vessel_volumes import CUT_FROM_LARGE_VESSEL
+
+    art = np.zeros((5, 5, 40), dtype=bool)
+    ven = np.zeros_like(art)
+    art[:, :, 0:10] = True
+    ven[:, :, 30:40] = True
+    G = nx.MultiGraph()
+    G.add_node(0, pos=(2.0, 2.0, 0.0))
+    G.add_node(1, pos=(2.0, 2.0, 39.0))
+    G.add_edge(0, 1, voxels=[(2.0, 2.0, float(x)) for x in range(0, 40)], length=39.0)
+    return G, art, ven, CUT_FROM_LARGE_VESSEL
+
+
+def test_cut_terminals_are_tagged_with_the_mask_they_were_cut_off_at():
+    G, art, ven, tag = _chain_through_both_masks()
+
+    result = cut_graph_at_large_vessel_volumes(G, art, ven, voxel_size_zyx=(1.0, 1.0, 1.0))
+
+    tags = {tuple(result.nodes[n]["pos"]): result.nodes[n].get(tag) for n in result.nodes}
+    assert tags == {(2.0, 2.0, 10.0): "arteriole", (2.0, 2.0, 29.0): "venule"}
+
+
+def test_the_terminal_selectors_find_cut_terminals_at_zero_dilation():
+    """Regression: a cut terminal sits one sample outside the mask, so with
+    the default 0 um dilation no selector found it -- the default run (cut
+    on, dilation 0) could never find an inlet."""
+    from haemolynx.graph import (
+        select_terminal_nodes_from_large_vessel_masks,
+        select_terminal_nodes_from_large_vessel_masks_progressive_dilation,
+    )
+    from haemolynx.graph.confidence_vessel_assignment import (
+        select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidence,
+    )
+
+    G, art, ven, _tag = _chain_through_both_masks()
+    cut = cut_graph_at_large_vessel_volumes(G, art, ven, voxel_size_zyx=(1.0, 1.0, 1.0))
+    by_x = {round(cut.nodes[n]["pos"][2]): n for n in cut.nodes}
+    inlet, outlet = by_x[10], by_x[29]
+
+    assert select_terminal_nodes_from_large_vessel_masks_progressive_dilation(
+        cut, art, ven, voxel_size_zyx=(1.0, 1.0, 1.0), max_dilation_microns=0.0,
+    ) == ([inlet], [outlet])
+    assert select_terminal_nodes_from_large_vessel_masks(
+        cut, art, ven, voxel_size_zyx=(1.0, 1.0, 1.0),
+    ) == ([inlet], [outlet])
+    robust = select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidence(
+        cut, art, ven, voxel_size_zyx=(1.0, 1.0, 1.0), max_dilation_microns=0.0,
+    )
+    assert (robust["input_nodes"], robust["output_nodes"]) == ([inlet], [outlet])
+
+
+def test_the_default_cut_and_zero_dilation_assign_the_cut_terminals(tmp_path):
+    """The stage with the cut on and the schema's 0 um dilation, the real
+    selector: it used to raise 'found no terminal nodes in the arteriole
+    mask'."""
+    G, art, ven, _tag = _chain_through_both_masks()
+    network = _network_for_cut(G, art, ven, tmp_path)
+    settings = _assign_boundaries_settings(plot_dir=tmp_path, visualize_results=False)
+    assert settings["cut_network_at_large_vessel_volumes"] is True
+    assert settings["large_vessel_assignment_max_dilation_microns"] == 0.0
+
+    boundaries = assign_boundaries(settings, network)
+
+    cut = boundaries.graph
+    assert [round(cut.nodes[n]["pos"][2]) for n in settings["inlet_nodes"]] == [10]
+    assert [round(cut.nodes[n]["pos"][2]) for n in settings["outlet_nodes"]] == [29]

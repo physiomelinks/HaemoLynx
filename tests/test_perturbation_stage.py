@@ -110,14 +110,17 @@ def _settings(tmp_path: Path, perturbations: list[dict], **extra) -> dict:
     values.update(
         {
             "input_path": tmp_path / "input.tif",
-            "vtk_output_prefix": tmp_path / "out" / "run",
+            "output_dir": tmp_path / "out",
             "plot_dir": tmp_path / "plots",
             "run_haemodynamics": True,
             "run_perturbations": True,
             "perturbations": perturbations,
+            # The per-order table, not one diameter for every order: ticked,
+            # all_diams_const wins over a table (the Diameters review).
+            "all_diams_const": False,
             "diameter_by_branch_order": dict(DIAMETERS),
             "constriction_by_branch_order": {order: 0.6 for order in DIAMETERS},
-            "use_fwhm_edge_diameters": False,
+            "measure_diameters_from_raw_image": False,
             "viscosity_law": "constant",
             # A four-point sweep: enough to draw a curve, quick enough to run
             # in a unit test.
@@ -152,7 +155,32 @@ def _run(tmp_path: Path, perturbations: list[dict], **extra) -> PerturbationRun:
         _model(),
         _boundaries(),
         SCHEMA,
+        network=_network_for(perturbations),
     )
+
+
+def _network_for(perturbations: list[dict]):
+    """The run's network, for a list holding the measured constriction,
+    which reads its diameters off the run's segmentation; None otherwise, as
+    the other types run without one."""
+    measured = any(entry.get("type") == "pericyte_measured_constriction" for entry in perturbations)
+    return _segmented_network() if measured else None
+
+
+#: The grid of the masks below: the network's centreline runs along x at
+#: y = z = 0, one voxel a micron.
+MASK_SHAPE = (3, 3, len(BRANCH_ORDERS) * int(EDGE_LENGTH_UM) + 1)
+
+
+def _segmented_network():
+    """A run's network as `run_perturbations` reads it: a segmentation of
+    the vessels as a 2 x 2 voxel bar along the centreline (the corner of a
+    tube centred on the volume's edge), one width all along."""
+    from types import SimpleNamespace
+
+    segmentation = np.zeros(MASK_SHAPE, dtype=np.uint8)
+    segmentation[:2, :2, :] = 1
+    return SimpleNamespace(volume=SimpleNamespace(image=segmentation, voxel_size_zyx=(1.0, 1.0, 1.0)))
 
 
 def _resistances(graph: nx.MultiGraph) -> dict[tuple, float]:
@@ -303,6 +331,51 @@ CAPILLARY_BLOCK = {
         "capillary_block_probability": 0.5,
     },
 }
+
+def _capillary_block_mask_file() -> Path:
+    """A mask of one block on the first B01 vessel, written once: the
+    entries here are module constants, so the file cannot be a tmp_path's.
+    Without a segmentation the graph's lumens stand in for the vessels."""
+    import tempfile
+
+    import tifffile
+
+    mask = np.zeros(MASK_SHAPE, dtype=np.uint8)
+    mask[0, 0, 600:603] = 1
+    path = Path(tempfile.mkdtemp(prefix="haemolynx_block_mask_")) / "blocks.tif"
+    tifffile.imwrite(str(path), mask)
+    return path
+
+
+CAPILLARY_BLOCK_MASK = {
+    "name": "capillary_stall_mask",
+    "type": "capillary_block_mask",
+    "overrides": {"capillary_block_mask_path": str(_capillary_block_mask_file())},
+}
+
+
+def _pericyte_mask_file() -> Path:
+    """One pericyte of a pericyte's size on the first B01 vessel, inside
+    `_segmented_network`'s bar, written once like the block mask."""
+    import tempfile
+
+    import tifffile
+
+    mask = np.zeros(MASK_SHAPE, dtype=np.uint8)
+    mask[:2, :2, 592:609] = 1
+    path = Path(tempfile.mkdtemp(prefix="haemolynx_pericyte_mask_")) / "pericytes.tif"
+    tifffile.imwrite(str(path), mask)
+    return path
+
+
+MEASURED_CONSTRICTION = {
+    "name": "pericytes_as_measured",
+    "type": "pericyte_measured_constriction",
+    "overrides": {
+        "use_pericyte_mask_constriction": True,
+        "pericyte_mask_path": str(_pericyte_mask_file()),
+    },
+}
 NO_OP = {"name": "placeholder", "type": "none", "overrides": {}}
 
 #: One worked entry per type, keyed by the type it exercises. What the guards
@@ -324,7 +397,9 @@ ENTRY_FOR_TYPE: dict[str, dict] = {
     "pericyte_length_sweep": LENGTH_SWEEP,
     "pericyte_diameter_change": PERICYTE_TONE,
     "arteriole_and_pericyte_diameter_change": ARTERIOLE_AND_PERICYTE,
+    "pericyte_measured_constriction": MEASURED_CONSTRICTION,
     "capillary_block": CAPILLARY_BLOCK,
+    "capillary_block_mask": CAPILLARY_BLOCK_MASK,
 }
 
 #: One entry of every single re-solve type (not `none`, not a sweep): the ones
@@ -443,7 +518,7 @@ def test_each_type_writes_its_own_directory_and_files(tmp_path, perturbation_typ
 def test_unset_perturbation_output_dir_writes_under_the_general_output_folder(
     tmp_path,
 ):
-    """No custom dir: files go under vtk_output_prefix's parent, in {name}_{type}."""
+    """No custom dir: files go under output_dir, in {name}_{type}."""
     run = _run(tmp_path, [ARTERIOLE_DILATION])
     result = run.results[0]
     folder = perturbation_folder_name(
@@ -563,6 +638,41 @@ def test_a_pressure_and_capillary_sweep_writes_its_combined_csv(tmp_path):
     assert run.results[0].summary["sweep_points"] == 4
 
 
+def test_the_summary_and_edges_give_the_numbers_worked_by_hand(tmp_path):
+    """Only the headers were checked: a delta of the wrong sign, a percent
+    of the perturbed rather than the baseline, or a ratio upside down would
+    all have passed. A 20% wider arteriole on the line, by hand."""
+    run = _run(tmp_path, [ARTERIOLE_DILATION])
+    model = PoiseuilleModel(constriction_length=40.0, constriction_spacing=100.0, viscosity_law="constant")
+    baseline = sum(model.resistance_of_uniform_segment(EDGE_LENGTH_UM, DIAMETERS[o]) for o in BRANCH_ORDERS)
+    wider = sum(
+        model.resistance_of_uniform_segment(EDGE_LENGTH_UM, DIAMETERS[o] * (1.2 if o == "Art1" else 1.0))
+        for o in BRANCH_ORDERS
+    )
+    folder = run.results[0].output_dir
+
+    with (folder / "art_dilate_20_summary.csv").open(encoding="utf-8") as handle:
+        (row,) = list(csv.DictReader(handle))
+    assert float(row["equivalent_resistance_pa_s_per_m3"]) == pytest.approx(wider, rel=1e-9)
+    assert float(row["baseline_equivalent_resistance_pa_s_per_m3"]) == pytest.approx(baseline, rel=1e-9)
+    assert float(row["delta_vs_baseline_pa_s_per_m3"]) == pytest.approx(wider - baseline, rel=1e-9)
+    assert float(row["percent_change_vs_baseline"]) == pytest.approx((wider - baseline) / baseline * 100, rel=1e-9)
+    flow = float(row["total_inlet_flow_m3_s"])
+    drop = float(row["inlet_pressure_pa"]) - float(row["outlet_pressure_pa"])
+    assert flow == pytest.approx(drop / wider, rel=1e-9)
+    assert abs(float(row["flow_balance_error_m3_s"])) <= 1e-9 * flow
+
+    with (folder / "art_dilate_20_edges.csv").open(encoding="utf-8") as handle:
+        edges = list(csv.DictReader(handle))
+    assert len(edges) == len(BRANCH_ORDERS)
+    for edge, order in zip(edges, BRANCH_ORDERS):
+        expected = 1.2 ** -4 if order == "Art1" else 1.0
+        assert float(edge["resistance_ratio"]) == pytest.approx(expected, rel=1e-12)
+        assert float(edge["baseline_resistance_pa_s_per_m3"]) == pytest.approx(
+            model.resistance_of_uniform_segment(EDGE_LENGTH_UM, DIAMETERS[order]), rel=1e-12
+        )
+
+
 def test_the_summary_says_what_it_did_and_what_it_did_it_to(tmp_path):
     run = _run(tmp_path, [ARTERIOLE_DILATION])
 
@@ -584,6 +694,73 @@ def test_wider_arterioles_lower_the_networks_resistance(tmp_path):
     baseline = run.baseline["equivalent_resistance"]
     assert dilated.summary["equivalent_resistance"] < baseline
     assert narrowed.summary["equivalent_resistance"] > baseline
+
+
+def _record_matrix_kinds(monkeypatch) -> list[bool]:
+    """Whether each perturbation re-solve was handed a sparse matrix."""
+    import scipy.sparse as sp
+
+    import haemolynx.pipeline.stages as stages_module
+
+    kinds: list[bool] = []
+    real = stages_module.solve_pressure_and_boundary_flow
+
+    def recording(conductance, *args, **kwargs):
+        kinds.append(sp.issparse(conductance))
+        return real(conductance, *args, **kwargs)
+
+    monkeypatch.setattr(stages_module, "solve_pressure_and_boundary_flow", recording)
+    return kinds
+
+
+def test_perturbations_re_solve_with_the_runs_haemodynamics_solver(tmp_path, monkeypatch):
+    """haemodynamics_solver reaches every perturbation's re-solve, and the
+    sparse one reports the dense one's resistances to rounding."""
+    kinds = _record_matrix_kinds(monkeypatch)
+    dense = _run(
+        tmp_path / "dense", [ARTERIOLE_DILATION, ARTERIOLE_CONSTRICTION], haemodynamics_solver="dense"
+    )
+    assert kinds and not any(kinds)
+    kinds.clear()
+    sparse = _run(
+        tmp_path / "sparse", [ARTERIOLE_DILATION, ARTERIOLE_CONSTRICTION],
+        haemodynamics_solver="sparse",
+    )
+    assert kinds and all(kinds)
+
+    assert sparse.baseline["equivalent_resistance"] == pytest.approx(
+        dense.baseline["equivalent_resistance"], rel=1e-10
+    )
+    for sparse_result, dense_result in zip(sparse.results, dense.results):
+        assert sparse_result.summary["equivalent_resistance"] == pytest.approx(
+            dense_result.summary["equivalent_resistance"], rel=1e-10
+        )
+
+
+def test_a_perturbation_re_equilibrates_haematocrit_on_the_sparse_solver_too(
+    tmp_path, monkeypatch
+):
+    entry = {
+        "name": "art_dilate_50",
+        "type": "arteriole_diameter_change",
+        "overrides": {"arteriole_diameter_change_percent": 50},
+    }
+    runs = {}
+    for solver in ("dense", "sparse"):
+        settings, model, boundaries = _hct_baseline(
+            tmp_path / solver, [entry], haemodynamics_solver=solver
+        )
+        runs[solver] = run_perturbations(settings, model, boundaries, SCHEMA)
+    dense, sparse = runs["dense"].results[0], runs["sparse"].results[0]
+    assert sparse.ok and dense.ok
+    assert sparse.summary["haematocrit_distribution"]["converged"] is True
+    assert sparse.summary["equivalent_resistance"] == pytest.approx(
+        dense.summary["equivalent_resistance"], rel=1e-9
+    )
+    for u, v, key, data in dense.graph.edges(keys=True, data=True):
+        assert sparse.graph.edges[u, v, key]["discharge_haematocrit"] == pytest.approx(
+            data["discharge_haematocrit"], rel=1e-9
+        )
 
 
 def test_combined_arteriole_and_pericyte_applies_both_mechanisms(tmp_path):
@@ -634,10 +811,12 @@ def test_the_baseline_graph_is_unchanged_by_the_stage(tmp_path):
     geometry_before = _geometry(model.graph)
     attributes_before = _attribute_names(model.graph)
 
-    run_perturbations(
-        _settings(tmp_path, EVERY_TYPE_ONCE), model, _boundaries(), SCHEMA
+    run = run_perturbations(
+        _settings(tmp_path, EVERY_TYPE_ONCE), model, _boundaries(), SCHEMA,
+        network=_network_for(EVERY_TYPE_ONCE),
     )
 
+    assert not run.failures, [(result.name, result.error) for result in run.failures]
     assert _resistances(model.graph) == before
     assert frozenset(model.graph.edges(keys=True)) == edges_before
     _assert_geometry_unmoved(model.graph, geometry_before)
@@ -667,7 +846,9 @@ def test_no_perturbation_type_edits_the_baselines_geometry(
     model = _model()
     before = _geometry(model.graph)
 
-    run = run_perturbations(_settings(tmp_path, [entry]), model, _boundaries(), SCHEMA)
+    run = run_perturbations(
+        _settings(tmp_path, [entry]), model, _boundaries(), SCHEMA, network=_network_for([entry])
+    )
 
     assert run.results[0].error is None, run.results[0].error
     _assert_geometry_unmoved(model.graph, before)
@@ -968,6 +1149,300 @@ def test_a_pericyte_sweep_honours_entry_length_and_spacing(tmp_path):
     )
 
 
+def test_an_unseeded_pericyte_sweep_constricts_one_cohort_at_every_grid_point(tmp_path):
+    """With no pericyte_constriction_seed each grid point drew a cohort of
+    its own, so the curve mixed a dilation's effect with which pericytes
+    happened to be on. The perturbation draws one seed and keeps it."""
+    entry = {
+        "name": "unseeded",
+        "type": "pericyte_dilation_sweep",
+        "overrides": {
+            "pericyte_dilation_min_percent": -2,
+            "pericyte_dilation_max_percent": 2,
+            "pericyte_dilation_step_percent": 1,
+            "constriction_length_um": 10.0,
+            "constriction_spacing_um": 20.0,
+            "use_probabilistic_pericyte_constriction": True,
+            "pericyte_constriction_probability": 0.5,
+        },
+    }
+    run = _run(tmp_path, [entry], pericyte_constriction_seed=None)
+
+    result = run.results[0]
+    assert result.ok, result.error
+    rows = result.sweep_flows.pericyte_sites
+    assert len(rows) == 5
+    # 40 periodic sites on the two capillaries, about half of them on.
+    assert 0 < len(rows[0]) < 40
+    for sites in rows[1:]:
+        assert np.array_equal(sites.edge_index, rows[0].edge_index)
+        assert np.array_equal(sites.arc_length_um, rows[0].arc_length_um)
+    assert isinstance(result.summary["pericyte_constriction_seed_drawn"], int)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {
+            "name": "capillaries_wider",
+            "type": "pericyte_dilation_sweep",
+            "overrides": {
+                "pericyte_dilation_min_percent": 10,
+                "pericyte_dilation_max_percent": 10,
+                "pericyte_dilation_step_percent": 1,
+            },
+        },
+        {
+            "name": "capillaries_wider_spaced",
+            "type": "pericyte_spacing_sweep",
+            "overrides": {
+                "constriction_spacing_min_um": 50.0,
+                "constriction_spacing_max_um": 100.0,
+                "constriction_spacing_step_um": 50.0,
+                "pericyte_geometry_dilation_percent": 10,
+            },
+        },
+    ],
+    ids=["dilation", "spacing"],
+)
+def test_a_pericyte_sweep_dilates_the_capillaries_alone(tmp_path, entry):
+    """Pericytes sit on capillaries, so a pericyte sweep widens them and
+    leaves the arterioles and venules as they were (Harvey, 2026-11-03).
+    With every site's factor 1, the network's resistance is the line's with
+    only its two capillaries 10% wider; every vessel used to widen."""
+    entry = {
+        **entry,
+        "overrides": {
+            **entry["overrides"],
+            "pericyte_constriction_factor": 1.0,
+            "constriction_by_branch_order": {order: 1.0 for order in DIAMETERS},
+        },
+    }
+    run = _run(tmp_path, [entry])
+
+    result = run.results[0]
+    assert result.ok, result.error
+    model = PoiseuilleModel(
+        constriction_length=40.0, constriction_spacing=100.0, viscosity_law="constant"
+    )
+    expected = sum(
+        model.resistance_of_uniform_segment(
+            EDGE_LENGTH_UM, DIAMETERS[order] * (1.1 if order.startswith("B") else 1.0)
+        )
+        for order in BRANCH_ORDERS
+    )
+    rows = _sweep_rows(result)
+    assert rows
+    for row in rows:
+        assert float(row["equivalent_resistance_pa_s_per_m3"]) == pytest.approx(expected, rel=1e-9)
+
+
+def test_a_mask_pericyte_sweep_reads_its_mask_once(tmp_path, monkeypatch):
+    """The mask was read from disk and placed again at every grid point (and
+    every haematocrit pass), then once more for its distribution: six reads
+    for this five-point sweep. One perturbation reads it once."""
+    import functools
+
+    from haemolynx.haemodynamics import pericyte_mask
+
+    reads = []
+    real = pericyte_mask.load_pericyte_mask
+
+    @functools.wraps(real)
+    def counting(*args, **kwargs):
+        reads.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pericyte_mask, "load_pericyte_mask", counting)
+    entry = {
+        "name": "mask_sweep",
+        "type": "pericyte_dilation_sweep",
+        "overrides": {
+            "pericyte_dilation_min_percent": -2,
+            "pericyte_dilation_max_percent": 2,
+            "pericyte_dilation_step_percent": 1,
+            "use_pericyte_mask_constriction": True,
+            "pericyte_mask_path": str(_pericyte_mask_file()),
+        },
+    }
+    run = _run(tmp_path, [entry])
+
+    result = run.results[0]
+    assert result.ok, result.error
+    rows = result.sweep_flows.pericyte_sites
+    assert len(rows) == 5 and all(len(sites) == 1 for sites in rows)
+    assert result.summary["mask_distribution"]["objects_on_vessels"] == 1
+    assert len(reads) == 1
+
+
+def test_a_placed_mask_constricts_as_reading_it_afresh_does(tmp_path):
+    from haemolynx.haemodynamics.constriction_strategy import (
+        constriction_strategy_kwargs,
+        placed_pericyte_mask,
+        set_resistances_for_constriction_strategy,
+    )
+
+    settings = _settings(
+        tmp_path, [],
+        use_pericyte_mask_constriction=True,
+        pericyte_mask_path=str(_pericyte_mask_file()),
+    )
+    fresh, placed = _model().graph, _model().graph
+    kwargs = constriction_strategy_kwargs(settings, diameter_by_branch_order=DIAMETERS)
+    _g, _s, read_here = set_resistances_for_constriction_strategy(fresh, **kwargs)
+    _g, _s, read_once = set_resistances_for_constriction_strategy(
+        placed,
+        **constriction_strategy_kwargs(
+            settings,
+            diameter_by_branch_order=DIAMETERS,
+            pericyte_mask_placed=placed_pericyte_mask(placed, settings),
+        ),
+    )
+
+    assert read_once == read_here
+    assert read_here["active_pericyte_count"] == 1
+    assert _resistances(placed) == _resistances(fresh)
+
+
+def test_a_mask_perturbation_on_a_synthetic_network_is_refused(tmp_path):
+    """A mask lies on an image's voxel grid, and a synthetic network has no
+    image (a surround moves the image's own vessels): its pericytes landed
+    off their vessels without a word, and the measured constriction failed
+    only after the whole run."""
+    entries = [
+        {**MEASURED_CONSTRICTION, "name": "measured"},
+        {**CAPILLARY_BLOCK_MASK, "name": "blocks"},
+        {
+            "name": "mask_tone",
+            "type": "pericyte_diameter_change",
+            "overrides": {
+                "use_pericyte_mask_constriction": True,
+                "pericyte_mask_path": MEASURED_CONSTRICTION["overrides"]["pericyte_mask_path"],
+            },
+        },
+    ]
+    run = _run(tmp_path, [*entries, PERICYTE_TONE], network_source="synthetic")
+
+    by_name = {result.name: result for result in run.results}
+    for entry in entries:
+        assert by_name[entry["name"]].error and "synthetic" in by_name[entry["name"]].error
+    # Periodic sites read no mask: they still run.
+    assert by_name[PERICYTE_TONE["name"]].ok
+
+
+def test_a_pericyte_mask_of_another_image_is_refused(tmp_path):
+    """A mask was placed by its coordinates whatever its shape; a run with a
+    segmentation in hand checks they are one grid."""
+    from types import SimpleNamespace
+
+    entry = {
+        "name": "mask_tone",
+        "type": "pericyte_diameter_change",
+        "overrides": {
+            "use_pericyte_mask_constriction": True,
+            "pericyte_mask_path": MEASURED_CONSTRICTION["overrides"]["pericyte_mask_path"],
+        },
+    }
+    other = SimpleNamespace(volume=SimpleNamespace(
+        image=np.zeros((3, 3, 1000), dtype=np.uint8), voxel_size_zyx=(1.0, 1.0, 1.0)
+    ))
+    run = run_perturbations(_settings(tmp_path, [entry]), _model(), _boundaries(), SCHEMA, network=other)
+    assert "not a mask of this image" in run.results[0].error
+
+    same = run_perturbations(
+        _settings(tmp_path / "same", [entry]), _model(), _boundaries(), SCHEMA, network=_segmented_network()
+    )
+    assert same.results[0].ok, same.results[0].error
+
+
+def test_a_2d_runs_masks_are_read_as_one_slice(tmp_path):
+    """A 2D image is read as a single-slice volume, and a mask saved from it
+    was refused ("Expected a 3D pericyte mask"). The fixture's vessels lie
+    in the plane z = 0."""
+    import tifffile
+
+    pericytes = np.zeros(MASK_SHAPE[1:], dtype=np.uint8)
+    pericytes[:3, 590:612] = 1  # one pericyte of a pericyte's size, on the first B01
+    blocks = np.zeros(MASK_SHAPE[1:], dtype=np.uint8)
+    blocks[0, 600:603] = 1
+    pericyte_path, block_path = tmp_path / "pericytes_2d.tif", tmp_path / "blocks_2d.tif"
+    tifffile.imwrite(str(pericyte_path), pericytes)
+    tifffile.imwrite(str(block_path), blocks)
+    entries = [
+        {
+            "name": "mask_tone",
+            "type": "pericyte_diameter_change",
+            "overrides": {"use_pericyte_mask_constriction": True, "pericyte_mask_path": str(pericyte_path)},
+        },
+        {"name": "stall", "type": "capillary_block_mask", "overrides": {"capillary_block_mask_path": str(block_path)}},
+    ]
+    run = _run(tmp_path, entries)
+
+    tone, stall = run.results
+    assert tone.ok, tone.error
+    assert tone.summary["active_pericyte_count"] == 1
+    assert stall.ok, stall.error
+    assert stall.summary["blocked_vessels"] == 1
+
+
+def test_mask_perturbations_read_their_masks_on_disk_under_the_low_ram_option(tmp_path, monkeypatch):
+    """Under the low-RAM option no step copies a whole volume into RAM; both
+    masks were read whole whatever it said. On disk, the answer is the same
+    to the bit."""
+    import functools
+
+    from haemolynx.haemodynamics import capillary_block_mask, pericyte_mask
+
+    seen: list[type] = []
+    for module, name in ((pericyte_mask, "place_pericytes"), (capillary_block_mask, "blocks_from_mask")):
+        real = getattr(module, name)
+
+        def spy(graph, mask, *args, _real=real, **kwargs):
+            seen.append(type(mask))
+            return _real(graph, mask, *args, **kwargs)
+
+        monkeypatch.setattr(module, name, functools.wraps(real)(spy))
+    entries = [
+        {
+            "name": "mask_tone",
+            "type": "pericyte_diameter_change",
+            "overrides": {
+                "use_pericyte_mask_constriction": True,
+                "pericyte_mask_path": MEASURED_CONSTRICTION["overrides"]["pericyte_mask_path"],
+            },
+        },
+        CAPILLARY_BLOCK_MASK,
+    ]
+    in_ram = _run(tmp_path / "ram", entries)
+    assert np.memmap not in seen
+    seen.clear()
+    on_disk = _run(tmp_path / "disk", entries, use_memmap_loading=True)
+
+    assert seen and all(issubclass(kind, np.memmap) for kind in seen)
+    for ram, disk in zip(in_ram.results, on_disk.results):
+        assert ram.ok and disk.ok, (ram.error, disk.error)
+        assert _resistances(disk.graph) == _resistances(ram.graph)
+        assert disk.summary["equivalent_resistance"] == ram.summary["equivalent_resistance"]
+
+
+def test_a_baseline_solved_otherwise_is_refused(tmp_path):
+    """Run again from this tab after a setting upstream changed, the
+    perturbations re-solved the network with the new settings against a
+    baseline solved with the old: refused, naming what differs."""
+    settings, model, boundaries = _hct_baseline(tmp_path, [ARTERIOLE_DILATION])
+    assert run_perturbations(settings, model, boundaries, SCHEMA).results[0].ok
+
+    for change, named in (
+        ({"inlet_p_bc": 2000.0}, "inlet_p_bc"),
+        ({"outlet_p_bc": 10.0}, "outlet_p_bc"),
+        ({"haematocrit_model": "fixed"}, "haematocrit_model"),
+        ({"haematocrit": 0.3}, "haematocrit"),
+        ({"viscosity_law": "constant"}, "viscosity_law"),
+    ):
+        with pytest.raises(ValueError, match=named):
+            run_perturbations({**settings, **change}, model, boundaries, SCHEMA)
+
+
 def test_the_order_they_are_listed_in_does_not_matter(tmp_path):
     forwards = _run(tmp_path / "forwards", [ARTERIOLE_DILATION, PERICYTE_TONE])
     backwards = _run(tmp_path / "backwards", [PERICYTE_TONE, ARTERIOLE_DILATION])
@@ -1009,7 +1484,7 @@ def test_a_failing_perturbation_is_reported_and_the_others_still_run(tmp_path):
     "name,value",
     (
         ("viscosity_law", "pries"),
-        ("diameter_basis", "anatomical"),
+        ("raw_image_stain", "endothelial"),
         ("haematocrit", 0.3),
     ),
 )
@@ -1065,9 +1540,29 @@ def test_an_override_a_type_does_not_read_is_not_applied(tmp_path):
 # --- progress ----------------------------------------------------------------
 
 
-def test_one_step_is_reported_per_entry(tmp_path):
+def test_one_step_is_reported_per_entry(tmp_path, monkeypatch):
+    """A step reports one just finished: each perturbation's comes after it
+    ran, naming the next. It came before, so the bar was full while the last
+    perturbation, perhaps a long sweep, was still running."""
+    from haemolynx.pipeline import stages
+
+    ran: list[str] = []
+    real = stages._perturb_one
+
+    def counting(spec, *args, **kwargs):
+        ran.append(spec.name)
+        return real(spec, *args, **kwargs)
+
+    monkeypatch.setattr(stages, "_perturb_one", counting)
     events: list[ProgressEvent] = []
-    run = RunProgress(events.append)
+    finished_by_then: list[int] = []
+
+    def record(event: ProgressEvent) -> None:
+        events.append(event)
+        if event.kind == STEP:
+            finished_by_then.append(len(ran))
+
+    run = RunProgress(record)
 
     with run.stage("run_perturbations") as reporter:
         run_perturbations(
@@ -1087,6 +1582,52 @@ def test_one_step_is_reported_per_entry(tmp_path):
     assert [event.step_index for event in steps] == list(range(len(EVERY_TYPE_ONCE)))
     assert {event.step_total for event in steps} == {len(EVERY_TYPE_ONCE)}
     assert {event.stage for event in steps} == {"run_perturbations"}
+    assert finished_by_then == list(range(1, len(EVERY_TYPE_ONCE) + 1))
+    assert [event.next_step for event in steps] == [
+        entry["name"] for entry in EVERY_TYPE_ONCE[1:]
+    ] + [None]
+
+
+def test_a_cancel_inside_a_sweep_stops_the_run_there(tmp_path):
+    """A cancel was seen only between perturbations, so a long sweep ran to
+    its end first; and one raised inside a perturbation was logged as its
+    failure. Each grid point now beats, and the cancel stops the run."""
+    from haemolynx.pipeline.progress import HEARTBEAT
+
+    class Stop(Exception):
+        pass
+
+    beats: list[ProgressEvent] = []
+
+    def cancel_at_the_second_point(event: ProgressEvent) -> None:
+        if event.kind == HEARTBEAT:
+            beats.append(event)
+            if len(beats) >= 2:  # cancelled from then on, as a panel's run is
+                raise Stop()
+
+    sweep = {
+        "name": "long_sweep",
+        "type": "pericyte_dilation_sweep",
+        "overrides": {
+            "pericyte_dilation_min_percent": -2,
+            "pericyte_dilation_max_percent": 2,
+            "pericyte_dilation_step_percent": 1,
+        },
+    }
+    run = RunProgress(cancel_at_the_second_point)
+    with pytest.raises(Stop):
+        with run.stage("run_perturbations") as reporter:
+            run_perturbations(
+                _settings(tmp_path, [sweep, ARTERIOLE_DILATION]),
+                _model(),
+                _boundaries(),
+                SCHEMA,
+                progress=reporter,
+            )
+
+    out = tmp_path / "out"
+    assert not (out / perturbation_folder_name("long_sweep", sweep["type"]) / "pericyte_dilation_sweep.csv").exists()
+    assert not (out / perturbation_folder_name(ARTERIOLE_DILATION["name"], ARTERIOLE_DILATION["type"])).exists()
 
 
 # --- edges CSV reports the resolved diameter, not the raw FWHM attribute -----
@@ -1359,7 +1900,7 @@ def test_a_sweep_point_re_equilibrates_haematocrit_like_the_same_single_change(t
     single, sweep = run.results
     assert single.ok and sweep.ok, (single.error, sweep.error)
     (row,) = _sweep_rows(sweep)
-    assert float(row["total_inlet_flow"]) == pytest.approx(
+    assert float(row["total_inlet_flow_m3_s"]) == pytest.approx(
         single.summary["total_inlet_flow"], rel=1e-6
     )
     report = sweep.summary["haematocrit_distribution"]
@@ -1445,7 +1986,7 @@ def test_perturbations_divide_a_trifurcation_by_the_runs_junction_rule(tmp_path,
     (row,) = _sweep_rows(sweep)
     # abs=0: these flows are ~1e-12 m^3/s, inside approx's default absolute
     # tolerance, which would pass any two of them.
-    assert float(row["total_inlet_flow"]) == pytest.approx(
+    assert float(row["total_inlet_flow_m3_s"]) == pytest.approx(
         single.summary["total_inlet_flow"], rel=1e-6, abs=0
     )
 
@@ -1539,7 +2080,7 @@ def test_a_whole_branch_sweeps_zero_point_is_the_baseline_even_with_a_bridge(
     result = run.results[0]
     assert result.error is None, result.error
     (zero,) = [row for row in _sweep_rows(result) if float(row["dilation_percent"]) == 0]
-    assert float(zero["equivalent_resistance"]) == pytest.approx(
+    assert float(zero["equivalent_resistance_pa_s_per_m3"]) == pytest.approx(
         run.baseline["equivalent_resistance"], rel=1e-9
     )
 
@@ -1558,8 +2099,8 @@ def test_a_pericyte_sweep_keeps_a_thick_vessel_bridge_negligible(tmp_path, entry
     arteriole = float(_model().graph[0][1][0]["resistance"])
     for plain_row, bridged_row in zip(_sweep_rows(plain), _sweep_rows(bridged)):
         # The bridge takes (at least most of) the arteriole's resistance out.
-        assert float(bridged_row["equivalent_resistance"]) < (
-            float(plain_row["equivalent_resistance"]) - 0.8 * arteriole
+        assert float(bridged_row["equivalent_resistance_pa_s_per_m3"]) < (
+            float(plain_row["equivalent_resistance_pa_s_per_m3"]) - 0.8 * arteriole
         )
 
 
@@ -1617,3 +2158,123 @@ def test_a_sweep_solves_and_reports_the_inlet_pressure_it_was_given(tmp_path, en
     rows = _sweep_rows(result)
     assert rows
     assert {float(row["inlet_pressure_pa"]) for row in rows} == {4500.5}
+
+
+# --- a capillary block's stopped vessels ----------------------------------------------
+
+
+def _statistics(path: Path) -> dict[tuple[str, str], str]:
+    """A statistics CSV as ``{(section, metric): value}``."""
+    with path.open(encoding="utf-8") as handle:
+        return {(row["Section"], row["Metric"]): row["Value"] for row in csv.DictReader(handle)}
+
+
+def test_a_capillary_block_leaves_exactly_no_flow_on_its_stopped_vessels(tmp_path):
+    """The chain has one route, so blocking one of its capillaries stops every
+    vessel: each carries the block's leak and nothing else, which the
+    perturbation's own network holds as exactly 0 -- its statistics then say
+    no vessel carries flow -- while the pressures are the solve's."""
+    run = _run(tmp_path, [CAPILLARY_BLOCK], inlet_nodes=[0], outlet_nodes=[len(BRANCH_ORDERS)])
+
+    result = run.results[0]
+    assert result.error is None, result.error
+    G = result.graph
+    blocked = [
+        (u, v, k) for u, v, k, d in G.edges(keys=True, data=True) if d["capillary_block"] == "blocked"
+    ]
+    assert len(blocked) == 1
+    for *_edge, data in G.edges(keys=True, data=True):
+        assert data["flow_abs"] == 0.0 and data["flow_signed"] == 0.0
+        assert data["flow_change_vs_baseline"] == 0.0
+        assert data["pressure_drop"] != 0.0
+    # The block takes (nearly) the whole drop from inlet to outlet.
+    settings = _settings(tmp_path, [CAPILLARY_BLOCK])
+    whole_drop = float(settings["inlet_p_bc"]) - float(settings["outlet_p_bc"])
+    assert abs(G.edges[blocked[0]]["pressure_drop"]) == pytest.approx(whole_drop, rel=1e-4)
+    assert result.summary["comparison"]["stopped_vessels"] == len(BRANCH_ORDERS)
+    stats = _statistics(result.output_dir / f"{CAPILLARY_BLOCK['name']}_statistics.csv")
+    assert stats[("Core Statistics", "Flux Heterogeneity Status")] == "N/A (no vessel carries flow)"
+    assert stats[("Vessel Classes > Capillaries", "Vessels Carrying Flow")] == "0"
+    assert stats[("Vessel Classes > Capillaries", "Vessel Count")] == "2"
+    # The baseline is untouched: no block, no zero.
+    assert all("capillary_block" not in d for *_e, d in _model().graph.edges(keys=True, data=True))
+
+
+def test_a_capillary_block_that_blocks_nothing_stops_nothing(tmp_path):
+    entry = {
+        **CAPILLARY_BLOCK,
+        "name": "nothing_blocked",
+        "overrides": {**CAPILLARY_BLOCK["overrides"], "capillary_block_probability": 0.0},
+    }
+
+    run = _run(tmp_path, [entry], inlet_nodes=[0], outlet_nodes=[len(BRANCH_ORDERS)])
+
+    result = run.results[0]
+    assert result.error is None, result.error
+    assert result.summary["blocked_vessels"] == 0
+    assert result.summary["comparison"]["stopped_vessels"] == 0
+    for *_edge, data in result.graph.edges(keys=True, data=True):
+        assert data["capillary_block"] == "open"
+        assert data["flow_abs"] > 0
+        assert data["flow_change_vs_baseline"] == pytest.approx(1.0)
+    stats = _statistics(result.output_dir / f"{entry['name']}_statistics.csv")
+    assert stats[("Core Statistics", "Vessels Carrying Flow")] == str(len(BRANCH_ORDERS))
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+def test_a_run_again_from_this_tab_gives_the_whole_runs_perturbations(tmp_path):
+    """"Run from this stage" on the Perturbations tab, as the panel does it:
+    the earlier stages' outputs handed back, the solved network resumed. Its
+    perturbations are the whole run's, number for number."""
+    from haemolynx.pipeline import PipelineResume, run_pipeline_stages
+
+    values = {setting.name: setting.default for setting in SCHEMA}
+    values.update(
+        {
+            "input_path": REPO_ROOT / "tests" / "data" / "seven_vessel_noisy_3d.tif",
+            "output_dir": tmp_path / "whole",
+            "plot_dir": tmp_path / "whole" / "plots",
+            "statistics": False,
+            "show_plots_in_ide": False,
+            "interactive_plots": False,
+            "run_perturbations": True,
+            "perturbations": [ARTERIOLE_DILATION, PRESSURE_SWEEP],
+        }
+    )
+    settings = resolve_settings(values, schema=SCHEMA, config_path=None)
+    produced: dict[str, Any] = {}
+    solved = run_pipeline_stages(settings, SCHEMA, on_stage_output=produced.__setitem__)
+    whole = produced["run_perturbations"]
+    boundaries = produced["assign_boundaries"]
+
+    again = dict(settings, output_dir=tmp_path / "again")
+    resumed: dict[str, Any] = {}
+    run_pipeline_stages(
+        again,
+        SCHEMA,
+        resume=PipelineResume(
+            start_from="run_perturbations",
+            graph=solved,
+            inlet_nodes=tuple(boundaries.inlet_nodes),
+            outlet_nodes=tuple(boundaries.outlet_nodes),
+            resistance_node_pair=boundaries.resistance_node_pair,
+            inputs=produced["segment"],
+            volume=produced["skeletonise"],
+            network=produced["build_network"],
+        ),
+        on_stage_output=resumed.__setitem__,
+    )
+    other = resumed["run_perturbations"]
+
+    assert [r.name for r in other.results] == [r.name for r in whole.results]
+    assert other.baseline["equivalent_resistance"] == pytest.approx(whole.baseline["equivalent_resistance"], rel=1e-12)
+    for first, second in zip(whole.results, other.results):
+        assert first.ok and second.ok, (first.error, second.error)
+        assert second.output_dir.parent == tmp_path / "again"
+    assert other.results[0].summary["equivalent_resistance"] == pytest.approx(
+        whole.results[0].summary["equivalent_resistance"], rel=1e-12
+    )
+    np.testing.assert_allclose(
+        other.results[1].sweep_flows.flow_abs, whole.results[1].sweep_flows.flow_abs, rtol=1e-12, atol=0.0
+    )

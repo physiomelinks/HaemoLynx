@@ -85,6 +85,37 @@ def test_a_run_that_ended_leaves_the_panel_free():
     assert state.worker is None
 
 
+def test_listeners_hear_a_run_start_end_and_be_superseded():
+    """What greys while a run goes (the Batch run button) follows the run
+    through every way it can end, not only the ones that know about it."""
+    state = RunState()
+    heard = []
+    state.on_change(lambda: heard.append(state.running))
+
+    state.start(worker=FakeWorker())
+    state.stopped()
+    state.start(worker=FakeWorker())
+    state.cancel()  # asks; the panel is freed by supersede, which is heard
+    assert heard == [True, False, True]
+    state.supersede()
+    assert heard == [True, False, True, False]
+
+
+def test_a_listener_that_raises_never_stops_the_run_state(caplog):
+    state = RunState()
+    heard = []
+
+    def broken() -> None:
+        raise RuntimeError("wrapped C/C++ object has been deleted")
+
+    state.on_change(broken)
+    state.on_change(lambda: heard.append(state.running))
+    state.start(worker=FakeWorker())
+    assert state.running is True
+    assert heard == [True]
+    assert "listener failed" in caplog.text
+
+
 # --- the regression: a cancelled run must let the next one start -------------
 
 
@@ -307,15 +338,19 @@ from haemolynx.gui.run_state import (  # noqa: E402
 
 
 def test_mid_run_postprocessing_pauses_a_run_that_reaches_it_from_before():
+    """The pause is after Haemodynamics' solve, so the network is edited solved."""
     on = {"mid_run_postprocessing": True}
-    assert MID_RUN_PAUSE_AFTER == "assign_diameters"
-    for start in (None, "segment", "skeletonise", "assign_boundaries", "assign_diameters"):
-        assert mid_run_stop_after(on, start) == "assign_diameters", start
+    assert MID_RUN_PAUSE_AFTER == "solve"
+    for start in (
+        None, "segment", "skeletonise", "assign_boundaries", "assign_diameters",
+        "build_haemodynamic_model",
+    ):
+        assert mid_run_stop_after(on, start) == "solve", start
 
 
 def test_a_run_from_post_processing_or_later_does_not_pause_again():
     on = {"mid_run_postprocessing": True}
-    for start in ("post_process", "build_haemodynamic_model", "run_perturbations"):
+    for start in ("post_process", "run_perturbations", "export_results"):
         assert mid_run_stop_after(on, start) is None, start
 
 
@@ -332,20 +367,50 @@ def test_regenerate_graph_stays_paused_only_when_the_run_is_paused():
 
 def test_a_paused_run_says_where_to_carry_it_on():
     tab = post_processing_tab_title()
-    assert tab == "6. Post processing"
-    assert paused_bar_text("assign_diameters") == f"Paused at {tab}"
-    message = paused_message("assign_diameters", 12, 30)
+    assert tab == "7. Post processing"
+    assert paused_bar_text("solve") == f"Paused at {tab}"
+    message = paused_message("solve", 12, 30)
+    assert message.startswith("Paused after Haemodynamics")
     assert "12 nodes" in message and "30 vessels" in message
     assert tab in message and "Continue" in message
-    assert paused_message("post_process", 12, 31).startswith("Graph regenerated")
+    regenerated = paused_message("post_process", 12, 31)
+    assert regenerated.startswith("Graph regenerated")
+    assert "haemodynamics solved again" in regenerated
 
 
 def test_the_paused_flag_is_the_panels_to_set_and_survives_other_runs():
     state = RunState()
     assert not state.paused and state.paused_after is None
-    state.paused_after = "assign_diameters"
+    state.paused_after = "solve"
     assert state.paused
     # An optimisation run during the pause leaves it paused.
     state.start(worker=None)
     state.stopped()
     assert state.paused
+
+
+def test_a_full_runs_slow_checks_are_the_quality_score_and_a_template():
+    from haemolynx.gui.run_state import slow_checks
+
+    assert not slow_checks({"network_source": "segmented_image"})
+    assert slow_checks({"network_source": "segmented_image", "min_acceptable_segmentation_quality": 5.0})
+    assert slow_checks({"network_source": "synthetic"})
+    # A run from a tab checks where it is called: its caller expects it started.
+    assert not slow_checks({"network_source": "synthetic"}, "assign_diameters")
+    assert not slow_checks({})
+
+
+def test_a_full_run_with_a_pixel_classifier_checks_off_the_panels_thread():
+    """Whether the raw image is like the classifier's training images is read
+    from planes of it: slow on a large image, so not on the panel's thread."""
+    from haemolynx.gui.run_state import slow_checks
+
+    classifier = {
+        "network_source": "segmented_image", "raw_image_path": "raw.tif",
+        "use_pixel_classifier_segmentation": True, "pixel_classifier_path": "v.haemoclf",
+    }
+    assert slow_checks(classifier)
+    # Not without a raw image for it to segment, nor with ilastik segmenting.
+    assert not slow_checks({**classifier, "raw_image_path": None})
+    assert not slow_checks({**classifier, "use_ilastik_segmentation": True})
+    assert not slow_checks(classifier, "assign_diameters")

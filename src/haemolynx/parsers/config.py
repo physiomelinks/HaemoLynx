@@ -6,7 +6,8 @@ editing a call site — so the examples read as a sequence of pipeline stages
 rather than a wall of keyword arguments.
 
 Precedence, lowest to highest: schema defaults, config file, explicit
-overrides (``--set name=value``).
+overrides (on the command line a ``--preset``, then ``--<setting-name> VALUE``
+flags; see :mod:`.cli`).
 """
 from __future__ import annotations
 
@@ -71,7 +72,9 @@ def load_config(
 
     flat = _flatten_sections(raw, schema, source=path)
     if overrides:
-        flat.update(overrides)
+        # In today's names first, so an override naming a retired setting
+        # beats the config's value of the setting that replaced it.
+        flat.update(schema.upgrade(overrides))
     try:
         return schema.validate(flat)
     except ConfigError as exc:
@@ -168,7 +171,7 @@ def _comment_lines(setting: Setting) -> list[str]:
             "needs " + " and ".join(_prerequisite_note(p) for p in setting.requires)
         )
     if setting.must_exist:
-        notes.append("must exist")
+        notes.append("must exist if set" if setting.optional_path else "must exist")
     suffix = f"  [{'; '.join(notes)}]" if notes else ""
     return [f"  # {setting.help}{suffix}"]
 

@@ -1,6 +1,6 @@
 """Choosing one channel of a multi-channel image.
 
-A setting such as ``fwhm_raw_channel`` counts from 0; Fiji calls the same
+A setting such as ``raw_image_channel`` counts from 0; Fiji calls the same
 channels C1, C2, ... These tests pin what the panel lists for a file
 (:func:`haemolynx.io.tiff_channels` and :func:`haemolynx.gui.form.channel_choices`),
 what preflight refuses before a run starts, and that FWHM's raw image is
@@ -73,6 +73,26 @@ def test_ome_channel_names_are_read(tmp_path):
     assert [c.name for c in tiff_channels(path)] == ["plasma", "claudin-5"]
 
 
+def test_an_unnamed_ome_channel_does_not_take_the_next_ones_name(tmp_path):
+    """Regression: only the named Channel elements were collected and handed
+    out in order, so with C1 unnamed the panel listed C1 as claudin-5."""
+    path = tmp_path / "half_named.ome.tif"
+    ome = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">'
+        '<Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint16" '
+        'SizeX="8" SizeY="8" SizeC="2" SizeZ="3" SizeT="1">'
+        '<Channel ID="Channel:0:0" SamplesPerPixel="1"/>'
+        '<Channel ID="Channel:0:1" Name="claudin-5" SamplesPerPixel="1"/>'
+        '<TiffData/></Pixels></Image></OME>'
+    )
+    tifffile.imwrite(str(path), np.zeros((6, 8, 8), dtype=np.uint16), description=ome, metadata=None)
+
+    channels = tiff_channels(path)
+
+    assert [c.label for c in channels] == ["C1", "C2 (claudin-5)"]
+
+
 def test_a_channel_with_nothing_said_about_it_is_just_its_fiji_name(tmp_path):
     path = tmp_path / "plain.tif"
     _composite(path, channels=3)
@@ -108,6 +128,34 @@ def test_a_single_plane_colour_composite_does_list_its_channels(tmp_path):
     )
 
     assert [c.label for c in tiff_channels(path)] == ["C1 (red)", "C2 (green)"]
+
+
+def test_a_single_plane_ome_composite_lists_its_channels_and_reads_one(tmp_path):
+    """Regression: a 2D two-channel OME file (CYX, its channels named) was
+    offered no channels and read as a stack of its two channels."""
+    from haemolynx.haemodynamics.fwhm_diameter import _read_tiff_channel
+
+    path = tmp_path / "plane.ome.tif"
+    plane = np.stack([np.full((8, 8), 1, np.uint16), np.full((8, 8), 2, np.uint16)])
+    tifffile.imwrite(
+        str(path), plane, ome=True,
+        metadata={"axes": "CYX", "Channel": {"Name": ["plasma", "claudin-5"]}},
+    )
+
+    assert [c.label for c in tiff_channels(path)] == ["C1 (plasma)", "C2 (claudin-5)"]
+    second = _read_tiff_channel(path, 1)
+    assert second.shape == (1, 8, 8) and (second == 2).all()
+
+
+def test_an_ome_z_stack_tifffile_labels_as_channels_is_still_a_z_stack(tmp_path):
+    """tifffile writes a plain 3D array as OME "CYX", its channels described
+    by nothing: still the z-stack it is."""
+    path = tmp_path / "stack.ome.tif"
+    tifffile.imwrite(str(path), np.zeros((40, 8, 8), dtype=np.uint16), ome=True)
+    with tifffile.TiffFile(str(path)) as tif:
+        assert tif.series[0].axes == "CYX"  # the premise
+
+    assert tiff_channels(path) == []
 
 
 @pytest.mark.parametrize(
@@ -180,9 +228,9 @@ def test_every_channel_setting_is_a_drop_down_paired_with_its_image_setting():
 
 def _fwhm_settings(path, channel=None, **extra):
     return {
-        "use_fwhm_edge_diameters": True,
-        "fwhm_raw_tiff_path": str(path),
-        "fwhm_raw_channel": channel,
+        "measure_diameters_from_raw_image": True,
+        "raw_image_path": str(path),
+        "raw_image_channel": channel,
         **extra,
     }
 
@@ -195,7 +243,7 @@ def test_a_composite_with_no_channel_chosen_is_refused_naming_its_channels(tmp_p
 
     assert len(report.errors) == 1
     assert "C1 (red), C2 (green)" in report.errors[0]
-    assert "fwhm_raw_channel" in report.errors[0]
+    assert "raw_image_channel" in report.errors[0]
 
 
 def test_a_channel_the_composite_lacks_is_refused(tmp_path):
@@ -225,28 +273,41 @@ def test_a_valid_channel_passes(tmp_path):
     assert not check_image_channels(_fwhm_settings(path, channel=1)).errors
 
 
-def test_the_endothelial_image_is_checked_the_same_way(tmp_path):
+@pytest.mark.parametrize("stain", ["auto", "plasma_column", "endothelial"])
+def test_the_raw_image_is_checked_whatever_it_stains(tmp_path, stain):
     path = tmp_path / "composite.tif"
     _composite(path)
-    settings = {
-        "use_endothelial_diameters": True,
-        "endothelial_image_path": str(path),
-        "endothelial_channel": None,
-    }
 
-    report = check_image_channels(settings)
+    report = check_image_channels(_fwhm_settings(path, raw_image_stain=stain))
 
     assert len(report.errors) == 1
-    assert "endothelial_channel" in report.errors[0]
+    assert "raw_image_channel" in report.errors[0]
 
 
-def test_an_image_its_measurement_does_not_use_is_not_checked(tmp_path):
+def test_the_tissue_volume_reading_the_raw_image_checks_its_channel(tmp_path):
     path = tmp_path / "composite.tif"
     _composite(path)
 
-    settings = _fwhm_settings(path, use_fwhm_edge_diameters=False)
+    settings = _fwhm_settings(
+        path, measure_diameters_from_raw_image=False, measure_tissue_volume=True
+    )
 
-    assert not check_image_channels(settings).errors
+    assert any("raw_image_channel" in error for error in check_image_channels(settings).errors)
+
+
+def test_a_raw_image_ilastik_segments_still_needs_its_channel_for_the_build(tmp_path):
+    """ilastik segments the whole file, but the network build then reads one
+    channel of it (the raw evidence round the mask) whatever else is on, so
+    a composite needs raw_image_channel for every run that names it."""
+    path = tmp_path / "composite.tif"
+    _composite(path)
+
+    settings = _fwhm_settings(
+        path, measure_diameters_from_raw_image=False, use_ilastik_segmentation=True
+    )
+
+    assert any("raw_image_channel" in error for error in check_image_channels(settings).errors)
+    assert not check_image_channels({**settings, "raw_image_channel": 1}).errors
 
 
 def test_preflight_runs_the_channel_check(tmp_path):
@@ -260,7 +321,7 @@ def test_preflight_runs_the_channel_check(tmp_path):
 
     report = preflight(settings, schema)
 
-    assert any("fwhm_raw_channel" in error for error in report.errors)
+    assert any("raw_image_channel" in error for error in report.errors)
 
 
 # --- FWHM reads the chosen channel -------------------------------------------
@@ -268,7 +329,7 @@ def test_preflight_runs_the_channel_check(tmp_path):
 
 def test_channel_0_of_a_z_stack_tifffile_labels_as_channels_is_the_whole_stack(tmp_path):
     """Reading "channel 0" must not take one plane of a mislabelled z-stack."""
-    from haemolynx.haemodynamics.automated import load_single_channel_tiff_volume
+    from haemolynx.haemodynamics.fwhm_diameter import load_single_channel_tiff_volume
 
     path = tmp_path / "stack.tif"
     stack = np.arange(5 * 8 * 8, dtype=np.uint16).reshape(5, 8, 8)
@@ -308,12 +369,12 @@ def test_the_fwhm_measurement_forwards_its_channel_to_the_loader(tmp_path, monke
     given, rather than failing on (or averaging) a composite."""
     import networkx as nx
 
-    from haemolynx.haemodynamics import automated
+    from haemolynx.haemodynamics import fwhm_diameter
 
     path = tmp_path / "composite.tif"
     _composite(path)
     loaded = {}
-    original = automated.load_single_channel_tiff_volume
+    original = fwhm_diameter.load_single_channel_tiff_volume
 
     def spy(*args, **kwargs):
         volume = original(*args, **kwargs)
@@ -321,9 +382,9 @@ def test_the_fwhm_measurement_forwards_its_channel_to_the_loader(tmp_path, monke
         loaded["values"] = np.unique(volume)
         return volume
 
-    monkeypatch.setattr(automated, "load_single_channel_tiff_volume", spy)
+    monkeypatch.setattr(fwhm_diameter, "load_single_channel_tiff_volume", spy)
 
-    automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         nx.MultiGraph(),
         raw_tiff_path=path,
         voxel_size_zyx=(1.0, 1.0, 1.0),
@@ -335,3 +396,68 @@ def test_the_fwhm_measurement_forwards_its_channel_to_the_loader(tmp_path, monke
 
     assert loaded["channel"] == 1
     np.testing.assert_array_equal(loaded["values"], [200.0])
+
+
+# --- the raw image is optional -------------------------------------------------
+
+
+def test_a_run_without_a_raw_image_needs_none():
+    from haemolynx.pipeline.checks import check_raw_image
+
+    report = check_raw_image({"measure_diameters_from_raw_image": False})
+
+    assert report.ok and not report.warnings
+
+
+def test_measuring_diameters_without_a_raw_image_is_a_warning_and_the_run_goes_on():
+    """The raw image is optional: a switch that reads it is skipped without
+    one (the panel greys it out), and the run goes on from the segmented
+    image alone -- said, so a config that asks for it knows."""
+    from haemolynx.pipeline.checks import check_raw_image
+
+    report = check_raw_image({"run_haemodynamics": True, "measure_diameters_from_raw_image": True})
+
+    assert report.ok
+    assert len(report.warnings) == 1
+    assert "measure_diameters_from_raw_image" in report.warnings[0]
+    assert "raw_image_path is not set" in report.warnings[0]
+    assert "skipped" in report.warnings[0]
+
+
+def test_ilastik_without_a_raw_image_reads_the_segmented_image_instead(tmp_path):
+    from haemolynx.pipeline.checks import check_raw_image
+
+    mask = tmp_path / "mask.tif"
+    mask.write_bytes(b"")
+    report = check_raw_image({"use_ilastik_segmentation": True, "input_path": str(mask)})
+
+    assert report.ok
+    assert len(report.warnings) == 1 and "use_ilastik_segmentation" in report.warnings[0]
+    assert ("input_path", str(mask)) in report.passed
+
+
+def test_ilastik_without_a_raw_image_or_a_segmented_image_is_an_error(tmp_path):
+    from haemolynx.pipeline.checks import check_raw_image
+
+    for input_path in (None, str(tmp_path / "gone.tif")):
+        report = check_raw_image({"use_ilastik_segmentation": True, "input_path": input_path})
+        assert len(report.errors) == 1
+        assert "use_ilastik_segmentation" in report.errors[0]
+        assert "raw_image_path" in report.errors[0] and "input_path" in report.errors[0]
+
+
+def test_a_missing_raw_image_is_an_error_for_every_run_that_names_it(tmp_path):
+    """The network build reads a raw image whenever one is set (the raw
+    evidence round the mask), so a missing one is never only a warning: it
+    used to be, and the run then failed in build_network."""
+    from haemolynx.pipeline.checks import check_raw_image
+
+    gone = str(tmp_path / "gone.tif")
+
+    read = check_raw_image({"raw_image_path": gone, "measure_diameters_from_raw_image": True})
+    unread = check_raw_image({"raw_image_path": gone, "measure_diameters_from_raw_image": False})
+
+    assert len(read.errors) == 1 and "gone.tif" in read.errors[0]
+    assert "measure_diameters_from_raw_image" in read.errors[0]
+    assert len(unread.errors) == 1 and "gone.tif" in unread.errors[0]
+    assert "network build" in unread.errors[0]

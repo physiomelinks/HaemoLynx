@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from typing import Optional, Sequence, Tuple, Any
 import os
+import threading
 
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 import networkx as nx
 from matplotlib.colors import Normalize
+from matplotlib.figure import Figure
 import plotly.graph_objects as go
 
 from ._helpers import (
@@ -127,24 +129,32 @@ def overlay_z_projection(image: np.ndarray) -> np.ndarray:
     foreground occupancy projection instead of raw max-intensity projection.
     This avoids flat backgrounds for 1/2 segmentations where max projection is
     often constant (all 2s).
+
+    Read a slab of planes at a time -- the label values counted slab by slab
+    (``io.load._unique_with_counts``) and each slab's maximum taken -- so a
+    disk-backed stack is never copied whole: ``np.unique`` sorted a copy of
+    every voxel and ``arr == value`` was a boolean volume, ~11 GB between
+    them on a 5.5 G-voxel stack. The same projection.
     """
-    arr = np.asarray(image)
+    arr = np.asanyarray(image)
     if arr.ndim < 3:
         return np.asarray(arr)
 
     if arr.dtype == bool:
-        return np.max(arr, axis=0).astype(float)
+        return _max_over_z(arr).astype(float)
 
     if np.issubdtype(arr.dtype, np.integer):
-        values, counts = np.unique(arr, return_counts=True)
+        from haemolynx.io.load import _unique_with_counts
+
+        values, counts = _unique_with_counts(arr, use_memmap=True)
         if values.size == 1:
-            return np.max(arr, axis=0)
+            return _max_over_z(arr)
         if values.size == 2:
             if 0 in values:
                 fg_value = values[values != 0][0]
             else:
                 fg_value = values[int(np.argmin(counts))]
-            return np.max(arr == fg_value, axis=0).astype(float)
+            return _max_over_z(arr, lambda slab: slab == fg_value).astype(float)
         if values.size <= 4:
             nonzero_values = values[values != 0]
             if nonzero_values.size > 0:
@@ -152,9 +162,23 @@ def overlay_z_projection(image: np.ndarray) -> np.ndarray:
                     [counts[np.where(values == v)[0][0]] for v in nonzero_values]
                 )
                 fg_value = nonzero_values[int(np.argmin(nonzero_counts))]
-                return np.max(arr == fg_value, axis=0).astype(float)
+                return _max_over_z(arr, lambda slab: slab == fg_value).astype(float)
 
-    return np.max(arr, axis=0)
+    return _max_over_z(arr)
+
+
+def _max_over_z(arr: np.ndarray, op=None) -> np.ndarray:
+    """``np.max(op(arr), axis=0)`` (*op* elementwise, or none), a slab of
+    planes at a time."""
+    from haemolynx.preprocessing.memmap_support import slab_step
+
+    step = slab_step(arr.shape)
+    out = None
+    for start in range(0, arr.shape[0], step):
+        slab = np.asarray(arr[start:start + step])
+        part = np.max(slab if op is None else op(slab), axis=0)
+        out = part if out is None else np.maximum(out, part)
+    return out
 
 
 def backend_can_display() -> bool:
@@ -164,7 +188,13 @@ def backend_can_display() -> bool:
     host installs) ``plt.show`` cannot display anything and only emits
     ``UserWarning: FigureCanvasAgg is non-interactive``. Callers use this to skip
     display entirely rather than warn once per figure.
+
+    Off the main thread -- the napari panel's runs -- no backend can: a window
+    opened there is a Qt window outside the GUI thread, and a blocking show
+    would hold the run forever.
     """
+    if threading.current_thread() is not threading.main_thread():
+        return False
     backend = matplotlib.get_backend().lower()
     try:  # matplotlib >= 3.9
         from matplotlib.backends import BackendFilter, backend_registry
@@ -197,6 +227,22 @@ def _is_pytest_runtime() -> bool:
     return bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
+def new_figure(shown: bool, **kwargs: Any) -> Figure:
+    """A figure to draw on: pyplot's when it will be *shown*, else one of its own.
+
+    A figure that is only saved, or cannot be shown here (:func:`backend_can_display`),
+    never touches pyplot, whose backend is the GUI's own (Qt in napari): made
+    off the main thread, as a panel run makes it, a pyplot figure is a Qt
+    window built outside the GUI thread.
+    """
+    return plt.figure(**kwargs) if shown and backend_can_display() else Figure(**kwargs)
+
+
+def _will_show(show: bool, save_path: Any, show_after_save: bool) -> bool:
+    """Whether a plot function asked to *show* puts its figure on screen."""
+    return bool(show) and (not save_path or bool(show_after_save))
+
+
 def plot_node_degree_distribution(
     G: nx.Graph,
     title: str = "Node Degree Distribution",
@@ -208,51 +254,52 @@ def plot_node_degree_distribution(
 ) -> dict:
     """Plot histogram of node degrees."""
     degrees = [d for _, d in G.degree()]
-    plt.figure(figsize=(10, 6))
-    plt.hist(
+    fig = new_figure(_will_show(show, save_path, show_after_save), figsize=(10, 6))
+    ax = fig.add_subplot()
+    ax.hist(
         degrees,
         bins=range(1, max(degrees) + 2) if degrees else [1],
         align="left",
         rwidth=0.8,
         alpha=0.7,
     )
-    plt.xlabel("Node Degree")
-    plt.ylabel("Count")
-    plt.title(f"{title} (N={G.number_of_nodes()}, E={G.number_of_edges()})")
-    plt.grid(True, alpha=0.3)
+    ax.set_xlabel("Node Degree")
+    ax.set_ylabel("Count")
+    ax.set_title(f"{title} (N={G.number_of_nodes()}, E={G.number_of_edges()})")
+    ax.grid(True, alpha=0.3)
     degree_counts = {}
     for d in degrees:
         degree_counts[d] = degree_counts.get(d, 0) + 1
     stats_text = "Degree distribution:\n" + "".join(
         f"  {d}: {degree_counts[d]} nodes\n" for d in sorted(degree_counts)
     )
-    plt.text(
+    ax.text(
         0.98,
         0.98,
         stats_text,
-        transform=plt.gca().transAxes,
+        transform=ax.transAxes,
         verticalalignment="top",
         horizontalalignment="right",
         bbox=dict(boxstyle="round", facecolor="wheat", alpha=0.8),
         fontsize=9,
     )
-    plt.tight_layout()
+    fig.tight_layout()
     if save_path:
-        plt.savefig(save_path, dpi=dpi, bbox_inches="tight")
+        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
         if show and show_after_save:
             if block:
                 _show_matplotlib_blocking()
             else:
                 _show_matplotlib_non_blocking()
         else:
-            plt.close()
+            plt.close(fig)
     elif show:
         if block:
             _show_matplotlib_blocking()
         else:
             _show_matplotlib_non_blocking()
     else:
-        plt.close()
+        plt.close(fig)
     return degree_counts
 
 
@@ -280,20 +327,21 @@ def visualize_edges_and_nodes(image: np.ndarray, G: nx.Graph, label_nodes: bool 
     pos = nx.get_node_attributes(G, "pos")
     resolved_voxel_size = _resolve_voxel_size(G, voxel_size)
     extent = _projection_extent(projection.shape, resolved_voxel_size)
-    plt.figure(figsize=(10, 10))
-    plt.imshow(projection, cmap="gray", extent=extent)
+    fig = new_figure(_will_show(show, save_path, show_after_save), figsize=(10, 10))
+    ax = fig.add_subplot()
+    ax.imshow(projection, cmap="gray", extent=extent)
     for u, v, d in G.edges(data=True):
         try:
             path = edge_polyline(G, u, v, d)
         except ValueError:
             continue
-        plt.plot(path[:, 2], path[:, 1], color="cyan", linewidth=0.5)
+        ax.plot(path[:, 2], path[:, 1], color="cyan", linewidth=0.5)
     if pos:
         coords = np.array(list(pos.values()))
-        plt.scatter(coords[:, 2], coords[:, 1], c="red", s=3)
+        ax.scatter(coords[:, 2], coords[:, 1], c="red", s=3)
         if label_nodes:
             for node_id, node_pos in pos.items():
-                plt.text(
+                ax.text(
                     float(node_pos[2]) + 1.0,
                     float(node_pos[1]) + 1.0,
                     str(node_id),
@@ -306,33 +354,33 @@ def visualize_edges_and_nodes(image: np.ndarray, G: nx.Graph, label_nodes: bool 
                     x = float(node_pos[2])
                     y = float(node_pos[1])
                     z = float(node_pos[0])
-                    plt.text(
+                    ax.text(
                         float(node_pos[2]) + 1.0,
                         float(node_pos[1]) + 1.0,
                         f"({x:.1f}, {y:.1f}, {z:.1f})",
                         color="blue",
                         fontsize=3,
                     )
-    plt.title("Overlay: Edges and Nodes on Z-Projection")
-    plt.axis("off")
+    ax.set_title("Overlay: Edges and Nodes on Z-Projection")
+    ax.axis("off")
     if save_path:
-        plt.savefig(save_path, dpi=300, bbox_inches="tight")
+        fig.savefig(save_path, dpi=300, bbox_inches="tight")
         for extra_path in extra_save_paths or ():
-            plt.savefig(extra_path, dpi=300, bbox_inches="tight")
+            fig.savefig(extra_path, dpi=300, bbox_inches="tight")
         if show and show_after_save:
             if block:
                 _show_matplotlib_blocking()
             else:
                 _show_matplotlib_non_blocking()
         else:
-            plt.close()
+            plt.close(fig)
     elif show:
         if block:
             _show_matplotlib_blocking()
         else:
             _show_matplotlib_non_blocking()
     else:
-        plt.close()
+        plt.close(fig)
 
 
 def visualize_geometry_with_branch_orders(
@@ -372,10 +420,6 @@ def visualize_geometry_with_branch_orders(
         except ValueError:
             continue
         edge_branch_orders[(u, v, key)] = bo
-    visualizable = {
-        (u, v, k) for (u, v, k), bo in edge_branch_orders.items()
-        if len(edge_paths[(u, v, k)]) > 1
-    }
     all_bo = sort_branch_orders_numerically(list(all_branch_orders))
     branch_orders = all_bo
     color_mapping = create_color_mapping(
@@ -391,7 +435,8 @@ def visualize_geometry_with_branch_orders(
     legend_orders, legend_counts = group_branch_orders_for_legend(
         branch_orders, group_above, actual_edge_counts
     )
-    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    fig = new_figure(_will_show(show, save_path, show_after_save), figsize=figsize, dpi=dpi)
+    ax = fig.add_subplot()
     ax.imshow(projection, cmap=background_cmap, extent=extent)
     for bo in branch_orders:
         paths = [
@@ -424,9 +469,9 @@ def visualize_geometry_with_branch_orders(
         ax.legend(handles=handles, title="Branch Orders", loc="upper right")
     ax.set_title("Network Geometry with Branch Order Colors")
     ax.axis("off")
-    plt.tight_layout()
+    fig.tight_layout()
     if save_path:
-        plt.savefig(save_path, dpi=dpi, bbox_inches="tight")
+        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
         if show and show_after_save:
             if block:
                 _show_matplotlib_blocking()
@@ -504,7 +549,8 @@ def visualize_geometry_with_edge_resistance(
     if reverse_gradient:
         cmap = cmap.reversed()
     norm = Normalize(vmin=vmin, vmax=vmax)
-    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+    fig = new_figure(_will_show(show, save_path, show_after_save), figsize=figsize, dpi=dpi)
+    ax = fig.add_subplot()
     ax.imshow(projection, cmap=background_cmap, extent=extent)
     for (u, v, key), weight in edge_weights.items():
         if weight is not None:
@@ -525,13 +571,13 @@ def visualize_geometry_with_edge_resistance(
     if show_legend:
         sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
         sm.set_array([])
-        cbar = plt.colorbar(sm, ax=ax, shrink=0.8, aspect=20)
+        cbar = fig.colorbar(sm, ax=ax, shrink=0.8, aspect=20)
         cbar.set_label("1/Weight" if use_inverse else "Edge Weight", rotation=270)
     ax.set_title("Network Geometry Colored by Edge Weight")
     ax.axis("off")
-    plt.tight_layout()
+    fig.tight_layout()
     if save_path:
-        plt.savefig(save_path, dpi=dpi, bbox_inches="tight")
+        fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
         if show and show_after_save:
             if block:
                 _show_matplotlib_blocking()
@@ -838,7 +884,8 @@ def visualize_skeleton(
         )
         resolved_voxel_size = voxel_size or (1.0, 1.0, 1.0)
         extent = _projection_extent(projection.shape, resolved_voxel_size)
-        fig, ax = plt.subplots(figsize=(10, 10))
+        fig = new_figure(save_path is None, figsize=(10, 10))
+        ax = fig.add_subplot()
         ax.imshow(projection, cmap="gray", interpolation="nearest", extent=extent)
         ax.set_title(
             f"Skeleton Z-projection  —  shape: {skeleton.shape}  "

@@ -21,12 +21,16 @@ outputs, so the run neither re-segments, re-loads and re-checks the image,
 skeleton and masks, nor loads or writes ``{stem}_graph.pkl`` -- that file
 stays the one graph building made. Without stored outputs (a run loaded from
 a file), ``{stem}_skeleton.npy`` is made sure of and ``do_skeletonize``
-turned off instead. Starting after diameters also turns off
+turned off instead -- or, when no stage the run does reads the image
+(``stages.resumed_image_readers``), neither is loaded, and the image need
+not be on this machine. Starting after diameters also turns off
 ``do_fwhm_measurement``, so Haemodynamics does not wipe FWHM approvals.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import pickle
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,8 +40,20 @@ import numpy as np
 
 from haemolynx.gui.results import BOUNDARY_NODES, MASK_LAYERS, SKELETON, copy_graph
 from haemolynx.gui.tabs import tab_title, tab_titles
+from haemolynx.graph.boundaries import network_is_synthetic
+from haemolynx.pipeline.naming import run_stem
 from haemolynx.pipeline.progress import STAGES
-from haemolynx.pipeline.stages import TOPOLOGY_STEP, PipelineResume, segmented_input_path
+from haemolynx.pipeline.stages import (
+    CALIBRATION_SAMPLE,
+    TOPOLOGY_STEP,
+    PipelineResume,
+    calibration_sample_rule,
+    measures_diameters_from_raw_image,
+    recorded_raw_image_stain,
+    saved_skeleton_grid,
+    segmented_input_path,
+    volume_holds_image,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +65,9 @@ SKIP_FOR_RESUME = ("do_skeletonize", "do_graph_building", "do_fwhm_measurement")
 
 #: Stage call -> the PipelineResume field its stored output fills.
 RESUMABLE_OUTPUTS = {"segment": "inputs", "skeletonise": "volume", "build_network": "network"}
+
+#: Planes of a saved skeleton compared with a checkpoint's at a time.
+_COMPARED_PLANES = 64
 
 
 def skeleton_resume_path(output_dir: Path, stem: str) -> Path:
@@ -65,26 +84,93 @@ def _skeleton_array_from_groups(groups: Sequence[Any]) -> Any | None:
     return None
 
 
+def _saved_skeleton_is(path: Path, skeleton: Any) -> bool:
+    """Whether the skeleton saved at *path* has *skeleton*'s voxels, read a
+    slab of planes at a time; False for a file that will not load."""
+    try:
+        saved = np.load(path, mmap_mode="r")
+    except (OSError, ValueError, EOFError):
+        return False
+    mapping = getattr(saved, "_mmap", None)
+    try:
+        if tuple(saved.shape) != tuple(np.shape(skeleton)):
+            return False
+        from haemolynx.preprocessing.memmap_support import slab_step
+
+        step = slab_step(saved.shape)
+        return all(
+            np.array_equal(
+                np.asarray(saved[z0:z0 + step], dtype=bool),
+                np.asarray(skeleton[z0:z0 + step], dtype=bool),
+            )
+            for z0 in range(0, saved.shape[0], step)
+        )
+    finally:
+        del saved
+        if mapping is not None:
+            mapping.close()  # Windows will not replace a mapped file
+
+
+def skeleton_record_path(output_dir: Path, stem: str) -> Path:
+    """The record skeletonise keeps beside the skeleton (``{stem}_voxel_size.json``)."""
+    return Path(output_dir) / f"{stem}_voxel_size.json"
+
+
+def _write_skeleton_record(output_dir: Path, stem: str, grid: Mapping[str, Any]) -> None:
+    """The grid a skeleton written here was made on, beside it: without it a
+    run loading the skeleton could check only its shape, and took one cut
+    from a box moved since, of the same size."""
+    skeleton_record_path(output_dir, stem).write_text(json.dumps(dict(grid)))
+
+
+def _record_is_current(output_dir: Path, stem: str) -> bool:
+    """Whether a record no older than the skeleton is beside it."""
+    try:
+        return (
+            skeleton_record_path(output_dir, stem).stat().st_mtime_ns
+            >= skeleton_resume_path(output_dir, stem).stat().st_mtime_ns
+        )
+    except OSError:
+        return False
+
+
 def ensure_skeleton_artefact(
     groups: Sequence[Any],
     output_dir: Path,
     stem: str,
+    grid: Mapping[str, Any] | None = None,
 ) -> Path | None:
-    """Make sure ``{stem}_skeleton.npy`` exists for a resumed Run.
+    """Make sure ``{stem}_skeleton.npy`` exists for a resumed Run, and is the
+    skeleton the replayed groups show.
 
     Returns the path when the file is (or was made) present, else None.
     Without it, turning ``do_skeletonize`` off fails preflight and the user
-    cannot continue from the next tab after a revert.
+    cannot continue from the next tab after a revert. A file there already
+    that is not the groups' skeleton -- a later run's, left in the folder of
+    a run loaded back -- is replaced: the resumed run loaded it and built a
+    graph from another skeleton than the one on screen. *grid* is the crop
+    box and downsample the skeleton was made on (the skeletonise
+    checkpoint's ``skeleton_grid``), written beside one written here, or
+    beside one kept with no current record.
     """
     path = skeleton_resume_path(output_dir, stem)
-    if path.is_file():
-        return path
     skeleton = _skeleton_array_from_groups(groups)
+    if path.is_file() and (skeleton is None or _saved_skeleton_is(path, skeleton)):
+        if grid is not None and not _record_is_current(output_dir, stem):
+            _write_skeleton_record(output_dir, stem, grid)
+        return path
     if skeleton is None:
         return None
     try:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
-        np.save(path, np.asarray(skeleton))
+        if path.is_file():
+            logger.info("Replacing %s: it is not the skeleton of the run resumed.", path)
+        part = path.with_name(f"{path.name}.part")
+        with open(part, "wb") as handle:
+            np.save(handle, np.asarray(skeleton, dtype=bool))
+        os.replace(part, path)
+        if grid is not None:
+            _write_skeleton_record(output_dir, stem, grid)
         logger.info("Wrote resumed skeleton for next Run to %s", path)
         return path
     except Exception:  # noqa: BLE001 - leave do_skeletonize on if we cannot write
@@ -155,6 +241,10 @@ class StageCheckpoint:
     large_venule_boundary_nodes: tuple[Any, ...] = ()
     large_arteriole_mask: Any | None = None
     large_venule_mask: Any | None = None
+    #: The small masks as the Boundaries stage's labelling read them, carried
+    #: forward like the large ones for Post processing to judge edits by.
+    small_arteriole_mask: Any | None = None
+    small_venule_mask: Any | None = None
     #: The fat catchment `skeletonise` produced, if thickness-gated
     #: skeletonisation was on -- carried forward so a stage resumed from a
     #: later tab does not silently disable the thick/thin debug toggle for a
@@ -165,6 +255,11 @@ class StageCheckpoint:
     #: -- same "carried forward across a resume" reasoning as
     #: thick_vessel_mask, for the raw-vs-corrected debug toggle.
     raw_segmented_image: Any | None = None
+    #: The grid the skeletonise stage's skeleton was made on
+    #: (``stages.saved_skeleton_grid``: its crop box and downsample), written
+    #: beside a skeleton saved for a resumed run. None for every other stage,
+    #: and for a run saved before it was kept.
+    skeleton_grid: Mapping[str, Any] | None = None
     #: What the stage returned, for the stages in RESUMABLE_OUTPUTS: handed
     #: to a resumed run so it is not done again. In memory only -- a saved
     #: run drops it (see run_snapshot.capture_run), so a loaded one falls
@@ -191,6 +286,8 @@ class RestorePlan:
     start_from: str = ""
     #: Earlier-stage outputs the pipeline should not recompute.
     resume: PipelineResume | None = None
+    #: Why the run starts at another tab than the one asked for.
+    note: str = ""
 
 
 def tab_end_stage(title: str, stages: Sequence = STAGES) -> str | None:
@@ -272,29 +369,27 @@ def checkpoint_pickle_path(output_dir: Path, stem: str, stage: str) -> Path:
     return Path(output_dir) / f"{stem}_checkpoint_{stage}.pkl"
 
 
-def output_dir_from_prefix(vtk_prefix: Any) -> Path | None:
-    """Parent of ``vtk_output_prefix``, or None when it is unset or a bare name.
+def output_dir_from_settings(settings: Mapping[str, Any] | None) -> Path | None:
+    """The run's output folder (``output_dir``), or None when it is unset.
 
-    A FileEdit that was cleared, ``"."``, or a filename with no directory
-    would otherwise treat the working directory as the run's output folder
-    and delete pickles there. Magicgui resolves a blank picker to
-    ``Path.cwd()`` itself, so that value is the same "unset" as ``"."``.
+    A FileEdit that was cleared, or ``"."``, would otherwise treat the
+    working directory as the run's output folder and delete pickles there.
+    Magicgui resolves a blank picker to ``Path.cwd()`` itself, so that value
+    is the same "unset" as ``"."``.
     """
-    if vtk_prefix is None:
+    value = settings.get("output_dir") if settings else None
+    if value is None:
         return None
-    text = str(vtk_prefix).strip()
+    text = str(value).strip()
     if not text or text == ".":
         return None
-    path = Path(vtk_prefix)
+    path = Path(value)
     try:
         if path.resolve() == Path.cwd().resolve():
             return None
     except OSError:
         pass
-    parent = path.parent
-    if str(parent) in {"", "."}:
-        return None
-    return parent
+    return path
 
 
 def discard_cached_artefacts(output_dir: Path, stem: str) -> tuple[Path, ...]:
@@ -328,6 +423,9 @@ def stems_for_cached_artefacts(settings: Mapping[str, Any] | None) -> tuple[str,
     """
     if not settings:
         return ()
+    if network_is_synthetic(settings):
+        stem = run_stem(settings)
+        return () if stem is None else (stem,)
     segmented = segmented_input_path(dict(settings))
     return () if segmented is None else (segmented.stem,)
 
@@ -343,7 +441,7 @@ def discard_cached_artefacts_for_settings(
             path.unlink()
             logger.info("Discarded cached artefact: %s", path)
         return extra
-    output_dir = output_dir_from_prefix(settings.get("vtk_output_prefix"))
+    output_dir = output_dir_from_settings(settings)
     if output_dir is None:
         extra = tuple(Path(path) for path in extra_paths if Path(path).is_file())
         for path in extra:
@@ -371,11 +469,11 @@ def discard_cached_artefacts_for_settings(
 def _stem_and_output_dir(settings: Mapping[str, Any] | None) -> tuple[str, Path] | None:
     if not settings:
         return None
-    output_dir = output_dir_from_prefix(settings.get("vtk_output_prefix"))
-    input_path = settings.get("input_path")
-    if output_dir is None or input_path is None:
+    output_dir = output_dir_from_settings(settings)
+    stem = run_stem(settings)
+    if output_dir is None or stem is None:
         return None
-    return Path(input_path).stem, output_dir
+    return stem, output_dir
 
 
 def _boundary_ids_from_group(group: Any) -> dict[str, tuple[Any, ...]]:
@@ -401,8 +499,9 @@ def _boundary_ids_from_group(group: Any) -> dict[str, tuple[Any, ...]]:
     return {key: tuple(values) for key, values in roles.items()}
 
 
-def _boundary_masks_from_group(group: Any) -> tuple[Any | None, Any | None]:
-    """The cleaned (overlap-resolved) large-vessel masks, read from a checkpoint's layer specs.
+def _boundary_masks_from_group(group: Any, size: str = "large") -> tuple[Any | None, Any | None]:
+    """The cleaned (overlap-resolved) *size* (``"large"``/``"small"``)
+    arteriole and venule masks, read from a checkpoint's layer specs.
 
     ``assign_boundaries`` is the only stage that resolves overlap between the
     arteriole and venule masks before cutting the graph and assigning
@@ -412,15 +511,16 @@ def _boundary_masks_from_group(group: Any) -> tuple[Any | None, Any | None]:
     them back from here -- instead of from a freshly rebuilt
     ``VesselNetwork``, which only has the raw, never-cleaned masks -- is what
     lets a resumed run's exported overlay match what the resumed graph
-    actually used.
+    actually used. The small masks are drawn as boundary labelling read
+    them, after its own cleanup, for the same reason.
     """
     arteriole = None
     venule = None
     for spec in getattr(group, "layers", ()) or ():
         name = getattr(spec, "name", None)
-        if name == MASK_LAYERS["large_arteriole_mask"]:
+        if name == MASK_LAYERS[f"{size}_arteriole_mask"]:
             arteriole = getattr(spec, "data", None)
-        elif name == MASK_LAYERS["large_venule_mask"]:
+        elif name == MASK_LAYERS[f"{size}_venule_mask"]:
             venule = getattr(spec, "data", None)
     return arteriole, venule
 
@@ -449,6 +549,8 @@ def _stored_output(stage: str, output: Any) -> Any | None:
     """
     if output is None or stage not in RESUMABLE_OUTPUTS:
         return None
+    if not volume_holds_image(getattr(output, "volume", output)):
+        return None  # resumed without its image: the next run loads it, or resumes so again
     try:
         return replace(output)
     except TypeError:  # not a dataclass: a test double or an older stage
@@ -484,6 +586,8 @@ def _resume_payload(checkpoint: StageCheckpoint, *, graph: Any, start_from: str)
         resistance_node_pair=pair,
         large_arteriole_mask=checkpoint.large_arteriole_mask,
         large_venule_mask=checkpoint.large_venule_mask,
+        small_arteriole_mask=checkpoint.small_arteriole_mask,
+        small_venule_mask=checkpoint.small_venule_mask,
         thick_vessel_mask=checkpoint.thick_vessel_mask,
     )
 
@@ -589,16 +693,18 @@ class StageCheckpoints:
                 }
         return None
 
-    def _carried_boundary_masks(self) -> tuple[Any | None, Any | None] | None:
-        """The cleaned large-vessel masks from the most recent checkpoint that recorded them.
+    def _carried_boundary_masks(self, size: str = "large") -> tuple[Any | None, Any | None] | None:
+        """The cleaned *size*-vessel masks from the most recent checkpoint that recorded them.
 
         Only ``assign_boundaries`` emits the mask image layers, so every
         later stage's own group has none -- same reasoning as
         :meth:`_carried_boundary_roles`.
         """
         for checkpoint in reversed(list(self._by_stage.values())):
-            if checkpoint.large_arteriole_mask is not None or checkpoint.large_venule_mask is not None:
-                return checkpoint.large_arteriole_mask, checkpoint.large_venule_mask
+            arteriole = getattr(checkpoint, f"{size}_arteriole_mask")
+            venule = getattr(checkpoint, f"{size}_venule_mask")
+            if arteriole is not None or venule is not None:
+                return arteriole, venule
         return None
 
     def record(
@@ -608,6 +714,8 @@ class StageCheckpoints:
         results: Any,
         settings: Mapping[str, Any] | None = None,
         output: Any | None = None,
+        *,
+        keep_output: bool = True,
     ) -> StageCheckpoint | None:
         """Remember *group* (and the graph *results* holds) for *stage*.
 
@@ -617,7 +725,11 @@ class StageCheckpoints:
         come back after discard.
 
         *output* is what the stage returned; it is kept for the stages in
-        :data:`RESUMABLE_OUTPUTS` (see :func:`_stored_output`).
+        :data:`RESUMABLE_OUTPUTS` (see :func:`_stored_output`) unless
+        *keep_output* is off, as for a batch, which never resumes and would
+        hold every image's volumes until it ends. The boundary nodes it
+        carries (the large-vessel hand-offs, post processing's lists) are
+        read either way.
         """
         if not self._recording:
             return None
@@ -641,7 +753,10 @@ class StageCheckpoints:
                 pickle_path = None
 
         roles = _boundary_ids_from_group(group)
-        if any(roles.values()):
+        # The Boundaries stage's own lists and masks are its output's, as it
+        # left them -- never carried from an earlier stage, whatever it drew.
+        boundaries_stage = stage == "assign_boundaries" and output is not None
+        if any(roles.values()) or boundaries_stage:
             # Only assign_boundaries draws boundary nodes; its output has the
             # large-vessel hand-off nodes, which it does not draw.
             for role in ("large_arteriole_boundary", "large_venule_boundary"):
@@ -650,11 +765,28 @@ class StageCheckpoints:
             carried = self._carried_boundary_roles()
             if carried is not None:
                 roles = carried
-        large_arteriole_mask, large_venule_mask = _boundary_masks_from_group(group)
-        if large_arteriole_mask is None and large_venule_mask is None:
-            carried_masks = self._carried_boundary_masks()
-            if carried_masks is not None:
-                large_arteriole_mask, large_venule_mask = carried_masks
+        # Post processing adds and drops boundary nodes where the edits
+        # changed the network: what it left is what a later regenerate
+        # resumes with, not the Boundaries stage's lists.
+        post_processed = getattr(output, "post_processed", None)
+        if stage == "post_process" and isinstance(post_processed, Mapping):
+            for name, nodes in (post_processed.get("boundary_nodes") or {}).items():
+                roles[name.removesuffix("_nodes")] = tuple(nodes)
+        masks: dict[str, Any | None] = {}
+        for size in ("large", "small"):
+            arteriole, venule = _boundary_masks_from_group(group, size)
+            if boundaries_stage:
+                # What it drew, else its output's; a role the run leaves off
+                # has none -- carried, a run from Boundaries with it off kept
+                # an earlier run's masks.
+                if arteriole is None and venule is None:
+                    arteriole = getattr(output, f"{size}_arteriole_mask", None)
+                    venule = getattr(output, f"{size}_venule_mask", None)
+            elif arteriole is None and venule is None:
+                carried_masks = self._carried_boundary_masks(size)
+                if carried_masks is not None:
+                    arteriole, venule = carried_masks
+            masks[f"{size}_arteriole_mask"], masks[f"{size}_venule_mask"] = arteriole, venule
         checkpoint = StageCheckpoint(
             stage=stage,
             title=getattr(group, "title", stage),
@@ -672,14 +804,33 @@ class StageCheckpoints:
             venule_boundary_nodes=roles.get("venule_boundary", ()),
             large_arteriole_boundary_nodes=roles.get("large_arteriole_boundary", ()),
             large_venule_boundary_nodes=roles.get("large_venule_boundary", ()),
-            large_arteriole_mask=large_arteriole_mask,
-            large_venule_mask=large_venule_mask,
+            **masks,
             thick_vessel_mask=getattr(results, "_thick_vessel_mask", None),
             raw_segmented_image=getattr(results, "_raw_segmented_image", None),
-            output=_stored_output(stage, output),
+            output=_stored_output(stage, output) if keep_output else None,
+            skeleton_grid=(
+                saved_skeleton_grid(getattr(output, "crop", None), getattr(output, "downsample", None))
+                if stage == "skeletonise" and output is not None
+                else None
+            ),
         )
         self._by_stage[stage] = checkpoint
         return checkpoint
+
+    def keep_output(self, stage: str, output: Any) -> None:
+        """Keep *output* -- what *stage* returned as a resumed run passed
+        through it -- as its checkpoint's stored output, where the checkpoint
+        has none: a run loaded from a file keeps no stage outputs (their
+        volumes are this session's), so every Regenerate of it loaded the
+        image and skeleton again. Its graph, layers and lists stay."""
+        if not self._recording:
+            return
+        checkpoint = self._by_stage.get(stage)
+        if checkpoint is None or checkpoint.output is not None:
+            return
+        stored = _stored_output(stage, output)
+        if stored is not None:
+            self._by_stage[stage] = replace(checkpoint, output=stored)
 
     def _stored_outputs(self, start_from: str) -> dict[str, Any]:
         """PipelineResume fields for the stored outputs ahead of *start_from*."""
@@ -736,6 +887,15 @@ class StageCheckpoints:
         checkpoint = self._by_stage[target]
         previous = previous_tab(current_tab)
         assert previous is not None
+        changed = (
+            _calibration_sample_changed(checkpoint, settings)
+            if start_from == "build_haemodynamic_model"
+            else ""
+        )
+        if changed:
+            earlier = self.plan_run_from(previous, settings=settings, drop=drop)
+            if earlier is not None:
+                return replace(earlier, note=changed)
 
         groups = [
             self._by_stage[name].group
@@ -744,7 +904,9 @@ class StageCheckpoints:
         ]
 
         stored = self._stored_outputs(start_from)
-        skip = self._write_resume_artefacts(groups, start_from, settings, stored=stored)
+        skip = self._write_resume_artefacts(
+            groups, start_from, settings, stored=stored, graph=checkpoint.graph
+        )
         if drop:
             self.drop_from(start_from)
 
@@ -807,12 +969,15 @@ class StageCheckpoints:
         settings: Mapping[str, Any] | None,
         *,
         stored: Mapping[str, Any],
+        graph: Any | None = None,
     ) -> tuple[str, ...]:
         """Name the toggles a run starting at *start_from* needs turned off.
 
         The graph is never written: the run is handed it. The skeleton is
         made sure of on disk only when no stored one is handed over (a run
-        loaded from a file), since then the run loads it.
+        loaded from a file), since then the run loads it. *graph* is the
+        checkpoint's, where a run with ``raw_image_stain`` ``auto`` recorded
+        what it read the stain as -- what decides whether FWHM was in use.
         """
         skeleton_path = None
         located = _stem_and_output_dir(settings)
@@ -824,13 +989,23 @@ class StageCheckpoints:
             # Clear keeps (see discard_cached_artefacts) -- and which a run
             # with the user's own do_skeletonize off still has to load.
             skeleton_existed = skeleton_resume_path(output_dir, stem).is_file()
-            skeleton_path = ensure_skeleton_artefact(groups, output_dir, stem)
+            made = self._by_stage.get("skeletonise")
+            skeleton_path = ensure_skeleton_artefact(
+                groups, output_dir, stem, grid=getattr(made, "skeleton_grid", None)
+            )
             if skeleton_path is not None and not skeleton_existed:
                 self.remember_path(skeleton_path)
         return skip_settings_for_resume(
             skeleton_ready=skeleton_path is not None,
             start_from=start_from,
-            use_fwhm_edge_diameters=bool(settings and settings.get("use_fwhm_edge_diameters")),
+            # FWHM is in use while diameters are measured from a raw image
+            # whose stain -- as set, or as the run read it when auto -- is
+            # not endothelial.
+            use_fwhm_edge_diameters=bool(
+                settings
+                and measures_diameters_from_raw_image(settings)
+                and recorded_raw_image_stain(settings, graph) != "endothelial"
+            ),
         )
 
     def drop_from(self, start_from: str) -> None:
@@ -841,10 +1016,30 @@ class StageCheckpoints:
                 del self._by_stage[name]
 
 
+def _calibration_sample_changed(checkpoint: "StageCheckpoint", settings: Mapping[str, Any] | None) -> str:
+    """Why a run from Haemodynamics must start at Diameters, or ``""``: the
+    Diameters stage sampled its image calibrations (the blur, the wall, the
+    decoy check) from the vessels one network-handling rule keeps, and the
+    settings now keep others -- a fresh run would calibrate on those."""
+    graph = getattr(checkpoint, "graph", None)
+    recorded = getattr(graph, "graph", {}).get(CALIBRATION_SAMPLE) if graph is not None else None
+    if recorded is None or settings is None:
+        return ""
+    now = calibration_sample_rule(settings)
+    if list(recorded) == now:
+        return ""
+    return (
+        f"Started at Diameters: its image calibrations sampled the vessels "
+        f"{' / '.join(recorded)} keeps, and the settings now keep those {' / '.join(now)} keeps."
+    )
+
+
 def restore_message(plan: RestorePlan) -> str:
     """What the report box says after preparing a run from this stage."""
     start = plan.start_from or "this stage"
     note = f"Running from {plan.tab_title or start} (using {plan.title})."
     if plan.skip_settings:
         note += f" Turned off {', '.join(plan.skip_settings)}."
+    if getattr(plan, "note", ""):
+        note += f" {plan.note}"
     return note

@@ -39,21 +39,29 @@ import numpy as np
 
 __all__ = [
     "INCOMPARABLE_OVERRIDES",
+    "MEASURED_CONSTRICTION_SETTINGS",
+    "MEASURED_CONSTRICTION_TYPE",
     "PERTURBATION_TYPES",
+    "PERICYTE_PERTURBATION_TYPES",
     "PERICYTE_CONSTRICTION_SETTINGS",
     "PERICYTE_ENTRY_GEOMETRY_SETTINGS",
     "PERICYTE_DILATION_SWEEP_SETTINGS",
     "PERICYTE_SPACING_SWEEP_SETTINGS",
     "PERICYTE_LENGTH_SWEEP_SETTINGS",
     "ARTERIOLE_DILATION_SWEEP_SETTINGS",
+    "CAPILLARY_BLOCK_MASK_SETTINGS",
     "CAPILLARY_BLOCK_SETTINGS",
+    "CAPILLARY_BLOCK_TYPES",
     "CAPILLARY_DILATION_SWEEP_SETTINGS",
     "PRESSURE_SWEEP_SETTINGS",
     "SETTINGS_FOR_TYPE",
     "SWEEP_PERTURBATION_TYPES",
     "PerturbationSpec",
+    "is_capillary_block",
     "is_sweep_perturbation",
+    "places_pericytes",
     "perturbation_folder_name",
+    "perturbation_mask_setting",
     "perturbation_output_dir",
     "perturbation_problems",
     "perturbations_from_settings",
@@ -79,8 +87,15 @@ PERTURBATION_TYPES: tuple[str, ...] = (
     "pericyte_length_sweep",
     "pericyte_diameter_change",
     "arteriole_and_pericyte_diameter_change",
+    "pericyte_measured_constriction",
     "capillary_block",
+    "capillary_block_mask",
 )
+
+#: The type that re-solves the network with each branch's pericytes narrowing
+#: it as the segmentation shows them narrowed (pericyte_measurements), rather
+#: than by a constriction factor.
+MEASURED_CONSTRICTION_TYPE = "pericyte_measured_constriction"
 
 #: Length, spacing, probability, base tone and per-order overrides every
 #: pericyte-based perturbation can set on its own entry. Sweeps read these
@@ -135,6 +150,19 @@ PERICYTE_CONSTRICTION_SETTINGS: tuple[str, ...] = (
     "pericyte_constriction_seed",
 )
 
+#: What the measured-constriction perturbation reads: the pericyte mask and
+#: which of its components are pericytes on a capillary, as the other pericyte
+#: types read them. The profile's step and reach are the Pericyte measurements
+#: box's (pericyte_profile_step_um, pericyte_profile_reach_um).
+MEASURED_CONSTRICTION_SETTINGS: tuple[str, ...] = (
+    "use_pericyte_mask_constriction",
+    "pericyte_mask_path",
+    "pericyte_mask_h5_dataset_name",
+    "pericyte_max_assignment_distance_um",
+    "pericyte_min_diameter_um",
+    "pericyte_max_diameter_um",
+)
+
 #: Dilation-percent axes for a pericyte dilation sweep.
 PERICYTE_DILATION_SWEEP_SETTINGS: tuple[str, ...] = (
     "pericyte_dilation_min_percent",
@@ -183,6 +211,29 @@ CAPILLARY_BLOCK_SETTINGS: tuple[str, ...] = (
     "capillary_block_resistance_factor",
     "capillary_block_hypoperfusion_fraction",
 )
+
+#: What a capillary block read from a mask reads: the mask of the blocks,
+#: when one of its blobs counts as on a vessel and which vessels it then
+#: blocks, and the occlusion and comparison settings every block shares.
+CAPILLARY_BLOCK_MASK_SETTINGS: tuple[str, ...] = (
+    "capillary_block_mask_path",
+    "capillary_block_mask_h5_dataset_name",
+    "capillary_block_mask_min_overlap_fraction",
+    "capillary_block_mask_vessels_per_block",
+    "capillary_block_resistance_factor",
+    "capillary_block_hypoperfusion_fraction",
+)
+
+#: The types that block vessels and compare the blocked network with the
+#: baseline (haemodynamics.capillary_block): they differ only in how the
+#: vessels are chosen.
+CAPILLARY_BLOCK_TYPES: frozenset[str] = frozenset({"capillary_block", "capillary_block_mask"})
+
+
+def is_capillary_block(perturbation_type: Any) -> bool:
+    """Whether a perturbation of *perturbation_type* blocks vessels."""
+    return str(perturbation_type) in CAPILLARY_BLOCK_TYPES
+
 
 #: Inlet-pressure axes for a pressure sweep.
 PRESSURE_SWEEP_SETTINGS: tuple[str, ...] = (
@@ -257,23 +308,33 @@ SETTINGS_FOR_TYPE: Mapping[str, tuple[str, ...]] = {
         "arteriole_diameter_change_percent",
         *PERICYTE_CONSTRICTION_SETTINGS,
     ),
+    MEASURED_CONSTRICTION_TYPE: MEASURED_CONSTRICTION_SETTINGS,
     "capillary_block": CAPILLARY_BLOCK_SETTINGS,
+    "capillary_block_mask": CAPILLARY_BLOCK_MASK_SETTINGS,
 }
 
 #: Settings a perturbation may not override, because changing one of them
 #: makes its resistances incomparable with the baseline it is differenced
 #: against. The viscosity law, the diameter basis and the haematocrit each
-#: change *every* resistance in the network -- roughly doubling a capillary's
-#: between the two laws -- so a perturbation that moved one of them would
+#: change *every* resistance in the network -- several-fold in a capillary
+#: between the Pries forms -- so a perturbation that moved one of them would
 #: report that change as its effect; the junction rule moves the haematocrit
 #: downstream of every junction it decides. A run picks one blood model for all
 #: of its arms; comparing two models means two runs.
 INCOMPARABLE_OVERRIDES: tuple[str, ...] = (
     "viscosity_law",
-    "diameter_basis",
+    "pries_viscosity_form",
+    "raw_image_stain",
+    "segmentation_source",
     "haematocrit",
     "haematocrit_model",
     "haematocrit_junction_rule",
+    # The boundaries: every perturbation solves with the baseline's open ends.
+    "open_end_model",
+    "open_end_terminal_resistance_multiple",
+    "open_end_estimate_shear_weight",
+    "open_end_estimate_pressure_target_pa",
+    "open_end_estimate_shear_target_pa",
 )
 
 #: Types that run a sweep helper and write a sweep CSV rather than one re-solve.
@@ -296,6 +357,38 @@ def is_sweep_perturbation(perturbation_type: Any) -> bool:
     if text in SWEEP_PERTURBATION_TYPES:
         return True
     return "sweep" in text and text != "none"
+
+
+#: Types that put pericyte constriction sites on the network they solve, so
+#: there is something to draw where the pericytes are. A type places sites
+#: exactly when it reads where they come from (the mask or the seeded cohort),
+#: so this is derived from :data:`SETTINGS_FOR_TYPE` rather than listed twice.
+PERICYTE_PERTURBATION_TYPES: frozenset[str] = frozenset(
+    name
+    for name, settings in SETTINGS_FOR_TYPE.items()
+    if "use_pericyte_mask_constriction" in settings
+)
+
+
+def places_pericytes(perturbation_type: Any) -> bool:
+    """Whether a perturbation of *perturbation_type* places pericyte sites."""
+    return str(perturbation_type) in PERICYTE_PERTURBATION_TYPES
+
+
+def perturbation_mask_setting(perturbation_type: Any, values: Mapping[str, Any]) -> str | None:
+    """The mask a perturbation of *perturbation_type* reads, as the path
+    setting naming it, on *values* (the run's settings with the entry's
+    overrides): the pericyte mask of a pericyte type taking its sites from
+    one, the block mask of ``capillary_block_mask``; None for one that reads
+    no mask."""
+    text = str(perturbation_type)
+    if text == "capillary_block_mask":
+        return "capillary_block_mask_path"
+    if text == MEASURED_CONSTRICTION_TYPE or (
+        places_pericytes(text) and values.get("use_pericyte_mask_constriction")
+    ):
+        return "pericyte_mask_path"
+    return None
 
 
 def settings_for_perturbation_type(perturbation_type: Any) -> tuple[str, ...]:
@@ -597,14 +690,17 @@ def perturbation_problems(values: Mapping[str, Any], schema) -> tuple[str, ...]:
                 "or make it a second run"
             )
         problems.extend(_type_problems(spec, values, schema))
-        first = seen.get(spec.name)
+        # Ignoring case: Windows and macOS folders do, so 'A' and 'a' of one
+        # type would write into one folder.
+        first = seen.get(spec.name.casefold())
         if first is not None:
             problems.append(
                 f"perturbations[{index}] repeats the name '{spec.name}' from "
-                f"perturbations[{first}]; each one names its own output"
+                f"perturbations[{first}] (names are compared ignoring case); each "
+                "one names its own output"
             )
         else:
-            seen[spec.name] = index
+            seen[spec.name.casefold()] = index
     return tuple(problems)
 
 
@@ -613,6 +709,29 @@ def _type_problems(spec: PerturbationSpec, values: Mapping[str, Any], schema) ->
     sweep axis whose max is below its min, or a capillary block that would
     have nothing to block."""
     merged = {**values, **spec.applied_overrides(schema)}
+    raw_image = merged.get("raw_image_path") not in (None, "")
+
+    def unset(name: str, made_by: str) -> bool:
+        # A mask the HaemoLynx classifier makes from the raw image fills it.
+        return merged.get(name) in (None, "") and not (raw_image and merged.get(made_by))
+
+    if spec.type == MEASURED_CONSTRICTION_TYPE:
+        if not merged.get("use_pericyte_mask_constriction") or unset(
+            "pericyte_mask_path", "use_pixel_classifier_pericyte_segmentation"
+        ):
+            return [
+                f"perturbation '{spec.name}' narrows each branch where a pericyte mask's "
+                "pericytes sit, as the segmentation shows it narrowed, but reads no mask: "
+                "turn on use_pericyte_mask_constriction and set pericyte_mask_path"
+            ]
+        return []
+    if spec.type == "capillary_block_mask":
+        if unset("capillary_block_mask_path", "use_pixel_classifier_block_segmentation"):
+            return [
+                f"perturbation '{spec.name}' blocks the vessels a mask's blobs sit in "
+                "but names no mask: set capillary_block_mask_path to the mask of blocks"
+            ]
+        return []
     if spec.type != "capillary_block":
         problems = []
         read = settings_for_perturbation_type(spec.type)
@@ -652,13 +771,13 @@ def _type_problems(spec: PerturbationSpec, values: Mapping[str, Any], schema) ->
 def perturbation_output_dir(values: Mapping[str, Any]) -> Path:
     """Where perturbation output goes, configured or derived.
 
-    Unset means the run's other output directory, which is what
-    `vtk_output_prefix` names the parent of -- so a perturbation lands with
-    the run it perturbs without anyone configuring a second path. Each
-    perturbation still writes into a ``{name}_{type}`` subfolder of this root.
+    Unset means the run's own output folder (`output_dir`) -- so a
+    perturbation lands with the run it perturbs without anyone configuring a
+    second path. Each perturbation still writes into a ``{name}_{type}``
+    subfolder of this root.
     """
     configured = values.get("perturbation_output_dir")
     if configured:
         return Path(configured)
-    prefix = values.get("vtk_output_prefix")
-    return Path(prefix).parent if prefix else Path(".")
+    folder = values.get("output_dir")
+    return Path(folder) if folder else Path(".")

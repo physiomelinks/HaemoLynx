@@ -192,6 +192,29 @@ def test_unique_with_counts_matches_np_unique_with_memmap_on():
     assert np.array_equal(counts, expected_counts)
 
 
+@pytest.mark.parametrize(
+    "arr",
+    [
+        np.where(np.random.default_rng(3).random((6, 7, 8)) < 0.1, 1, 2).astype(np.uint8),
+        np.where(np.random.default_rng(4).random((6, 7, 8)) < 0.1, 255, 0).astype(np.uint8),
+        np.random.default_rng(5).integers(0, 256, (6, 7, 8), dtype=np.uint8),
+        np.random.default_rng(6).integers(-9, 7, (6, 7, 8)).astype(np.int16),
+        np.random.default_rng(7).integers(0, 60000, (6, 7, 8)).astype(np.uint16),
+        np.full((6, 7, 8), 3, dtype=np.int8),
+    ],
+    ids=["1/2", "0/255", "grey", "int16 near zero", "uint16 wide", "one value"],
+)
+def test_unique_with_counts_with_memmap_on_counts_small_integers_as_np_unique(arr):
+    """Few values are counted by comparison, many by bincount: both exact."""
+    expected_values, expected_counts = np.unique(arr, return_counts=True)
+
+    values, counts = _unique_with_counts(arr, use_memmap=True)
+
+    assert values.dtype == arr.dtype
+    assert np.array_equal(values, expected_values)
+    assert np.array_equal(counts, expected_counts)
+
+
 def test_unique_with_counts_with_memmap_on_never_flattens_the_whole_array():
     arr = _watched(_random_volume(shape=(4, 5, 6), seed=2))
 
@@ -334,9 +357,100 @@ def test_fill_binary_holes_with_memmap_on_returns_a_memmap_the_caller_must_relea
     assert isinstance(result, np.memmap)
     assert len(after - before) == 1
     release_memmap_array(result)
-    assert set(glob.glob(str(tempfile.gettempdir()) + "/haemolynx_*.memmap")) == before
+    # Only new files: one an earlier test dropped may be deleted meanwhile.
+    assert not set(glob.glob(str(tempfile.gettempdir()) + "/haemolynx_*.memmap")) - before
 
 
+def test_fill_binary_holes_with_memmap_on_labels_into_int32_on_disk_even_on_windows():
+    """scipy labels into an int16 output through a temporary of its own,
+    about 5 bytes a voxel of RAM; into an int32 memmap it holds nothing. What
+    the low-RAM option labels whole (any mask but a volume, which goes a slab
+    at a time) takes int32 on disk on every platform -- same holes."""
+    from haemolynx.preprocessing.skeleton import _label_inverted_background
+
+    rng = np.random.default_rng(3)
+    mask = rng.random((12, 30, 30)) > 0.4
+    mask[3:9, 8:20, 8:20] = True
+    mask[5:7, 12:16, 12:16] = False  # a hole
+
+    labeled, n_labels = _label_inverted_background(~mask, platform="win32", use_memmap=True)
+    assert isinstance(labeled, np.memmap) and labeled.dtype == np.int32
+    from scipy.ndimage import label
+
+    expected, n_expected = label(~mask)
+    assert n_labels == n_expected and np.array_equal(labeled, expected)
+    release_memmap_array(labeled)
+
+    filled = fill_binary_holes(mask, use_memmap=True)
+    assert np.array_equal(filled, fill_binary_holes(mask)) and filled[6, 13, 13]
+    release_memmap_array(filled)
+@pytest.mark.parametrize("planes_per_slab", [1, 2, 5])
+@pytest.mark.parametrize("seed", range(4))
+def test_fill_binary_holes_with_memmap_on_labels_a_slab_at_a_time(monkeypatch, planes_per_slab, seed):
+    """No label volume: the background is labelled a slab of planes at a
+    time and the slabs joined at their faces, so a cavity spanning several
+    slabs, or leaking out through any face of the volume, is judged as one
+    labelling of the whole volume judges it."""
+    import haemolynx.preprocessing.memmap_support as memmap_support
+    from scipy.ndimage import binary_fill_holes
+
+    rng = np.random.default_rng(seed)
+    shape = (14, 22, 19)
+    mask = rng.random(shape) > rng.uniform(0.3, 0.7)
+    mask[2:12, 4:18, 4:15] = True
+    mask[3:11, 7:12, 7:11] = False  # a cavity through many slabs
+    mask[5:9, 14:17, 0:12] = False  # one reaching the x = 0 face
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", planes_per_slab * shape[1] * shape[2])
+    labelled = []
+    import haemolynx.preprocessing.skeleton as skeleton_module
+
+    real = skeleton_module._label_inverted_background
+    monkeypatch.setattr(
+        skeleton_module,
+        "_label_inverted_background",
+        lambda *args, **kwargs: labelled.append(1) or real(*args, **kwargs),
+    )
+
+    result = fill_binary_holes(mask, use_memmap=True)
+
+    assert labelled == [], "no label volume"
+    assert isinstance(result, np.memmap)
+    assert np.array_equal(result, binary_fill_holes(mask))
+    assert np.array_equal(result, fill_binary_holes(mask))
+    release_memmap_array(result)
+
+
+def test_fill_binary_holes_with_memmap_on_leaves_a_volume_without_background_alone():
+    mask = np.ones((4, 5, 6), dtype=bool)
+    assert np.array_equal(fill_binary_holes(mask, use_memmap=True), mask)
+    empty = np.zeros((4, 5, 6), dtype=bool)
+    result = fill_binary_holes(empty, use_memmap=True)
+    assert not np.asarray(result).any()
+    release_memmap_array(result)
+def test_fill_binary_holes_with_memmap_on_labels_its_slabs_in_worker_processes(tmp_path, monkeypatch):
+    """The slabs labelled in two worker processes, then joined here: the same
+    holes, filled whichever process labelled them."""
+    import haemolynx.preprocessing.blockwise_edt as blockwise_edt
+    import haemolynx.preprocessing.shared_volume_tasks as shared_volume_tasks
+    from scipy.ndimage import binary_fill_holes
+
+    rng = np.random.default_rng(5)
+    shape = (16, 24, 20)
+    mask = rng.random(shape) > 0.5
+    mask[2:14, 4:20, 4:16] = True
+    mask[3:13, 7:12, 7:11] = False  # a cavity through many slabs
+    mask[5:9, 14:17, 0:12] = False  # one reaching the x = 0 face
+    monkeypatch.setattr(blockwise_edt, "parallel_plan", lambda shape, block_voxels=None: (2 * 24 * 20, 2))
+    starts = []
+    real_start = shared_volume_tasks._start_pool
+    monkeypatch.setattr(shared_volume_tasks, "_start_pool", lambda n: starts.append(n) or real_start(n))
+
+    result = fill_binary_holes(mask, use_memmap=True, memmap_directory=tmp_path)
+
+    assert np.array_equal(result, binary_fill_holes(mask))
+    assert starts == [2], "the same workers label the slabs and write them"
+    assert shared_volume_tasks._KEPT["pool"] is None
+    release_memmap_array(result)
 def test_fill_binary_holes_honours_memmap_directory(tmp_path):
     mask = np.zeros((10, 10, 10), dtype=bool)
     mask[2:8, 2:8, 2:8] = True
@@ -380,7 +494,7 @@ def test_fill_binary_holes_releases_the_inverted_memmap_even_if_the_inversion_lo
         fill_binary_holes(mask, use_memmap=True)
     after = set(glob.glob(str(tempfile.gettempdir()) + "/haemolynx_*.memmap"))
 
-    assert after == before
+    assert not after - before
 
 
 def test_bridge_gaps_distance_transform_path_gives_the_same_result_with_memmap_on():
@@ -528,7 +642,9 @@ def test_skeletonize_by_component_with_memmap_on_gives_each_component_a_memmap_m
 def test_skeletonize_by_component_keeps_small_components_off_disk(monkeypatch):
     """A temp file per component made a noisy mask with thousands of specks
     crawl; a component whose box fits one block is compared in RAM, with the
-    same skeleton as ever."""
+    same skeleton as ever. And no label volume: the components come from
+    slabs (an int32 a voxel, 22 GB on a 5.5 G-voxel stack, it was the only
+    file but the result)."""
     import haemolynx.preprocessing.skeleton as skeleton_module
 
     rng = np.random.default_rng(0)
@@ -537,15 +653,21 @@ def test_skeletonize_by_component_keeps_small_components_off_disk(monkeypatch):
 
     made = []
     original = skeleton_module.temporary_memmap_array
+    original_new = skeleton_module.new_memmap_array
 
     def counting(*args, **kwargs):
         made.append(args[0])
         return original(*args, **kwargs)
 
+    def counting_new(shape, dtype, **kwargs):
+        made.append((tuple(shape), np.dtype(dtype)))
+        return original_new(shape, dtype, **kwargs)
+
     monkeypatch.setattr(skeleton_module, "temporary_memmap_array", counting)
+    monkeypatch.setattr(skeleton_module, "new_memmap_array", counting_new)
     result = skeletonize_by_component(mask, use_memmap=True)
 
-    assert made == [mask.shape], "only the label volume should be on disk"
+    assert made == [(mask.shape, np.dtype(bool))], "only the result should be on disk"
     assert np.array_equal(result, skeletonize(mask, method="lee"))
     release_memmap_array(result)
 
@@ -575,6 +697,23 @@ def test_skeletonize_by_component_matches_monolithic_with_overlapping_bounding_b
     memmap_result = skeletonize_by_component(mask, use_memmap=True)
 
     assert np.array_equal(memmap_result, skeletonize(mask, method="lee"))
+    release_memmap_array(memmap_result)
+
+
+def test_skeletonize_by_component_thins_a_one_plane_component_as_the_volume_does():
+    """Regression: each component was cut to its tight box, and skimage
+    thins an array with a length-1 axis in 2D -- a plate one plane thick came
+    out as a line where Lee in the volume leaves two voxels of it."""
+    mask = np.zeros((5, 20, 20), dtype=bool)
+    mask[2, 2:7, 2:8] = True  # the plate
+    mask[1:4, 12:18, 12:15] = True  # a component of some depth
+
+    memmap_result = skeletonize_by_component(mask, use_memmap=True)
+    tight = skeletonize(mask[2:3, 2:7, 2:8], method="lee")
+
+    monolithic = skeletonize(mask, method="lee")
+    assert not np.array_equal(tight[0], monolithic[2, 2:7, 2:8]), "the fixture no longer shows the 2D case"
+    assert np.array_equal(memmap_result, monolithic)
     release_memmap_array(memmap_result)
 
 

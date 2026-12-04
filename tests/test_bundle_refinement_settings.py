@@ -120,7 +120,6 @@ def _two_branches_in_one_octant():
 def test_two_branches_leaving_a_hub_in_the_same_octant_both_get_a_link():
     """Regression: links were kept one per sign of the direction, so the
     nearer of two branches in one octant was left disconnected."""
-    import numpy as np
     from scipy.ndimage import generate_binary_structure, label
 
     from haemolynx.preprocessing.skeleton import _draw_hub_links
@@ -148,7 +147,6 @@ def test_adjacent_boundary_voxels_are_one_branch_with_one_link():
 
 
 def test_the_link_cap_keeps_the_farthest_branches():
-    import numpy as np
 
     from haemolynx.preprocessing.skeleton import _draw_hub_links
 
@@ -178,9 +176,9 @@ def test_the_density_window_is_the_same_width_in_microns_on_every_axis(
     hubs = []
     real = skeleton_module._collapse_hubs
 
-    def recording(result, mask, dense, selected, scan, max_connections):
+    def recording(result, mask, dense, selected, scan, *rest):
         hubs.append((len(selected), tuple(scan)))
-        return real(result, mask, dense, selected, scan, max_connections)
+        return real(result, mask, dense, selected, scan, *rest)
 
     monkeypatch.setattr(skeleton_module, "_collapse_hubs", recording)
     kwargs = {"use_memmap": True, "memmap_directory": tmp_path} if use_memmap else {}

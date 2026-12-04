@@ -38,7 +38,7 @@ def _recorded(tmp_path: Path) -> tuple[StageCheckpoints, ResultLayers, dict]:
     results = built()
     settings = {
         "input_path": tmp_path / "stack.tif",
-        "vtk_output_prefix": tmp_path / "out" / "stack",
+        "output_dir": tmp_path / "out",
         "do_graph_building": True,
     }
     (tmp_path / "out").mkdir()
@@ -64,11 +64,15 @@ def test_ensure_run_suffix_adds_haemorun():
     assert ensure_run_suffix(Path("out") / "stack") == Path("out") / "stack.haemorun"
 
 
-def test_default_run_path_uses_vtk_prefix_parent(tmp_path):
+def test_default_run_path_is_the_image_stem_in_the_output_folder(tmp_path):
     path = default_run_path(
-        {"vtk_output_prefix": tmp_path / "out" / "stack"}
+        {"input_path": tmp_path / "stack.tif", "output_dir": tmp_path / "out"}
     )
     assert Path(path) == tmp_path / "out" / f"stack{SUFFIX}"
+    assert default_run_path({"input_path": tmp_path / "stack.tif"}) == f"stack{SUFFIX}"
+    assert default_run_path({"output_dir": tmp_path / "out"}) == str(
+        tmp_path / "out" / f"haemolynx-run{SUFFIX}"
+    )
     assert default_run_path({}) == DEFAULT_FILENAME
 
 
@@ -316,7 +320,7 @@ def test_a_run_whose_output_folder_cannot_be_made_here_still_loads(tmp_path):
     snapshot = capture_run(checkpoints=checkpoints, results=results, settings=settings)
     blocker = tmp_path / "not_a_folder"
     blocker.write_text("a file where the output folder's parent should be")
-    elsewhere = dict(settings, vtk_output_prefix=blocker / "outputs" / "stack")
+    elsewhere = dict(settings, output_dir=blocker / "outputs")
     loaded = StageCheckpoints()
 
     note = write_resume_artefacts(snapshot, elsewhere, loaded)
@@ -343,13 +347,13 @@ def test_a_run_from_another_machine_is_pointed_at_this_ones_files(tmp_path):
     here.write_bytes(b"raw")
     blocker = tmp_path / "server_home"
     blocker.write_text("a file, so nothing can be created under it")
-    server = blocker / "sliu205"
+    server = blocker / "colleague"
     settings = {
         "input_path": PurePosixPath(server / "data" / "stack.tiff"),
         "large_arteriole_mask_path": str(server / "segs" / "Large_arteriole.tiff"),
-        "fwhm_raw_tiff_path": here,
+        "raw_image_path": here,
         "ilastik_classifier_path": server / "classifiers" / "nowhere.ilp",
-        "vtk_output_prefix": server / "outputs" / "run",
+        "output_dir": server / "outputs",
         "base_plot_dir": server / "project" / "outputs",
         "sweep_output_dir": tmp_path / "writable" / "sweep",
         "verbose_logging": True,
@@ -362,15 +366,31 @@ def test_a_run_from_another_machine_is_pointed_at_this_ones_files(tmp_path):
     assert Path(got["input_path"]) == tmp_path / "resources" / "stack.tiff"
     assert isinstance(got["input_path"], Path)  # a path stays a path, a string a string
     assert got["large_arteriole_mask_path"] == str(resources / "Large_arteriole.tiff")
-    assert got["fwhm_raw_tiff_path"] == here                      # already works
+    assert got["raw_image_path"] == here                      # already works
     assert got["ilastik_classifier_path"] == server / "classifiers" / "nowhere.ilp"  # nothing to find
-    assert got["vtk_output_prefix"] == tmp_path / "outputs" / "run"
+    assert got["output_dir"] == tmp_path / "outputs"
     assert got["base_plot_dir"] == tmp_path / "outputs"
     assert got["sweep_output_dir"] == tmp_path / "writable" / "sweep"  # can be made here
-    assert snapshot.results_state["settings"]["vtk_output_prefix"] == tmp_path / "outputs" / "run"
+    assert snapshot.results_state["settings"]["output_dir"] == tmp_path / "outputs"
     assert {m.name for m in moved} == {
-        "input_path", "large_arteriole_mask_path", "vtk_output_prefix", "base_plot_dir",
+        "input_path", "large_arteriole_mask_path", "output_dir", "base_plot_dir",
     }
+
+
+def test_a_run_saved_before_the_output_folder_loads_into_one_here(tmp_path):
+    """Its vtk_output_prefix named files inside the run's folder: moved beside
+    the run file as a prefix, it reads as that folder."""
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths
+    from haemolynx.pipeline import default_schema
+
+    blocker = tmp_path / "server_home"
+    blocker.write_text("a file, so nothing can be created under it")
+    snapshot = RunSnapshot(settings={"vtk_output_prefix": str(blocker / "outputs" / "run")})
+
+    moved = relocate_run_paths(snapshot, tmp_path / "run.haemorun")
+
+    assert [m.name for m in moved] == ["vtk_output_prefix"]
+    assert Path(default_schema().upgrade(snapshot.settings)["output_dir"]) == tmp_path / "outputs"
 
 
 def test_relocation_prefers_the_file_nearest_the_run(tmp_path):
@@ -384,19 +404,74 @@ def test_relocation_prefers_the_file_nearest_the_run(tmp_path):
     assert snapshot.settings["input_path"] == str(tmp_path / "a" / "stack.tiff")
 
 
+def test_a_synthetic_run_loads_under_its_templates_stem_and_finds_its_template(tmp_path):
+    """A synthetic run saved on the server names its template there; loading
+    it here finds the template beside the run file, as an image run's input
+    is found, and writes no resume skeleton (a synthetic run has none)."""
+    from pathlib import PurePosixPath
+
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths, write_resume_artefacts
+    from haemolynx.pipeline.naming import run_stem
+
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "stack_a.haemorun").write_bytes(b"template")
+    blocker = tmp_path / "server_home"
+    blocker.write_text("a file, so nothing can be created under it")
+    settings = {
+        "network_source": "synthetic",
+        "synthetic_template_path": PurePosixPath(blocker / "runs" / "stack_a.haemorun"),
+        "output_dir": blocker / "outputs",
+    }
+    snapshot = RunSnapshot(settings=settings, results_state={"settings": dict(settings)})
+
+    moved = relocate_run_paths(snapshot, tmp_path / "stack_a_synthetic.haemorun")
+
+    assert {m.name for m in moved} == {"synthetic_template_path", "output_dir"}
+    assert Path(snapshot.settings["synthetic_template_path"]) == tmp_path / "templates" / "stack_a.haemorun"
+    assert run_stem(snapshot.settings) == "stack_a_synthetic"
+    loaded = StageCheckpoints()
+    assert write_resume_artefacts(snapshot, snapshot.settings, loaded) is None
+    assert not (tmp_path / "outputs" / "stack_a_synthetic_skeleton.npy").exists()
+    assert loaded.session_artefact_paths == ()
+
+
 # --- a run paused for post-processing, and runs saved before that stage existed ----------
 
 
-def test_a_paused_run_is_saved_and_loaded_paused(tmp_path):
+def _paused_after_haemodynamics(tmp_path):
     checkpoints, results, settings = _recorded(tmp_path)
+    for stage in ("assign_boundaries", "assign_diameters", "build_haemodynamic_model", "solve"):
+        checkpoints.record(stage, _group(stage), results, settings=settings)
+    return checkpoints, results, settings
+
+
+def test_a_paused_run_is_saved_and_loaded_paused(tmp_path):
+    checkpoints, results, settings = _paused_after_haemodynamics(tmp_path)
+    snapshot = capture_run(
+        checkpoints=checkpoints, results=results, settings=settings,
+        paused_after="solve",
+    )
+
+    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "paused", snapshot))
+
+    assert loaded.paused_after == "solve"
+    assert loaded.stages[-1] == "solve", "no Post processing stand-in for a paused run"
+
+
+def test_a_run_paused_before_haemodynamics_is_not_loaded_paused(tmp_path):
+    """Saved while Post processing came before Haemodynamics: there is no solve
+    for Continue to pick up from, so the run is picked up from Haemodynamics."""
+    checkpoints, results, settings = _recorded(tmp_path)
+    for stage in ("assign_boundaries", "assign_diameters"):
+        checkpoints.record(stage, _group(stage), results, settings=settings)
     snapshot = capture_run(
         checkpoints=checkpoints, results=results, settings=settings,
         paused_after="assign_diameters",
     )
 
-    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "paused", snapshot))
+    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "old", snapshot))
 
-    assert loaded.paused_after == "assign_diameters"
+    assert loaded.paused_after is None
 
 
 def test_a_finished_run_is_not_loaded_paused(tmp_path):
@@ -414,30 +489,375 @@ def _through(stages):
     return checkpoints.records()
 
 
+#: A whole run's stages as they were recorded before Post processing existed.
+_BEFORE_POST_PROCESSING = (
+    "assign_boundaries", "assign_diameters", "build_haemodynamic_model", "solve",
+    "run_perturbations", "export_results",
+)
+
+
 def test_a_run_saved_before_post_processing_existed_gets_its_checkpoint():
-    """Such a run went straight from Diameters to Haemodynamics: Post
-    processing's end-of-tab state is Diameters' own, which "Run from this
-    stage" on Haemodynamics now needs."""
+    """An unedited network passes Post processing untouched, so its end-of-tab
+    state is the solve's own -- which "Run from this stage" on Perturbations
+    needs."""
     from haemolynx.gui.run_snapshot import with_post_process_checkpoint
 
-    old = _through(("assign_boundaries", "assign_diameters", "build_haemodynamic_model", "solve"))
+    upgraded = with_post_process_checkpoint(_through(_BEFORE_POST_PROCESSING))
+
+    assert [c.stage for c in upgraded] == [
+        "assign_boundaries", "assign_diameters", "build_haemodynamic_model", "solve",
+        "post_process", "run_perturbations", "export_results",
+    ]
+    stand_in = upgraded[4]
+    assert stand_in.title == "7. Post processing"
+    assert stand_in.graph is upgraded[3].graph
+
+
+def test_a_run_saved_with_post_processing_before_haemodynamics_is_reordered():
+    """Its Post processing checkpoint held the network before the solve; the
+    solve's, which already has the edits, stands in for it after the solve."""
+    from haemolynx.gui.run_snapshot import with_post_process_checkpoint
+
+    old = _through((
+        "assign_boundaries", "assign_diameters", "post_process",
+        "build_haemodynamic_model", "solve", "run_perturbations", "export_results",
+    ))
     upgraded = with_post_process_checkpoint(old)
 
     assert [c.stage for c in upgraded] == [
-        "assign_boundaries", "assign_diameters", "post_process",
-        "build_haemodynamic_model", "solve",
+        "assign_boundaries", "assign_diameters", "build_haemodynamic_model", "solve",
+        "post_process", "run_perturbations", "export_results",
     ]
-    stand_in = upgraded[2]
-    assert stand_in.title == "6. Post processing"
-    assert stand_in.graph is upgraded[1].graph
+    assert upgraded[4].graph is upgraded[3].graph is old[4].graph
 
 
-def test_a_run_that_stopped_at_diameters_or_has_the_stage_is_left_alone():
+def test_an_old_pause_keeps_its_edits_on_diameters():
+    """Paused before Haemodynamics with the edits brought in line: "Run from
+    this stage" on Haemodynamics starts from Diameters' checkpoint, so that is
+    where the edited network goes."""
     from haemolynx.gui.run_snapshot import with_post_process_checkpoint
 
-    paused = _through(("assign_boundaries", "assign_diameters"))
-    assert [c.stage for c in with_post_process_checkpoint(paused)] == [
-        "assign_boundaries", "assign_diameters",
-    ]
-    current = _through(("assign_diameters", "post_process", "build_haemodynamic_model"))
-    assert with_post_process_checkpoint(current) == tuple(current)
+    old = _through(("assign_boundaries", "assign_diameters", "post_process"))
+    upgraded = with_post_process_checkpoint(old)
+
+    assert [c.stage for c in upgraded] == ["assign_boundaries", "assign_diameters"]
+    assert upgraded[1].graph is old[2].graph
+    assert upgraded[1].group is old[1].group
+
+
+def test_a_run_that_stopped_at_the_solve_or_has_the_stage_is_left_alone():
+    from haemolynx.gui.run_snapshot import with_post_process_checkpoint
+
+    for stopped in (
+        ("assign_boundaries", "assign_diameters"),
+        ("assign_diameters", "build_haemodynamic_model", "solve"),
+        ("assign_diameters", "build_haemodynamic_model", "solve", "post_process"),
+        (*_BEFORE_POST_PROCESSING[:4], "post_process", *_BEFORE_POST_PROCESSING[4:]),
+    ):
+        current = _through(stopped)
+        assert with_post_process_checkpoint(current) == tuple(current), stopped
+
+
+# --- Manual loop review's decisions ------------------------------------------------
+
+from haemolynx.gui.post_processing import KEPT, SIDE_DELETED, LoopReview  # noqa: E402
+
+
+def _reviews():
+    return (
+        LoopReview((1.0, 2.0, 3.0), 25.0, KEPT, time="2026-10-09T15:00:00"),
+        LoopReview((4.0, 5.0, 6.0), 40.0, SIDE_DELETED, side=2, time="2026-10-09T15:01:00"),
+    )
+
+
+def test_a_runs_loop_reviews_are_saved_and_loaded_with_it(tmp_path):
+    checkpoints, results, settings = _recorded(tmp_path)
+    snapshot = capture_run(
+        checkpoints=checkpoints, results=results, settings=settings, loop_reviews=_reviews()
+    )
+
+    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "reviewed", snapshot))
+
+    assert loaded.loop_reviews == _reviews()
+
+
+def test_a_run_saved_before_loop_review_loads_with_none_and_a_bad_entry_is_left_out(tmp_path):
+    import gzip
+    import pickle
+
+    checkpoints, results, settings = _recorded(tmp_path)
+    path = write_run_snapshot(
+        tmp_path / "old", capture_run(checkpoints=checkpoints, results=results, settings=settings)
+    )
+    with gzip.open(path, "rb") as handle:
+        payload = pickle.load(handle)
+    del payload["loop_reviews"]
+    with gzip.open(path, "wb") as handle:
+        pickle.dump(payload, handle)
+    assert read_run_snapshot(path).loop_reviews == ()
+
+    payload["loop_reviews"] = [_reviews()[0].as_dict(), {"decision": KEPT}, "garbage"]
+    with gzip.open(path, "wb") as handle:
+        pickle.dump(payload, handle)
+    assert read_run_snapshot(path).loop_reviews == _reviews()[:1]
+
+
+# --- the other review lists' decisions -----------------------------------------
+
+from haemolynx.gui.post_processing import ReviewDecision  # noqa: E402
+
+
+def _decisions():
+    return (
+        ReviewDecision("dead_ends", (1.0, 2.0, 3.0), KEPT, time="2026-10-09T16:00:00"),
+        ReviewDecision("close_junctions", (4.0, 5.0, 6.0), "merged", time="2026-10-09T16:01:00"),
+    )
+
+
+def test_a_runs_review_decisions_are_saved_and_loaded_with_it(tmp_path):
+    checkpoints, results, settings = _recorded(tmp_path)
+    snapshot = capture_run(
+        checkpoints=checkpoints, results=results, settings=settings,
+        loop_reviews=_reviews(), review_decisions=_decisions(),
+    )
+
+    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "reviewed", snapshot))
+
+    assert loaded.review_decisions == _decisions()
+    assert loaded.loop_reviews == _reviews()
+
+
+def test_a_run_saved_before_the_review_lists_loads_with_no_decisions(tmp_path):
+    import gzip
+    import pickle
+
+    checkpoints, results, settings = _recorded(tmp_path)
+    path = write_run_snapshot(
+        tmp_path / "old", capture_run(checkpoints=checkpoints, results=results, settings=settings)
+    )
+    with gzip.open(path, "rb") as handle:
+        payload = pickle.load(handle)
+    del payload["review_decisions"]
+    with gzip.open(path, "wb") as handle:
+        pickle.dump(payload, handle)
+    assert read_run_snapshot(path).review_decisions == ()
+
+    payload["review_decisions"] = [_decisions()[1].as_dict(), {"kind": "dead_ends"}, None]
+    with gzip.open(path, "wb") as handle:
+        pickle.dump(payload, handle)
+    assert read_run_snapshot(path).review_decisions == _decisions()[1:]
+
+
+# --- how long a save takes ---------------------------------------------------
+
+
+def _skeletonised(results: ResultLayers, shape=(16, 16, 16)) -> tuple[np.ndarray, np.ndarray]:
+    """A skeletonise stage with a thick-vessel mask and a pre-cleanup
+    segmentation, the volumes a run keeps on both its checkpoints and its
+    results; returns those two."""
+    rng = np.random.default_rng(0)
+    image = np.zeros(shape, dtype=np.uint8)
+    image[4:12, 4:12, 4:12] = 1
+    thick = rng.random(shape) > 0.5
+    raw = rng.random(shape) > 0.5
+    results.stage_finished(
+        "skeletonise",
+        SimpleNamespace(
+            image=image,
+            skeleton=np.zeros(shape, dtype=bool),
+            voxel_size_xyz=(1.0, 1.0, 1.0),
+            voxel_size_zyx=(1.0, 1.0, 1.0),
+            thick_vessel_mask=thick,
+            raw_segmented_image=raw,
+        ),
+    )
+    return thick, raw
+
+
+def test_a_volume_the_checkpoints_and_results_share_is_saved_once(tmp_path):
+    """The results state used to copy the thick-vessel mask and the
+    pre-cleanup segmentation, so the file held, and compressed, each twice."""
+    checkpoints = StageCheckpoints()
+    results = ResultLayers()
+    thick, raw = _skeletonised(results)
+    checkpoints.record("skeletonise", _group("skeletonise"), results)
+
+    loaded = read_run_snapshot(
+        write_run_snapshot(
+            tmp_path / "shared",
+            capture_run(checkpoints=checkpoints, results=results, settings={}),
+        )
+    )
+
+    checkpoint = loaded.checkpoints[0]
+    assert loaded.results_state["thick_vessel_mask"] is checkpoint.thick_vessel_mask
+    assert loaded.results_state["raw_segmented_image"] is checkpoint.raw_segmented_image
+    np.testing.assert_array_equal(checkpoint.thick_vessel_mask, thick)
+    np.testing.assert_array_equal(checkpoint.raw_segmented_image, raw)
+    fresh = ResultLayers()
+    apply_snapshot_to_results(fresh, loaded)
+    np.testing.assert_array_equal(fresh._thick_vessel_mask, thick)
+    np.testing.assert_array_equal(fresh._raw_segmented_image, raw)
+
+
+def test_capturing_a_run_does_not_copy_the_checkpoints_graphs_again(tmp_path):
+    """Each checkpoint's graph is its own copy from the moment it is recorded,
+    and nothing writes to it, so a save reads it as it is -- copying every
+    stage's graph again was a pickle round trip per stage on the GUI thread.
+    The live graph, which edits do write to, is still copied."""
+    checkpoints, results, settings = _recorded(tmp_path)
+
+    snapshot = capture_run(checkpoints=checkpoints, results=results, settings=settings)
+
+    for saved, live in zip(snapshot.checkpoints, checkpoints.records()):
+        assert saved.graph is live.graph
+    assert snapshot.results_state["graph"] is not results._graph
+    results._graph.add_edge(0, 99)
+    assert not snapshot.results_state["graph"].has_node(99)
+
+
+def test_a_run_is_not_written_at_gzips_slowest_level(tmp_path):
+    """Level 9, gzip's default, took 12.6 s to write one Stack A-sized binary
+    mask against 0.44 s at level 1. A gzip header records which it was."""
+    checkpoints = StageCheckpoints()
+    results = ResultLayers()
+    _skeletonised(results, shape=(64, 64, 64))
+    checkpoints.record("skeletonise", _group("skeletonise"), results)
+
+    path = write_run_snapshot(
+        tmp_path / "fast", capture_run(checkpoints=checkpoints, results=results, settings={})
+    )
+
+    header = path.read_bytes()[:10]
+    assert header[:2] == b"\x1f\x8b"
+    fastest, slowest = 4, 2  # the XFL byte, RFC 1952
+    assert header[8] == fastest
+    assert header[8] != slowest
+    # Still compressed: the two random masks are 2 x 262 KB raw, a bit each.
+    assert path.stat().st_size < 0.25 * 2 * 64 ** 3
+
+
+def test_a_save_that_fails_leaves_the_run_already_saved_there(tmp_path):
+    """The file is written beside its name and moved over it when complete,
+    so a failed save (or a panel closed mid-save) does not leave half a run
+    where a whole one was."""
+    checkpoints, results, settings = _recorded(tmp_path)
+    good = capture_run(checkpoints=checkpoints, results=results, settings=settings,
+                       report="the good one")
+    path = write_run_snapshot(tmp_path / "run", good)
+
+    bad = capture_run(
+        checkpoints=checkpoints, results=results,
+        settings={**settings, "unpicklable": lambda: None},
+    )
+    with pytest.raises(Exception):
+        write_run_snapshot(path, bad)
+
+    assert read_run_snapshot(path).report == "the good one"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("run")] == ["run.haemorun"]
+
+
+# --- what the run was made with, and the rows changed since --------------------
+
+
+def test_a_saved_run_keeps_the_settings_it_was_made_with_and_the_rows_changed_since(tmp_path):
+    """Regression: the file kept the rows as they were when it was saved, so
+    a row changed after the run -- the next image's path -- was saved as what
+    made it, and a template or a Run-from read it so."""
+    checkpoints, results, settings = _recorded(tmp_path)
+    rows = {**settings, "input_path": tmp_path / "next_image.tif", "verbose_logging": True}
+
+    snapshot = capture_run(
+        checkpoints=checkpoints, results=results, settings=settings, panel_values=rows
+    )
+    loaded = read_run_snapshot(write_run_snapshot(tmp_path / "saved", snapshot))
+
+    assert loaded.settings == settings
+    assert loaded.edited_since_run == {
+        "input_path": tmp_path / "next_image.tif", "verbose_logging": True,
+    }
+    assert loaded.panel_values == rows
+    # Saved with no changes since the run, it records none.
+    unchanged = capture_run(checkpoints=checkpoints, results=results, settings=settings, panel_values=dict(settings))
+    assert unchanged.edited_since_run == {}
+
+
+def test_a_windows_path_is_relocated_on_linux_and_a_mac(tmp_path, monkeypatch):
+    r"""Regression: read on Linux or a Mac, C:\...\raw.tif was one file name,
+    backslashes and all, so the raw image beside the run was never found and
+    an output folder on C: was made under the working folder."""
+    from haemolynx.gui import run_snapshot
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths
+
+    monkeypatch.setattr(run_snapshot, "_WINDOWS_PATHS_ARE_FOREIGN", True)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "raw.tif").write_bytes(b"raw")
+    snapshot = RunSnapshot(
+        settings={
+            "raw_image_path": r"C:\Users\harvey\data\raw.tif",
+            "large_arteriole_mask_path": r"\\server\share\masks\raw.tif",
+            "output_dir": r"C:\Users\harvey\outputs",
+        },
+    )
+
+    moved = relocate_run_paths(snapshot, tmp_path / "run.haemorun")
+
+    assert snapshot.settings["raw_image_path"] == str(tmp_path / "data" / "raw.tif")
+    assert snapshot.settings["large_arteriole_mask_path"] == str(tmp_path / "data" / "raw.tif")
+    assert snapshot.settings["output_dir"] == str(tmp_path / "outputs")
+    assert {m.name for m in moved} == {"raw_image_path", "large_arteriole_mask_path", "output_dir"}
+
+
+def test_ilastiks_output_is_relocated_with_ilastiks_folder(tmp_path):
+    """Regression: input_path (ilastik's segmentation) and ilastik_output_dir
+    were moved apart -- the input found by name under the run's folder, the
+    folder moved into outputs/ -- so the run no longer took the input for
+    ilastik's output and segmented the raw image again."""
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths
+
+    blocker = tmp_path / "server_home"
+    blocker.write_text("a file, so nothing can be created under it")
+    (tmp_path / "outputs" / "ilastik").mkdir(parents=True)
+    (tmp_path / "outputs" / "ilastik" / "claudin_segmented.tif").write_bytes(b"mask")
+    (tmp_path / "old_copy").mkdir()
+    (tmp_path / "old_copy" / "claudin_segmented.tif").write_bytes(b"another")
+    server = blocker / "harvey"
+    snapshot = RunSnapshot(
+        settings={
+            "input_path": str(server / "ilastik" / "claudin_segmented.tif"),
+            "ilastik_output_dir": str(server / "ilastik"),
+        },
+    )
+
+    relocate_run_paths(snapshot, tmp_path / "run.haemorun")
+
+    assert snapshot.settings["ilastik_output_dir"] == str(tmp_path / "outputs" / "ilastik")
+    assert snapshot.settings["input_path"] == str(tmp_path / "outputs" / "ilastik" / "claudin_segmented.tif")
+
+
+def test_an_input_found_beside_the_run_takes_ilastiks_folder_with_it(tmp_path):
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths
+
+    (tmp_path / "segmentations").mkdir()
+    (tmp_path / "segmentations" / "claudin_segmented.tif").write_bytes(b"mask")
+    snapshot = RunSnapshot(
+        settings={
+            "input_path": str(tmp_path / "gone" / "segmentations" / "claudin_segmented.tif"),
+            # A folder that can be made here, so not moved by itself.
+            "ilastik_output_dir": str(tmp_path / "gone" / "segmentations"),
+        },
+    )
+
+    relocate_run_paths(snapshot, tmp_path / "run.haemorun")
+
+    assert snapshot.settings["input_path"] == str(tmp_path / "segmentations" / "claudin_segmented.tif")
+    assert snapshot.settings["ilastik_output_dir"] == str(tmp_path / "segmentations")
+
+
+def test_the_rows_changed_since_the_run_are_relocated_too(tmp_path):
+    from haemolynx.gui.run_snapshot import RunSnapshot, relocate_run_paths
+
+    (tmp_path / "next.tif").write_bytes(b"next")
+    snapshot = RunSnapshot(settings={}, edited_since_run={"input_path": "/home/harvey/next.tif"})
+    relocate_run_paths(snapshot, tmp_path / "run.haemorun")
+    assert snapshot.edited_since_run["input_path"] == str(tmp_path / "next.tif")

@@ -50,6 +50,7 @@ import networkx as nx
 import numpy as np
 import pytest
 import tifffile
+from scipy import ndimage
 
 from haemolynx.pipeline import (
     BoundaryNodes,
@@ -71,6 +72,7 @@ from haemolynx.pipeline.stages import (
     solve,
 )
 
+from synthetic_fixtures import write_fixture_run  # noqa: E402
 from test_diameter_assignment import _network as _diameter_line_graph  # noqa: E402
 from test_pipeline_schema_api import (  # noqa: E402
     _first_unmet_prerequisite,
@@ -173,7 +175,7 @@ def _base_values(tmp_dir: Path, **extra) -> dict:
     values.update(
         {
             "input_path": tmp_dir / "input.tif",
-            "vtk_output_prefix": tmp_dir / "out" / "run",
+            "output_dir": tmp_dir / "out",
             "plot_dir": tmp_dir / "plots",
         }
     )
@@ -188,6 +190,10 @@ def _settings_for(tmp_dir: Path, overrides: Mapping[str, Any], **extra) -> dict:
 
 
 def _write_mask(path: Path, shape=(6, 6, 6)) -> Path:
+    # Written once: the same mask every time, and a run with use_memmap_loading
+    # on keeps the file mapped, which Windows will not let be written again.
+    if path.exists():
+        return path
     mask = np.zeros(shape, dtype=np.uint8)
     mask[2:4, 2:4, :] = 255
     tifffile.imwrite(path, mask)
@@ -195,8 +201,17 @@ def _write_mask(path: Path, shape=(6, 6, 6)) -> Path:
 
 
 def _run_segment(overrides: Mapping[str, Any], tmp_dir: Path):
+    # The image-only Input rows are unmet under network_source=synthetic, and
+    # a synthetic run reads its template where an image run reads the image:
+    # with none, segment refuses the run whatever the probed setting holds.
+    extra = {}
+    if overrides.get("network_source") == "synthetic" and "synthetic_template_path" not in overrides:
+        template = tmp_dir / "template.haemorun"
+        if not template.exists():
+            write_fixture_run(tmp_dir)
+        extra["synthetic_template_path"] = template
     mask_path = _write_mask(tmp_dir / "input.tif")
-    settings = _settings_for(tmp_dir, overrides, input_path=mask_path)
+    settings = _settings_for(tmp_dir, overrides, input_path=mask_path, **extra)
     return segment(settings)
 
 
@@ -217,12 +232,23 @@ def _run_skeletonise(overrides: Mapping[str, Any], tmp_dir: Path):
     return skeletonise(settings, inputs)
 
 
-def _tiny_skeleton() -> np.ndarray:
-    """A short trunk with one side branch -- more than one edge to build."""
-    skeleton = np.zeros((10, 10, 10), dtype=bool)
-    skeleton[2:8, 5, 5] = True
-    skeleton[5, 5, 2:8] = True
-    return skeleton
+def _small_vessel_tree() -> tuple[np.ndarray, np.ndarray]:
+    """A trunk with two side branches, and the vessel mask it was traced from.
+
+    Default graph building must leave a real network here, or no
+    graph-building setting can show an effect: each arm is at least 10 um,
+    past the 5 um cluster collapse and the blind-end stub prune (3 radii of
+    2.2 um), and the mask holds the whole skeleton, since edges off the mask
+    are dropped. One branch slopes, so its centreline is a voxel staircase
+    smoothing changes.
+    """
+    skeleton = np.zeros((40, 32, 32), dtype=bool)
+    skeleton[2:38, 16, 16] = True
+    for step in range(1, 13):
+        skeleton[12, 16, 16 + step] = True
+        skeleton[26, 16 - step, 16 - (step + 1) // 2] = True
+    mask = ndimage.distance_transform_edt(~skeleton) <= 2.0
+    return skeleton, np.where(mask, 255, 0).astype(np.uint8)
 
 
 def _run_build_network(overrides: Mapping[str, Any], tmp_dir: Path):
@@ -232,9 +258,9 @@ def _run_build_network(overrides: Mapping[str, Any], tmp_dir: Path):
         graph_path = tmp_dir / "out" / "input_graph.pkl"
         if not graph_path.exists():
             _run_build_network({"do_graph_building": True}, tmp_dir)
-    skeleton = _tiny_skeleton()
+    skeleton, image = _small_vessel_tree()
     volume = SkeletonisedVolume(
-        image=np.zeros(skeleton.shape, dtype=np.uint8),
+        image=image,
         skeleton=skeleton,
         voxel_size_xyz=(1.0, 1.0, 1.0),
         voxel_size_zyx=(1.0, 1.0, 1.0),
@@ -320,7 +346,7 @@ _DIAMETER_BASE_OVERRIDES = {
     "outlet_nodes": [_LAST_NODE],
     "arteriole_boundary_nodes": [0],
     "venule_boundary_nodes": [_LAST_NODE],
-    "use_fwhm_edge_diameters": False,
+    "measure_diameters_from_raw_image": False,
     "automated_vessel_assignment": False,
     "use_small_vessel_masks_for_boundary_assignment": False,
 }
@@ -376,30 +402,16 @@ NEEDS_EXTERNAL_INFRASTRUCTURE = frozenset(
         # requires=("!use_ilastik_segmentation",): unmet means running WITH
         # ilastik on, which needs a real executable + trained classifier.
         "input_path",
-        # requires include "automated_vessel_assignment": unmet (for the two
-        # "!automated_vessel_assignment" ones) or met (for the other) means
-        # running WITH automated_vessel_assignment=True, which raises unless
-        # given real, non-None large arteriole/venule masks with plausible
-        # terminal-node overlap -- see assign_boundaries's own ValueError.
+        # requires=("!automated_vessel_assignment",) once: unmet means
+        # running WITH automated_vessel_assignment=True and its large masks,
+        # which need real masks with plausible terminal-node overlap. (A mask
+        # switch left on under an unticked automated_vessel_assignment, such
+        # as use_small_vessel_masks_for_boundary_assignment, is probed: the
+        # run reads it as off, graph.vessel_masks_in_use.)
         "inlet_node_selection_method",
         "outlet_node_selection_method",
-        "use_small_vessel_masks_for_boundary_assignment",
     }
 )
-
-
-#: skeleton_thick_vessel_restrict_to_mask deliberately sits on the
-#: Boundaries tab (grouped with the large/small vessel mask toggles it
-#: depends on: use_large_vessel_masks, use_small_vessel_masks_for_
-#: boundary_assignment), which is what its section=_VESSEL_MASKS -> "4.
-#: Boundaries" claim gives it -- but it is actually read inside
-#: skeletonise() (see pipeline/stages.py's _thick_vessel_restriction_mask),
-#: not assign_boundaries. Probing assign_boundaries here would trivially
-#: "pass" without exercising the real code path -- assign_boundaries never
-#: reads this setting regardless of its value. Covered directly, and more
-#: precisely, by tests/test_skeletonise_stage.py's own monkeypatch-based
-#: forwarding tests instead.
-TAB_DIVERGES_FROM_READING_STAGE = frozenset({"skeleton_thick_vessel_restrict_to_mask"})
 
 
 def _stage_level_cases():
@@ -411,12 +423,6 @@ def _stage_level_cases():
         owner = _setting_owner_stage(setting)
         if owner == "export_results":
             continue  # handled by the separate file-diffing test below
-        if setting.name in TAB_DIVERGES_FROM_READING_STAGE:
-            skipped.append(
-                (setting.name, "tab placement diverges from the stage that "
-                 "actually reads it -- see tests/test_skeletonise_stage.py")
-            )
-            continue
         if owner not in STAGE_RUNNERS:
             skipped.append((setting.name, f"owner stage {owner!r} has no runner"))
             continue
@@ -433,6 +439,25 @@ def _stage_level_cases():
 
 _STAGE_CASES, _STAGE_SKIPPED = _stage_level_cases()
 
+# A gate switched on to leave a setting unmet may not run without settings of
+# its own: the size convention has no default thresholds, and refuses to class
+# vessels with either unset.
+_SWITCHED_ON_GATE_NEEDS = {
+    "classify_vessels_by_size": {
+        "vessel_size_mid_min_diameter_um": 6.0,
+        "vessel_size_wide_min_diameter_um": 15.0,
+    },
+}
+
+
+def _unmet_and_runnable(setting) -> dict[str, Any]:
+    unmet = _first_unmet_prerequisite(setting)
+    needs = {}
+    for gate, value in unmet.items():
+        if value is True:
+            needs.update(_SWITCHED_ON_GATE_NEEDS.get(gate, {}))
+    return {**needs, **unmet}
+
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
@@ -440,19 +465,15 @@ _STAGE_CASES, _STAGE_SKIPPED = _stage_level_cases()
 )
 def test_a_hidden_setting_cannot_change_a_real_stage_run(name, owner, probe, tmp_path):
     setting = SCHEMA[name]
-    unmet_name, unmet_value = _first_unmet_prerequisite(setting)
+    unmet = _unmet_and_runnable(setting)
     runner = STAGE_RUNNERS[owner]
 
-    default_output = runner(
-        {name: setting.coerce(setting.default), unmet_name: unmet_value}, tmp_path
-    )
-    probe_output = runner(
-        {name: setting.coerce(probe), unmet_name: unmet_value}, tmp_path
-    )
+    default_output = runner({name: setting.coerce(setting.default), **unmet}, tmp_path)
+    probe_output = runner({name: setting.coerce(probe), **unmet}, tmp_path)
 
     assert _stage_outputs_equal(default_output, probe_output), (
         f"{name!r} (owned by the {owner!r} stage) changed that stage's real "
-        f"output even though its prerequisite {unmet_name!r}={unmet_value!r} "
+        f"output even though its prerequisite is unmet ({unmet!r}) "
         "is unmet -- a hidden/greyed GUI setting must never reach a real "
         "pipeline run."
     )
@@ -468,6 +489,16 @@ def test_the_stage_level_check_covers_most_gated_settings():
         f"only checked {len(_STAGE_CASES)} of {total} non-export-owned gated "
         f"settings behaviourally (skipped: {_STAGE_SKIPPED})"
     )
+
+
+def test_the_build_network_fixture_builds_a_real_network(tmp_path):
+    """Two equal empty graphs would hide any graph-building setting: the
+    fixture must keep both junctions and all five vessels under the defaults
+    (the old 10-voxel cross collapsed to one node, then to nothing)."""
+    G = _run_build_network({}, tmp_path).graph
+
+    assert G.number_of_edges() == 5
+    assert sorted(degree for _, degree in G.degree()) == [1, 1, 1, 1, 3, 3]
 
 
 # --- export_results: compare written files, not its inert return value -----
@@ -513,7 +544,7 @@ def _run_export_results(overrides: Mapping[str, Any], tmp_dir: Path) -> dict[str
     settings = _settings_for(
         tmp_dir,
         overrides,
-        vtk_output_prefix=out_dir / "run",
+        output_dir=out_dir,
         plot_dir=out_dir / "plots",
         **_EXPORT_BASE_OVERRIDES,
     )
@@ -547,18 +578,16 @@ def test_a_hidden_export_setting_cannot_change_written_output(name, probe, tmp_p
     handed, unchanged -- see this module's docstring -- so the only place a
     setting's effect (or lack of one) is observable is the files it writes."""
     setting = SCHEMA[name]
-    unmet_name, unmet_value = _first_unmet_prerequisite(setting)
+    unmet = _first_unmet_prerequisite(setting)
 
     default_files = _run_export_results(
-        {name: setting.coerce(setting.default), unmet_name: unmet_value}, tmp_path / "default"
+        {name: setting.coerce(setting.default), **unmet}, tmp_path / "default"
     )
-    probe_files = _run_export_results(
-        {name: setting.coerce(probe), unmet_name: unmet_value}, tmp_path / "probe"
-    )
+    probe_files = _run_export_results({name: setting.coerce(probe), **unmet}, tmp_path / "probe")
 
     assert default_files == probe_files, (
         f"{name!r} changed export_results' written output even though its "
-        f"prerequisite {unmet_name!r}={unmet_value!r} is unmet."
+        f"prerequisite is unmet ({unmet!r})."
     )
 
 

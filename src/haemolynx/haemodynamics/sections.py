@@ -13,18 +13,31 @@ one-dimensional Gaussian blurs.
 """
 from __future__ import annotations
 
+from collections import defaultdict
+
 import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 
-from .automated import _interpolate_centerline
+from haemolynx.preprocessing.shared_volume_tasks import (  # noqa: F401 -- re-exported
+    MAX_DEFAULT_WORKERS,
+    default_worker_count,
+    run_volume_tasks,
+)
+
+from .fwhm_diameter import _arc_length_parameterize, _interpolate_centerline
 from .edt_diameter import _centreline_tangents
+from .poiseuille import edge_selection
 
 __all__ = [
     "averaged_section",
+    "bootstrap_interval",
+    "calibration_sites",
+    "is_planar",
     "lumen_image",
     "nearest_section",
     "projected_sigma",
     "psf_from_section_blurs",
+    "relative_half_width",
     "ring_images",
     "section_axes",
 ]
@@ -34,90 +47,23 @@ __all__ = [
 #: (each imports numpy and scipy afresh on Windows) costs more than it saves.
 MIN_EDGES_FOR_WORKERS = 64
 
-_WORKER_VOLUME: np.ndarray | None = None
 
-
-#: The most workers :func:`default_worker_count` gives: on a 20-thread
-#: machine 500 real vessels' endothelial rings took 170 s in one process,
-#: 41 s in 8 and 54 s in 19 -- past eight, starting workers and sharing the
-#: physical cores costs more than the extra ones save.
-MAX_DEFAULT_WORKERS = 8
-
-
-def default_worker_count() -> int:
-    """Up to :data:`MAX_DEFAULT_WORKERS`, leaving a core for the rest of the machine."""
-    import os
-
-    return max(1, min(MAX_DEFAULT_WORKERS, (os.cpu_count() or 2) - 1))
-
-
-def _load_worker_volume(path: str, dtype: str, shape: tuple[int, ...]) -> None:
-    global _WORKER_VOLUME
-    _WORKER_VOLUME = np.memmap(path, dtype=np.dtype(dtype), mode="r", shape=shape)
-
-
-_NATIVE_THREAD_VARIABLES = (
-    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
-)
-
-
-def _run_on_worker_volume(task_and_payload):
-    task, payload = task_and_payload
-    return task(_WORKER_VOLUME, payload)
-
-
-def run_edge_tasks(task, payloads, *, volume: np.ndarray, workers: int = 1, memmap_directory=None):
+def run_edge_tasks(
+    task, payloads, *, volume: np.ndarray | tuple[np.ndarray, ...], workers: int = 1,
+    memmap_directory=None,
+):
     """``[task(volume, payload) for payload in payloads]``, spread over
-    *workers* processes when there are enough payloads to repay starting them.
-
-    Each edge's measurement depends only on its own payload and the volume,
-    so the results are the same, in the same order, however many processes
-    compute them. The workers read the volume from one temporary memory-mapped
-    file rather than each receiving a copy, so memory stays one volume's
-    worth. *task* must be a module-level function (it is sent to the workers
-    by name). Falls back to this process, with a warning, if workers cannot
-    be started.
+    *workers* processes when there are at least :data:`MIN_EDGES_FOR_WORKERS`
+    payloads to repay starting them -- see
+    :func:`haemolynx.preprocessing.shared_volume_tasks.run_volume_tasks`,
+    which this is, with that floor. Each edge's measurement depends only on
+    its own payload and the volume, so the results are the same, in the same
+    order, however many processes compute them.
     """
-    payloads = list(payloads)
-    if workers <= 1 or len(payloads) < MIN_EDGES_FOR_WORKERS:
-        return [task(volume, payload) for payload in payloads]
-    import logging
-    from concurrent.futures import ProcessPoolExecutor
-
-    from haemolynx.preprocessing.memmap_support import new_memmap_array, release_memmap_array
-
-    import os
-
-    shared = new_memmap_array(volume.shape, np.float32, directory=memmap_directory)
-    # Workers read these as they load numpy: one native thread each, since
-    # the workers already fill the cores and a BLAS/OpenMP team in each would
-    # oversubscribe them.
-    single_threaded = {name: "1" for name in _NATIVE_THREAD_VARIABLES}
-    saved = {name: os.environ.get(name) for name in single_threaded}
-    try:
-        shared[...] = volume
-        shared.flush()
-        chunk = max(1, len(payloads) // (4 * workers))
-        os.environ.update(single_threaded)
-        try:
-            with ProcessPoolExecutor(
-                max_workers=workers,
-                initializer=_load_worker_volume,
-                initargs=(str(shared.filename), "float32", tuple(shared.shape)),
-            ) as pool:
-                return list(pool.map(_run_on_worker_volume, [(task, p) for p in payloads], chunksize=chunk))
-        except (OSError, RuntimeError) as error:  # e.g. no process spawning here
-            logging.getLogger(__name__).warning(
-                "Could not start %d worker processes (%s); measuring in this one.", workers, error
-            )
-            return [task(volume, payload) for payload in payloads]
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        release_memmap_array(shared)
+    return run_volume_tasks(
+        task, payloads, volume=volume, workers=workers, min_payloads=MIN_EDGES_FOR_WORKERS,
+        memmap_directory=memmap_directory,
+    )
 
 
 def section_axes(tangent: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -140,6 +86,27 @@ def projected_sigma(axis: np.ndarray, psf_sigma_zyx) -> float:
     return float(np.sqrt((axis[0] * sz) ** 2 + (axis[1] * sy) ** 2 + (axis[2] * sx) ** 2))
 
 
+def is_planar(volume) -> bool:
+    """Whether *volume* is a single plane (a 2D image read as ``(1, y, x)``):
+    its vessels have no cross-section, only a line across them."""
+    return len(getattr(volume, "shape", ())) == 3 and int(volume.shape[0]) == 1
+
+
+def _revolved(line: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    """A section made from a single plane's *line* across a vessel (its
+    values at *offsets* along ``a``), revolved about the centreline: each
+    point of the ``(a, b)`` plane takes the line's value at its distance
+    from the centre, on its own side of it -- the round vessel the line is a
+    diameter of. NaN beyond the line's ends and wherever the line is NaN."""
+    line = np.asarray(line, dtype=float)
+    a, b = offsets[:, None], offsets[None, :]
+    signed = np.hypot(a, b) * np.where(a < 0, -1.0, 1.0)
+    finite = np.isfinite(line)
+    values = np.interp(signed, offsets, np.where(finite, line, 0.0), left=np.nan, right=np.nan)
+    known = np.interp(signed, offsets, finite.astype(float), left=0.0, right=0.0)
+    return np.where(known > 0.999, values, np.nan)
+
+
 def averaged_section(
     volume: np.ndarray,
     poly: np.ndarray,
@@ -153,7 +120,10 @@ def averaged_section(
     """*volume* in the plane normal to the centreline at arc length *at*,
     averaged over *average_um* of the vessel along its curve -- each plane in
     its own frame, so a curved vessel stays centred. Read in one call for
-    every plane. NaN outside the volume."""
+    every plane. NaN outside the volume. A single-plane volume
+    (:func:`is_planar`) has only the line across the vessel in it: that
+    line, averaged likewise, is revolved into the section (see
+    :func:`_revolved`)."""
     spacing = np.asarray(voxel_size_zyx, dtype=float)
     half = 0.5 * max(float(average_um), 0.0)
     step = 0.5 * float(np.min(spacing))
@@ -165,6 +135,14 @@ def averaged_section(
     frames = [section_axes(tangent) for tangent in tangents]
     a = np.array([frame[1] for frame in frames])
     b = np.array([frame[2] for frame in frames])
+    if is_planar(volume):
+        lines = points[:, None, :] + offsets[None, :, None] * a[:, None, :]
+        lines[..., 0] = 0.0  # the one plane, not a rounding error off it
+        values = map_coordinates(
+            volume, (lines / spacing).reshape(-1, 3).T, order=1, mode="constant",
+            cval=np.nan, output=np.float64,
+        )
+        return _revolved(values.reshape(len(points), len(offsets)).mean(axis=0), offsets)
     planes = (
         points[:, None, None, :]
         + offsets[None, :, None, None] * a[:, None, None, :]
@@ -183,8 +161,18 @@ def averaged_section(
 def nearest_section(volume, point, a, b, offsets, voxel_size_zyx) -> np.ndarray:
     """Whether the voxel nearest each point of the plane through *point*
     spanned by *a* and *b* is non-zero; False outside the volume. Reads only
-    those voxels, so a memory-mapped mask stays on disk."""
+    those voxels, so a memory-mapped mask stays on disk. A single-plane
+    volume's line across the vessel is revolved into the section, as
+    :func:`averaged_section` revolves the image's."""
     spacing = np.asarray(voxel_size_zyx, dtype=float)
+    if is_planar(volume):
+        nearest = np.rint((np.asarray(point) + offsets[:, None] * a) / spacing).astype(np.intp)
+        nearest[:, 0] = 0
+        inside = np.all((nearest >= 0) & (nearest < np.asarray(volume.shape)), axis=1)
+        line = np.zeros(len(nearest))
+        hits = nearest[inside]
+        line[inside] = np.asarray(volume[hits[:, 0], hits[:, 1], hits[:, 2]]) != 0
+        return np.nan_to_num(_revolved(line, offsets)) >= 0.5
     plane = point + offsets[:, None, None] * a + offsets[None, :, None] * b
     nearest = np.rint((plane / spacing).reshape(-1, 3)).astype(np.intp)
     inside = np.all((nearest >= 0) & (nearest < np.asarray(volume.shape)), axis=1)
@@ -249,3 +237,87 @@ def psf_from_section_blurs(sigma_a, sigma_b, other_axis_z) -> tuple[float, float
         weights = 1.0 / np.maximum(1.0, np.abs(residual) / (1.5 * scale))
     sigma_xy, sigma_z = (float(np.sqrt(max(c, 1e-6))) for c in coef)
     return sigma_xy, sigma_z
+
+
+#: A whole-image calibration (the blur, the endothelial wall) reads each wide
+#: vessel at its middle and then every this many um out from it -- or every
+#: twice the length a section is averaged over, if more, so no two sections
+#: share voxels. On a real stack (Stack A, 1,029 sections of 557 vessels)
+#: the blurs read 8 um apart along one vessel were nearly independent
+#: (intra-vessel correlation 0.18), so they add almost as much as new vessels.
+CALIBRATION_SECTION_SPACING_UM = 8.0
+
+#: Resamplings behind a calibration's 95% interval. With a thousand sections
+#: each takes about a millisecond.
+CALIBRATION_BOOTSTRAP_RESAMPLES = 400
+
+
+def calibration_sites(
+    G, *, guide_um, min_guide_um: float, average_um: float, max_sections: int, seed: int = 0,
+    edges=None,
+) -> list[tuple[tuple, np.ndarray]]:
+    """Where a whole-image calibration reads: ``[((u, v, key), arc lengths), ...]``.
+
+    Every edge whose ``guide_um(data)`` is at least *min_guide_um* -- among
+    *edges* (``(u, v, key)``) when given -- is read at its middle, then every
+    :data:`CALIBRATION_SECTION_SPACING_UM` (or twice *average_um*) out from it
+    while the averaged section still fits on the edge. Every edge's middle
+    comes before any edge's second section, so with more than *max_sections*
+    sections the most vessels are read and *seed* picks which; with fewer,
+    every section is read and *seed* changes nothing.
+    """
+    chosen = edge_selection(edges)
+    spacing = max(CALIBRATION_SECTION_SPACING_UM, 2.0 * float(average_um))
+    margin = 0.5 * max(float(average_um), 0.0)
+    candidates = []
+    for u, v, key, data in G.edges(keys=True, data=True):
+        if chosen is not None and (frozenset((u, v)), key) not in chosen:
+            continue
+        vox = data.get("voxels")
+        if not vox or len(vox) < 2 or guide_um(data) < min_guide_um:
+            continue
+        _s, total_len = _arc_length_parameterize(np.asarray(vox, dtype=float))
+        if total_len <= 0:
+            continue
+        middle = 0.5 * total_len
+        candidates.append(((u, v, key), middle, int(max(0.0, middle - margin) // spacing)))
+    rank = np.random.default_rng(seed).permutation(len(candidates))
+    sites = sorted(
+        (step, int(rank[index]), side, index)
+        for index, (_edge, _middle, reach) in enumerate(candidates)
+        for step in range(reach + 1)
+        for side in ((0,) if step == 0 else (-1, 1))
+    )[:max(0, int(max_sections))]
+    targets: dict[int, list[float]] = defaultdict(list)
+    for step, _rank, side, index in sites:
+        targets[index].append(candidates[index][1] + side * step * spacing)
+    return [(candidates[index][0], np.asarray(targets[index])) for index in sorted(targets)]
+
+
+def bootstrap_interval(
+    statistic, groups, *, resamples: int = CALIBRATION_BOOTSTRAP_RESAMPLES, seed: int = 0,
+) -> list[tuple[float, float]]:
+    """The 95% interval ``[(low, high), ...]`` of each value that
+    ``statistic(indices)`` returns, over *resamples* resamplings of the
+    readings with replacement -- a whole group at a time (*groups* labels
+    each reading; one vessel's sections share its shape, so they go together)."""
+    labels, group_of = np.unique(np.asarray(groups), return_inverse=True)
+    members = [np.flatnonzero(group_of == group) for group in range(len(labels))]
+    rng = np.random.default_rng(seed)
+    values = np.asarray(
+        [
+            np.atleast_1d(statistic(np.concatenate(
+                [members[group] for group in rng.integers(0, len(members), len(members))]
+            )))
+            for _resample in range(resamples)
+        ],
+        dtype=float,
+    )
+    low, high = np.percentile(values, [2.5, 97.5], axis=0)
+    return [(float(lo), float(hi)) for lo, hi in zip(low, high)]
+
+
+def relative_half_width(interval: tuple[float, float], estimate: float) -> float:
+    """Half *interval*'s width as a fraction of *estimate*: 0.1 is +-10%."""
+    low, high = interval
+    return 0.5 * (high - low) / estimate if estimate > 0 else float("inf")

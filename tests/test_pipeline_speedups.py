@@ -281,10 +281,12 @@ def test_small_runs_route_in_thread(monkeypatch):
     assert made == [0]
 
 
-@pytest.mark.parametrize("cores", [1, 3, 12])
-def test_reconnect_threads_follow_the_core_count(monkeypatch, cores):
+@pytest.mark.parametrize("cores, pairs", [(1, 3), (3, 3), (12, 3), (20, 12)])
+def test_reconnect_threads_follow_the_core_count(monkeypatch, cores, pairs):
     """One thread per core by default (never more than there are pairs), and
-    one routing worker per thread once a run is big enough for workers."""
+    one routing worker per thread once a run is big enough for workers -- at
+    most eight, leaving a core, as the other worker pools: each is a whole
+    interpreter."""
     threads, routers = [], []
     real_pool, real_router = reconnect_mod.ThreadPoolExecutor, reconnect_mod._Router
 
@@ -302,9 +304,108 @@ def test_reconnect_threads_follow_the_core_count(monkeypatch, cores):
     monkeypatch.setattr(reconnect_mod, "ThreadPoolExecutor", RecordingPool)
     monkeypatch.setattr(reconnect_mod, "_Router", RecordingRouter)
     monkeypatch.setattr(reconnect_mod, "ROUTING_PROCESS_MIN_PAIRS", 2)
-    skeleton, G = _rings(count=3)  # three candidate pairs
+    skeleton, G = _rings(count=pairs)  # one candidate pair a ring
 
     reconnect_mod.reconnect_secondary_loop_edges(G.copy(), skeleton, debug=False)
 
-    assert threads == [min(cores, 3)]
-    assert routers == [min(cores, 3)]
+    assert threads == [min(cores, pairs)]
+    assert routers == [min(cores, pairs, 8, max(1, cores - 1))]
+
+
+def test_routing_workers_start_with_one_native_thread(monkeypatch):
+    """threadpoolctl's limit holds only in the parent, so each worker's numpy
+    would start a BLAS thread per core (~659 MB commit each on Windows) unless
+    the workers' environment says one thread."""
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        monkeypatch.setenv(name, "16")
+    started = []
+    real_popen = reconnect_mod.subprocess.Popen
+
+    def recording_popen(*args, **kwargs):
+        started.append(kwargs.get("env"))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(reconnect_mod.subprocess, "Popen", recording_popen)
+    router = reconnect_mod._Router(2)
+    try:
+        assert len(started) == 2
+        for env in started:
+            assert env is not None
+            for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+                assert env[name] == "1"
+            assert env["PATH"] == reconnect_mod.os.environ["PATH"]
+        # ...and a worker started that way still routes.
+        cost = 1 + np.random.default_rng(2).random((5, 6, 7))
+        assert router(cost, (0, 0, 0), (4, 5, 6)) == reconnect_mod._route(cost, (0, 0, 0), (4, 5, 6), (1.0, 1.0, 1.0))
+        assert not router._broken
+    finally:
+        router.close()
+    assert reconnect_mod.os.environ["OPENBLAS_NUM_THREADS"] == "16"
+
+
+def test_a_routing_worker_reads_its_thread_limit_from_its_environment():
+    """The limit is what the worker process itself sees, read back from it."""
+    import subprocess
+    import sys
+
+    seen = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.environ.get('OPENBLAS_NUM_THREADS'))"],
+        env=reconnect_mod._routing_environment(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert seen.stdout.strip() == "1"
+
+
+# --- hub selection -------------------------------------------------------------
+
+
+def _hub_centres_against_every_hub(peak_coords, peak_density, hub_min_spacing, relative_spacing=None):
+    """Hub selection as it was: every peak checked against every hub kept."""
+    weights = np.ones(peak_coords.shape[1]) if relative_spacing is None else relative_spacing
+    order = np.argsort(peak_density)[::-1]
+    selected_hubs = []
+    for idx in order:
+        candidate = peak_coords[idx]
+        if all(
+            np.linalg.norm((candidate - existing) * weights) >= hub_min_spacing
+            for existing in selected_hubs
+        ):
+            selected_hubs.append(candidate)
+    return selected_hubs
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("hub_min_spacing", [0, 1, 2.5, 4, 7])
+@pytest.mark.parametrize("relative_spacing", [None, np.array([4.0, 1.0, 1.0]), np.array([2.04, 1.0, 1.0])])
+def test_hub_selection_keeps_exactly_the_hubs_it_kept_before(seed, hub_min_spacing, relative_spacing):
+    """Hubs filed in cells checked only against their neighbours: the same
+    hubs, in the same order, as checking every hub kept."""
+    rng = np.random.default_rng(seed)
+    peaks = rng.integers(0, 40, size=(400, 3))
+    density = rng.choice([0.4, 0.5, 0.6], size=400)  # few values: ties, as on a skeleton
+
+    expected = _hub_centres_against_every_hub(peaks, density, hub_min_spacing, relative_spacing)
+    got = _select_hub_centres(peaks, density, hub_min_spacing, relative_spacing)
+
+    assert len(got) == len(expected)
+    assert all(np.array_equal(a, b) for a, b in zip(got, expected))
+
+
+def test_hub_selection_on_a_plateau_of_tied_peaks_is_not_quadratic():
+    """Regression: a skeleton's density ties across whole plateaus, every
+    voxel of one a peak, and checking each against every hub kept took
+    bundle refinement 24 minutes of a 2x optimiser run on Stack A."""
+    import time
+
+    zz, yy, xx = np.indices((30, 120, 120))
+    peaks = np.stack([zz.ravel(), yy.ravel(), xx.ravel()], axis=1)  # 432,000 tied peaks
+    density = np.full(len(peaks), 0.5)
+
+    start = time.perf_counter()
+    hubs = _select_hub_centres(peaks, density, 3.0)
+    seconds = time.perf_counter() - start
+
+    assert len(hubs) > 1000
+    assert seconds < 60.0, seconds

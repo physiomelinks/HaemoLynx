@@ -74,6 +74,48 @@ def test_communities_for_weighting_separates_the_two_clusters(weighting):
     assert len(communities) == 2
 
 
+@pytest.mark.parametrize(
+    "weighting, weak_link",
+    [
+        ("resistance", {"resistance": 1000.0}),
+        ("length", {"length": 1000.0}),
+        ("flow", {"flow_abs": 0.001}),
+    ],
+)
+def test_a_weak_tie_is_where_the_communities_part(weighting, weak_link):
+    """Regression: modularity reads an edge's weight as how strongly it ties
+    its ends, and it was handed distances -- resistance, length, 1/|flow| --
+    so the long, resistive or nearly empty link bound most strongly. Each
+    vessel now ties by its conductance, 1/length or |flow|."""
+    G = _two_clusters_joined_by_one_bridge()
+    G.edges[2, 3, 0].update(weak_link)
+    communities, _method = gc.communities_for_weighting(G, weighting)
+    assert sorted(sorted(c) for c in communities) == [[0, 1, 2], [3, 4, 5]]
+
+
+def test_a_strong_tie_holds_its_ends_together():
+    """The other way round: a link of low resistance between the triangles,
+    which are each held by vessels of high resistance, joins its two ends."""
+    G = _two_clusters_joined_by_one_bridge()
+    for u, v, data in G.edges(data=True):
+        data["resistance"] = 0.001 if {u, v} == {2, 3} else 1000.0
+    communities, _method = gc.communities_for_weighting(G, "resistance")
+    assert any({2, 3} <= set(c) for c in communities)
+
+
+def test_parallel_vessels_ties_add_up():
+    G = nx.MultiGraph()
+    G.add_edge(0, 1, resistance=2.0)
+    G.add_edge(0, 1, resistance=2.0)
+    G.add_edge(1, 0, resistance=4.0)
+    G_s = gc.simple_graph_with_edge_attr(
+        G, source_attr="resistance", transform=lambda x: 1.0 / x, combine="sum"
+    )
+    assert G_s[0][1]["analysis_weight"] == pytest.approx(1.25)
+    with pytest.raises(ValueError, match="combine"):
+        gc.simple_graph_with_edge_attr(G, source_attr="resistance", combine="mean")
+
+
 def test_communities_for_weighting_topology_accepts_a_multigraph_directly():
     """Regression: greedy_modularity_communities needs a simple graph --
     calling it on a raw MultiGraph must not raise."""
@@ -100,6 +142,33 @@ def test_communities_for_weighting_degenerates_gracefully_with_no_populated_attr
         communities, method = gc.communities_for_weighting(G, "resistance")
     assert method == "greedy_modularity_weighted"
     assert sorted(len(c) for c in communities) == [1, 1, 1]
+
+
+def test_a_graph_with_no_weight_to_share_is_every_node_its_own_community():
+    """Regression: networkx 2.8 to 3.2 divide by the graph's total weight and
+    raise on an edgeless graph, and every release does on ties that all weigh
+    0 (the dependency-floors CI job, 2026-11-04). Each node is its own
+    community instead, in node order, as current networkx answers an
+    edgeless graph."""
+    edgeless = nx.Graph()
+    edgeless.add_nodes_from([3, 1, 2])
+    assert gc.greedy_modularity_partition(edgeless) == [{3}, {1}, {2}]
+
+    zero = nx.Graph()
+    zero.add_edge(1, 2, analysis_weight=0.0)
+    zero.add_edge(2, 3, analysis_weight=0.0)
+    zero.add_node(9)
+    with pytest.raises(ZeroDivisionError):
+        nx.community.greedy_modularity_communities(zero, weight="analysis_weight")
+    assert gc.greedy_modularity_partition(zero, weight="analysis_weight") == [{1}, {2}, {3}, {9}]
+
+
+def test_a_graph_with_weight_is_partitioned_as_networkx_partitions_it():
+    G = nx.Graph(_two_clusters_joined_by_one_bridge())
+    assert gc.greedy_modularity_partition(G) == list(nx.community.greedy_modularity_communities(G))
+    assert gc.greedy_modularity_partition(G, weight="length") == list(
+        nx.community.greedy_modularity_communities(G, weight="length")
+    )
 
 
 def test_communities_for_weighting_does_not_warn_when_the_attribute_is_populated():

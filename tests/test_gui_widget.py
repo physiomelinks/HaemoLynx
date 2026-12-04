@@ -27,7 +27,6 @@ from haemolynx.gui._widget import (  # noqa: E402
     OURS,
     ROW_LABEL_MAX_WIDTH,
     forced_hidden_value,
-    _vessel_segment_diameters_um,
     settings_widget,
 )
 from haemolynx.gui.progress import TOTAL_STAGES  # noqa: E402
@@ -66,25 +65,6 @@ def panel(make_napari_viewer):
     return settings_widget(napari_viewer=viewer), viewer
 
 
-# --- per-segment tube radius reads the vessels layer's own diameter column --
-
-
-def test_vessel_segment_diameters_um_reads_the_features_column():
-    from types import SimpleNamespace
-
-    vessels = SimpleNamespace(features={"diameter_um": [4.0, np.nan, 8.5]})
-    values = _vessel_segment_diameters_um(vessels)
-    np.testing.assert_allclose(values, [4.0, np.nan, 8.5], equal_nan=True)
-
-
-def test_vessel_segment_diameters_um_is_none_without_the_column():
-    from types import SimpleNamespace
-
-    assert _vessel_segment_diameters_um(SimpleNamespace(features={})) is None
-    assert _vessel_segment_diameters_um(SimpleNamespace(features=None)) is None
-    assert _vessel_segment_diameters_um(SimpleNamespace()) is None
-
-
 # --- it builds at all --------------------------------------------------------
 
 
@@ -102,8 +82,8 @@ def test_the_panel_builds_with_no_viewer():
 def test_there_is_one_tab_per_stage_that_opens_one(panel):
     """Not one per stage: `solve` shows its rows on the haemodynamics tab.
 
-    Post processing is one of them now, between Diameters and Haemodynamics,
-    not a page appended after the stages.
+    Post processing is one of them now, between Haemodynamics and
+    Perturbations, not a page appended after the stages.
     """
     from qtpy.QtWidgets import QTabWidget
 
@@ -115,7 +95,7 @@ def test_there_is_one_tab_per_stage_that_opens_one(panel):
     titles = [tab_widget.tabText(i) for i in range(tab_widget.count())]
     assert titles == list(tab_titles())
     assert titles.count(POST_PROCESSING_TAB) == 1
-    assert titles.index(POST_PROCESSING_TAB) == titles.index("5. Diameters") + 1
+    assert titles.index(POST_PROCESSING_TAB) == titles.index("6. Haemodynamics") + 1
 
 
 def test_a_long_tab_asks_for_far_less_room_than_its_contents_need(panel):
@@ -366,6 +346,7 @@ def test_the_panel_has_exactly_the_stage_step_group_and_candidate_bars(panel):
     bars = widget._haemolynx_progress
     optimise_bars = widget._haemolynx_optimise_bars
     optimise_fwhm_bars = widget._haemolynx_optimise_fwhm_bars
+    optimise_endothelial_bars = widget._haemolynx_optimise_endothelial_bars
 
     found = set(widget.findChildren(QProgressBar))
     expected = {
@@ -375,6 +356,8 @@ def test_the_panel_has_exactly_the_stage_step_group_and_candidate_bars(panel):
         optimise_bars.candidate_bar,
         optimise_fwhm_bars.group_bar,
         optimise_fwhm_bars.candidate_bar,
+        optimise_endothelial_bars.group_bar,
+        optimise_endothelial_bars.candidate_bar,
     }
     assert found == expected
 
@@ -494,7 +477,7 @@ def test_the_panel_runs_the_pipeline_on_the_open_layer(make_napari_viewer, tmp_p
     widget = settings_widget(napari_viewer=viewer)
 
     values = widget._haemolynx_values()
-    values["vtk_output_prefix"] = tmp_path / "run"
+    values["output_dir"] = tmp_path
     values["plot_dir"] = tmp_path / "plots"
     values["statistics"] = False
     # Inlets from one end of the volume and outlets from the other. Both set to
@@ -530,7 +513,7 @@ def test_a_run_from_the_panel_opens_no_browser(make_napari_viewer, tmp_path, mon
     widget = settings_widget(napari_viewer=viewer)
 
     values = widget._haemolynx_values()
-    values["vtk_output_prefix"] = tmp_path / "run"
+    values["output_dir"] = tmp_path
     values["plot_dir"] = tmp_path / "plots"
     values["statistics"] = False
     values["inlet_node_selection_method"] = "volume"
@@ -561,7 +544,7 @@ def test_the_haemodynamics_tab_is_named_for_what_it_does(panel):
     tabs = widget.findChild(QTabWidget)
     titles = [tabs.tabText(i) for i in range(tabs.count())]
 
-    assert "7. Haemodynamics" in titles, titles
+    assert "6. Haemodynamics" in titles, titles
     assert not any("Resistances" in title for title in titles), titles
 
 
@@ -698,10 +681,10 @@ def test_loading_a_config_with_a_long_spaced_path_round_trips(
 
     absolute = (
         tmp_path
-        / "Dropbox"
+        / "CloudDrive"
         / (
-            "Composite_06082026_E14p5_clnd5_25x_940nm_1040_texasred3kkda_"
-            "zstack_spot1_1p5z_MCAregion_Simple Segmentation_arteriole.tiff"
+            "Composite_01012026_StackA_chan2_25x_940nm_1040_dye3kda_xyz_"
+            "zstack_spot1_1p5z_region001_Simple Segmentation_arteriole.tiff"
         )
     )
     absolute.parent.mkdir(parents=True, exist_ok=True)
@@ -735,10 +718,10 @@ def test_panel_save_config_round_trips_long_paths_with_spaces(
 
     absolute = (
         tmp_path
-        / "Dropbox"
+        / "CloudDrive"
         / (
-            "Composite_06082026_E14p5_clnd5_25x_940nm_1040_texasred3kkda_"
-            "zstack_spot1_1p5z_MCAregion_Simple Segmentation_.tiff"
+            "Composite_01012026_StackA_chan2_25x_940nm_1040_dye3kda_xyz_"
+            "zstack_spot1_1p5z_region001_Simple Segmentation_.tiff"
         )
     )
     absolute.parent.mkdir(parents=True, exist_ok=True)
@@ -788,7 +771,7 @@ def test_loading_a_config_for_a_different_schema_reports_instead_of_raising(
 
     report = panel._haemolynx_report()
     assert report.startswith("Could not load"), report
-    assert "output_dir" in report
+    assert "inlet_pressure_pa" in report
 
 
 # --- the About widget --------------------------------------------------------
@@ -904,7 +887,7 @@ def test_the_run_checks_pass_on_a_config_loaded_over_an_open_layer(
     panel._haemolynx_load_config(RESISTANCE_CONFIG)
 
     rows = panel._haemolynx_rows()
-    rows["vtk_output_prefix"].value = tmp_path / "run"
+    rows["output_dir"].value = tmp_path
     rows["base_plot_dir"].value = tmp_path / "plots"
 
     settings = resolve_settings(
@@ -1077,7 +1060,7 @@ def test_scaling_the_layer_does_not_change_what_the_run_is_told(
     assert values["voxel_size_policy"] != "override"
 
 
-def test_shared_ilastik_reparent_does_not_spawn_floating_windows(panel):
+def test_shared_ilastik_reparent_does_not_spawn_floating_windows(panel, tmp_path):
     """Shared ilastik rows move between Input and Boundaries.
 
     Showing a magicgui row with no Qt parent opens a top-level window next to
@@ -1123,6 +1106,13 @@ def test_shared_ilastik_reparent_does_not_spawn_floating_windows(panel):
 
     # The block's own Advanced button open, so every shared row can show.
     widget._haemolynx_advanced["shared:ilastik"].toggle(True)
+    # The main ilastik hosts the rows only with a raw image to segment.
+    import numpy as np
+    import tifffile
+
+    raw = tmp_path / "raw.tif"
+    tifffile.imwrite(raw, np.zeros((4, 8, 8), dtype=np.uint8))
+    rows["raw_image_path"].value = raw
     rows["use_ilastik_segmentation"].value = True
     QApplication.processEvents()
     select_tab("Input")
@@ -1165,14 +1155,13 @@ def test_shared_ilastik_reparent_does_not_spawn_floating_windows(panel):
     assert_no_new_windows()
 
 
-def test_an_empty_edt_mask_path_says_it_means_the_segmented_input(panel):
-    """A path field is a FileEdit, whose native is a container: the hint has
-    to reach the line edit inside it, or it silently never shows."""
+def test_the_edt_diameters_have_no_mask_box_of_their_own(panel):
+    """The EDT widths read the segmented image on the Input tab; a second
+    path box for them carried other datasets' masks into runs."""
     widget, _viewer = panel
-    field = widget._haemolynx_rows()["edt_mask_path"]
-    line_edit = getattr(field, "line_edit", field)
-    assert "segmented input" in line_edit.native.placeholderText()
-    assert "ilastik" in line_edit.native.placeholderText()
+    rows = widget._haemolynx_rows()
+    assert "use_edt_diameter_crosscheck" in rows
+    assert "edt_mask_path" not in rows
 
 
 def test_thick_vessel_threshold_overrides_show_auto_placeholder_and_nest(panel):
@@ -1225,10 +1214,12 @@ def test_thick_vessel_threshold_overrides_show_auto_placeholder_and_nest(panel):
 
 
 def test_cartwheel_hub_guard_knobs_nest_under_its_own_toggle(panel):
-    """The cartwheel hub guard's three knobs hide with their own toggle, on
-    the "3. Graph" tab -- same live-Qt check as
+    """The cartwheel hub guard's own knob hides with its toggle, on the
+    "3. Graph" tab -- same live-Qt check as
     test_thick_vessel_threshold_overrides_show_auto_placeholder_and_nest
-    above, for a group that used to only grey out instead of hide.
+    above, for a group that used to only grey out instead of hide. The hub
+    size and tangent length, which direction-aware merging reads too, stay
+    shown and editable with the guard off.
 
     While the Graph tab is not current, magicgui may keep ``visible`` False
     regardless of prerequisite state, so the tab must be selected before
@@ -1248,23 +1239,37 @@ def test_cartwheel_hub_guard_knobs_nest_under_its_own_toggle(panel):
     else:
         raise AssertionError("no tab containing 'Graph'")
 
-    children = [
-        rows["cartwheel_hub_min_degree"],
-        rows["cartwheel_hub_max_radial_dispersion"],
-        rows["cartwheel_hub_tangent_length_um"],
-    ]
+    guard_only = rows["cartwheel_hub_max_radial_dispersion"]
+    shared = [rows["cartwheel_hub_min_degree"], rows["cartwheel_hub_tangent_length_um"]]
 
     # The guard is one of the Graph tab's Checks, behind its Advanced button.
     widget._haemolynx_advanced["build_network:box:pipeline_stages"].toggle(True)
     rows["detect_cartwheel_hub_artifacts"].value = False
+    rows["cluster_collapse_method"].value = "direction_aware"
     QApplication.processEvents()
-    for child in children:
-        assert child.visible is False
+    assert guard_only.visible is False
+    for row in shared:
+        assert row.visible is True and row.enabled is True
 
     rows["detect_cartwheel_hub_artifacts"].value = True
     QApplication.processEvents()
-    for child in children:
-        assert child.visible is True
+    for row in (guard_only, *shared):
+        assert row.visible is True
+
+
+def test_the_fwhm_same_edge_window_box_can_be_emptied(panel):
+    """Empty, the window is sized by each vessel's width; a spin box could
+    not be emptied, so the panel could never choose that."""
+    widget, _viewer = panel
+    rows = widget._haemolynx_rows()
+    row = rows["fwhm_same_edge_arc_window_um"]
+    assert row.native.placeholderText() == "by vessel width"
+    assert widget._haemolynx_values()["fwhm_same_edge_arc_window_um"] == 3.0
+
+    row.value = ""
+    assert widget._haemolynx_values()["fwhm_same_edge_arc_window_um"] is None
+    row.value = "4.5"
+    assert widget._haemolynx_values()["fwhm_same_edge_arc_window_um"] == 4.5
 
 
 def test_perturbation_output_dir_nests_under_run_perturbations(panel):
@@ -1312,6 +1317,9 @@ def test_thick_vessel_row_relabels_when_large_vessel_network_mode_is_on(panel):
     rows["use_thick_vessel_skeletonisation"].value = True
     rows["use_large_vessel_masks"].value = True
     rows["automated_vessel_assignment"].value = True
+    # A venule mask too: an arteriole mask alone is one global mask, which
+    # gives no Large_Art/Large_Ven tier.
+    rows["large_venule_mask_path"].value = "large_venule_mask.tif"
     rows["cut_network_at_large_vessel_volumes"].value = False
     QApplication.processEvents()
     assert rows["use_thick_vessel_skeletonisation"].label == original_label
@@ -1428,3 +1436,116 @@ def test_perturbation_rows_are_not_squashed(panel):
     assert laid_out
     for row in laid_out:
         assert row.height() >= row.layout().minimumSize().height(), row
+
+
+@pytest.mark.gui
+def test_the_raw_image_rows_grey_out_on_every_tab_while_no_raw_image_is_entered(panel, tmp_path):
+    """Input: channel, stain and the ilastik switch; Diameters: measuring
+    from the raw image. Greyed, in view, saying what to set -- and back as
+    soon as a raw image is entered. The segmented-image row stays whatever
+    the ilastik box says while there is nothing for ilastik to segment."""
+    import tifffile
+    from qtpy.QtWidgets import QApplication
+
+    widget, _viewer = panel
+    widget.show()
+    widget._haemolynx_expand_advanced()
+    rows = widget._haemolynx_rows()
+    raw_rows = (
+        "raw_image_channel",
+        "raw_image_stain",
+        "use_ilastik_segmentation",
+        "measure_diameters_from_raw_image",
+    )
+
+    # A row on a tab that is not current reads as not visible whatever its
+    # gates say, so each tab is shown before its rows are read.
+    def shown(name: str) -> bool:
+        _show_tab(widget, "Diameters" if name.startswith("measure") else "Input")
+        return bool(rows[name].visible)
+
+    rows["raw_image_path"].value = ""
+    rows["run_haemodynamics"].value = True
+    QApplication.processEvents()
+    for name in raw_rows:
+        assert shown(name) is True, name
+        assert rows[name].enabled is False, name
+        assert 'Not used while "Raw image path" is not set' in rows[name].tooltip, name
+    assert shown("input_path") is True
+    assert rows["input_path"].enabled is True
+
+    rows["use_ilastik_segmentation"].value = True
+    QApplication.processEvents()
+    assert shown("input_path") is True
+    assert shown("ilastik_classifier_path") is False
+
+    raw = tmp_path / "raw.tif"
+    tifffile.imwrite(raw, np.zeros((2, 4, 4), dtype=np.uint8))
+    rows["raw_image_path"].value = str(raw)
+    QApplication.processEvents()
+    for name in raw_rows:
+        assert rows[name].enabled is True, name
+        assert "'raw_image_path'" not in rows[name].tooltip, name
+    assert shown("input_path") is False
+    assert shown("ilastik_classifier_path") is True
+
+
+# --- the checks off the panel's thread ------------------------------------------
+
+
+def test_run_checks_runs_off_the_panels_thread_and_reports(panel, qtbot, monkeypatch):
+    """Regression: the checks ran on the panel's thread, which froze while
+    the quality score read the whole image or a template was loaded."""
+    import threading
+    from types import SimpleNamespace
+
+    import haemolynx.gui._widget as widget_module
+
+    widget, _viewer = panel
+    threads = []
+
+    def checks(settings, schema):
+        threads.append(threading.current_thread())
+        return SimpleNamespace(ok=False, errors=["input_path does not exist"], warnings=["one warning"])
+
+    monkeypatch.setattr(widget_module, "preflight", checks)
+    widget._haemolynx_run_checks()
+    qtbot.waitUntil(lambda: "FAILED" in widget._haemolynx_report(), timeout=20000)
+
+    assert threads and threads[0] is not threading.main_thread()
+    assert widget._haemolynx_report() == "FAILED: input_path does not exist\nwarning: one warning"
+    qtbot.waitUntil(lambda: widget._haemolynx_check_button.enabled, timeout=5000)
+
+
+def test_a_run_whose_checks_read_the_image_checks_off_the_panels_thread(panel, qtbot, monkeypatch, tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    import haemolynx.gui._widget as widget_module
+    from haemolynx.gui.run_state import CHECKS_FAILED_NOTHING_RUN
+
+    widget, _viewer = panel
+    rows = widget._haemolynx_rows()
+    rows["input_path"].value = tmp_path / "stack.tif"
+    rows["output_dir"].value = tmp_path / "out"
+    rows["min_acceptable_segmentation_quality"].value = 5.0
+    threads, ran = [], []
+    verdict = {"ok": False}
+
+    def checks(settings, schema):
+        threads.append(threading.current_thread())
+        return SimpleNamespace(ok=verdict["ok"], errors=[], warnings=[])
+
+    monkeypatch.setattr(widget_module, "preflight", checks)
+    monkeypatch.setattr(widget_module, "run_pipeline_stages", lambda *a, **k: ran.append(1))
+
+    widget._haemolynx_run()
+    qtbot.waitUntil(lambda: widget._haemolynx_report() == CHECKS_FAILED_NOTHING_RUN, timeout=20000)
+    assert threads[-1] is not threading.main_thread() and not ran
+    qtbot.waitUntil(lambda: widget._haemolynx_run_button.enabled, timeout=5000)
+
+    verdict["ok"] = True
+    widget._haemolynx_run()
+    qtbot.waitUntil(lambda: bool(ran), timeout=20000)
+    qtbot.waitUntil(lambda: not widget._haemolynx_run_state.running, timeout=20000)
+    assert threads[-1] is not threading.main_thread()

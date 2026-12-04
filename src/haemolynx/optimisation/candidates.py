@@ -346,14 +346,21 @@ def bundle_density_fraction_candidates(
     (:func:`haemolynx.preprocessing.skeleton.bundle_scan_window`). A cube of
     ``scan_size`` voxels on every axis spanned four times the depth it did
     in-plane on a 2 um z, diluting every density and offering thresholds the
-    refinement's own window never reaches."""
+    refinement's own window never reaches.
+
+    A density is counted only from one voxel's share of the window up: a
+    uniform filter of a 0/1 volume leaves floating-point crumbs of ~1e-16
+    where the density is really zero, and on a sparse mask they outnumbered
+    the real values -- the 60th percentile came out as 1e-16, a threshold
+    calling every voxel near the skeleton a bundle, and that one candidate
+    took most of a 29-minute search."""
     from scipy.ndimage import uniform_filter
 
     from haemolynx.preprocessing.skeleton import bundle_scan_window
 
     window = bundle_scan_window(int(scan_size), voxel_size_zyx, raw_mask.ndim)
     density = uniform_filter(raw_mask.astype(float), size=window)
-    nonzero = density[density > 0]
+    nonzero = density[density >= 0.5 / float(np.prod(window))]
     candidates = {float(default)} | set(_percentiles(nonzero, (60.0, 75.0, 90.0)))
     return sorted(v for v in candidates if 0.0 < v <= 1.0) or [float(default)]
 
@@ -592,12 +599,27 @@ def nearest_neighbour_node_distances_um(G: nx.Graph) -> np.ndarray:
 
 
 def terminal_edge_lengths_um(G: nx.Graph) -> np.ndarray:
-    """Length of every edge touching a degree-1 (terminal) node."""
-    degrees = dict(G.degree())
+    """The length of every dead end's chain, from its tip through degree-2
+    nodes to the junction it hangs from: the dead-end definition's chain
+    (``graph.dead_ends.chain_to_junction``), the stub the prune judges whole.
+    A piece with no junction is one chain, not one per end; a chain with an
+    edge that has no ``length`` is left out. (Each end's last edge alone
+    read a long stub in short pieces as short, PLAN_dead_ends.md 3.2 item 2.)"""
+    from haemolynx.graph._helpers import edge_id
+    from haemolynx.graph.dead_ends import chain_to_junction
+
+    multi = G if G.is_multigraph() else nx.MultiGraph(G)
     lengths: list[float] = []
-    for u, v, data in G.edges(data=True):
-        if degrees.get(u) == 1 or degrees.get(v) == 1:
-            length = data.get("length")
-            if length is not None:
-                lengths.append(float(length))
+    seen: set = set()
+    for tip in multi.nodes:
+        if multi.degree(tip) != 1:
+            continue
+        _nodes, edges = chain_to_junction(multi, tip)
+        chain = frozenset(edge_id(*edge) for edge in edges)
+        if not edges or chain in seen:
+            continue
+        seen.add(chain)
+        parts = [multi.edges[edge].get("length") for edge in edges]
+        if all(part is not None for part in parts):
+            lengths.append(float(sum(float(part) for part in parts)))
     return np.asarray(lengths, dtype=float)

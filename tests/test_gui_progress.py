@@ -35,8 +35,8 @@ def _stage_event(kind, name, **extra):
 
 
 def test_the_run_has_as_many_stages_as_the_pipeline_does():
-    """Ten since Post processing became a stage between Diameters and
-    Haemodynamics (nine since the perturbations became one)."""
+    """Ten since Post processing became a stage, now between Haemodynamics
+    and Perturbations (nine since the perturbations became one)."""
     assert TOTAL_STAGES == 10
 
 
@@ -105,11 +105,11 @@ def test_a_paused_run_leaves_the_bar_where_it_stopped():
         display.update(_stage_event(STAGE_STARTED, stage.call))
         display.update(_stage_event(STAGE_FINISHED, stage.call))
 
-    display.pause("Paused at 6. Post processing")
+    display.pause("Paused at 7. Post processing")
 
     assert display.stages.value == 5
     assert display.stages.total == TOTAL_STAGES
-    assert display.stages.text == "Paused at 6. Post processing"
+    assert display.stages.text == "Paused at 7. Post processing"
     assert display.stages.visible
     assert not display.steps.visible
 
@@ -132,6 +132,28 @@ def test_a_step_shows_the_second_bar():
     assert display.steps.value == 5
     assert display.steps.total == 11
     assert "collapse_node_clusters" in display.steps.text
+
+
+def test_a_step_bar_names_the_step_running_not_the_one_just_done():
+    """Regression: the bar named the step just finished, so for the twelve
+    minutes mask recovery took on Stack A it read "reconnect_orphan_and_dangling_nodes",
+    and the orphan reconnect (0.05 s) was blamed for it."""
+    display = ProgressDisplay()
+    display.update(
+        _stage_event(
+            STEP,
+            "build_network",
+            step="reconnect_orphan_and_dangling_nodes",
+            step_index=9,
+            step_total=14,
+            next_step="recover_uncovered_mask_vessels",
+        )
+    )
+
+    assert display.steps.value == 10
+    assert display.steps.text.startswith("recover_uncovered_mask_vessels")
+    assert "reconnect_orphan_and_dangling_nodes" not in display.steps.text
+    assert "10/14 done" in display.steps.text
 
 
 def test_a_step_with_no_known_total_asks_for_a_busy_bar():

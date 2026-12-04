@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, Optional
 import networkx as nx
 import numpy as np
 
-from ._flow_system import TerminalFlowSystem
+from ._flow_system import TerminalFlowSystem, solved_open_end_pressures
 from ._route_graph import (
     _clear_edge_attributes,
     _edge_conductance,
@@ -92,12 +92,15 @@ def compute_current_flow(
     """
     _clear_edge_attributes(G, CURRENT_FLOW_EDGE_ATTRIBUTES)
     effective, label = _effective_weighting(G, weighting)
-    inlets, outlets, both = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    terminals = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    inlets, outlets, both = terminals
     problem = _terminal_problem(inlets, outlets, _route_graph(G, effective).graph)
     if problem is not None:
         return _unavailable("Current Flow", problem, label, both)
 
-    system = TerminalFlowSystem(G, inlets, outlets, effective)
+    system = TerminalFlowSystem(
+        G, inlets, outlets, effective, held=solved_open_end_pressures(G, terminals)
+    )
     shares = system.flow_fraction()
     for _u, _v, _k, data in _iter_edges(G):
         data["current_flow_share"] = 0.0
@@ -122,4 +125,5 @@ def compute_current_flow(
     }
     if both:
         result["Current Flow Nodes Both Inlet And Outlet (excluded)"] = both
+    result.update(terminals.rows("Current Flow"))
     return result

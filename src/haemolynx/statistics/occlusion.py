@@ -14,7 +14,6 @@ redistributing after an occlusion.
 """
 from __future__ import annotations
 
-import math
 import random
 from collections import defaultdict
 from typing import Any, Dict, Iterable, Optional
@@ -22,7 +21,7 @@ from typing import Any, Dict, Iterable, Optional
 import networkx as nx
 import numpy as np
 
-from ._flow_system import TerminalFlowSystem
+from ._flow_system import TerminalFlowSystem, solved_open_end_pressures
 from ._route_graph import (
     _clear_edge_attributes,
     _effective_weighting,
@@ -36,12 +35,11 @@ from ._route_graph import (
 )
 from ._sampling import REPRODUCIBILITY_SEED
 from .bifurcation import (
-    UNASSIGNED_CATEGORY,
+    VESSEL_CATEGORY_SEQUENCE,
     _branch_order_sort_key,
     branch_order_category,
     branch_order_label,
 )
-from haemolynx.graph.branch_order import BRANCH_ORDER_CATEGORY_SEQUENCE
 
 __all__ = [
     "OCCLUSION_IMPACT_EDGE_ATTRIBUTES",
@@ -140,11 +138,14 @@ def compute_single_vessel_occlusion_impact(
     """
     _clear_edge_attributes(G, OCCLUSION_IMPACT_EDGE_ATTRIBUTES)
     effective, label = _effective_weighting(G, weighting)
-    inlets, outlets, both = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    terminals = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    inlets, outlets, both = terminals
     problem = _terminal_problem(inlets, outlets, _route_graph(G, effective).graph)
     if problem is not None:
         return _unavailable("Occlusion Impact", problem, label, both)
-    system = TerminalFlowSystem(G, inlets, outlets, effective)
+    system = TerminalFlowSystem(
+        G, inlets, outlets, effective, held=solved_open_end_pressures(G, terminals)
+    )
     if system.total_flow <= 0.0:
         return _unavailable("Occlusion Impact", "no inlet-outlet flow", label, both)
 
@@ -227,7 +228,7 @@ def compute_single_vessel_occlusion_impact(
 
     by_type: Dict[str, Any] = {}
     by_order: Dict[str, Any] = {}
-    type_rank = {c: i for i, c in enumerate(BRANCH_ORDER_CATEGORY_SEQUENCE + (UNASSIGNED_CATEGORY,))}
+    type_rank = {c: i for i, c in enumerate(VESSEL_CATEGORY_SEQUENCE)}
     members_by_type: dict = defaultdict(list)
     for i, category in enumerate(categories):
         members_by_type[category].append(i)
@@ -261,6 +262,7 @@ def compute_single_vessel_occlusion_impact(
     }
     if both:
         result["Occlusion Impact Nodes Both Inlet And Outlet (excluded)"] = both
+    result.update(terminals.rows("Occlusion Impact"))
     return result
 
 
@@ -288,7 +290,7 @@ def _interpolated_crossing(fractions: list, flows: list, level: float) -> Any:
     return f"> {fractions[-1]:g} (never reached)"
 
 
-def _curve(G, inlets, outlets, weighting, order, fractions, q0, intact) -> tuple[list, list]:
+def _curve(G, inlets, outlets, weighting, order, fractions, q0, intact, held) -> tuple[list, list]:
     flows, reach = [], []
     m = len(order)
     for fraction in fractions:
@@ -298,7 +300,7 @@ def _curve(G, inlets, outlets, weighting, order, fractions, q0, intact) -> tuple
         # Nothing removed is the intact network, already solved: each
         # factorisation is most of this function's cost.
         system = intact if not removed else TerminalFlowSystem(
-            G, inlets, outlets, weighting, removed=removed
+            G, inlets, outlets, weighting, removed=removed, held=held
         )
         flows.append(max(0.0, system.total_flow * system.scale / q0))
         reach.append(system.reachable_outlet_fraction(inlets, outlets))
@@ -330,11 +332,13 @@ def compute_occlusion_curves(
     if not (0.0 < max_fraction <= 1.0):
         raise ValueError(f"max_fraction must be in (0, 1], got {max_fraction!r}")
     effective, label = _effective_weighting(G, weighting)
-    inlets, outlets, both = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    terminals = _resolve_terminals(G, inlet_nodes, outlet_nodes)
+    inlets, outlets, both = terminals
     problem = _terminal_problem(inlets, outlets, _route_graph(G, effective).graph)
     if problem is not None:
         return _unavailable("Occlusion Curves", problem, label, both)
-    base = TerminalFlowSystem(G, inlets, outlets, effective)
+    held = solved_open_end_pressures(G, terminals)
+    base = TerminalFlowSystem(G, inlets, outlets, effective, held=held)
     q0 = base.total_flow * base.scale
     if q0 <= 0.0:
         return _unavailable("Occlusion Curves", "no inlet-outlet flow", label, both)
@@ -364,7 +368,7 @@ def compute_occlusion_curves(
     for r in range(repeats):
         shuffled = list(vessels)
         random.Random(REPRODUCIBILITY_SEED + r).shuffle(shuffled)
-        flows, reach = _curve(G, inlets, outlets, effective, shuffled, fractions, q0, base)
+        flows, reach = _curve(G, inlets, outlets, effective, shuffled, fractions, q0, base, held)
         random_flows.append(flows)
         random_reach.append(reach)
     curves["random"] = (
@@ -372,7 +376,7 @@ def compute_occlusion_curves(
         np.mean(random_reach, axis=0).tolist(),
     )
     for name, order in orders.items():
-        curves[name] = _curve(G, inlets, outlets, effective, order, fractions, q0, base)
+        curves[name] = _curve(G, inlets, outlets, effective, order, fractions, q0, base, held)
 
     for name, (flows, reach) in curves.items():
         area = float(_trapezoid(flows, fractions) / max_fraction)
@@ -387,4 +391,5 @@ def compute_occlusion_curves(
         result["Occlusion Curve (narrowest_diameter)"] = "N/A (no diameter_um on every vessel)"
     if both:
         result["Occlusion Curves Nodes Both Inlet And Outlet (excluded)"] = both
+    result.update(terminals.rows("Occlusion Curves"))
     return result

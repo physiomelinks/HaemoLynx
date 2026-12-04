@@ -14,8 +14,10 @@ import networkx as nx
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 from scipy.spatial.distance import directed_hausdorff
 
+from haemolynx.preprocessing.bridge_mask_support import BridgeMaskSupport, MaskSupport
 from haemolynx.preprocessing.memmap_support import LOW_MEMORY_BLOCK_VOXELS
 
+from ._helpers import EdgeSampleIndex, duplicates_existing_vessel
 from ._platform import nested_native_thread_limit
 
 logger = logging.getLogger(__name__)
@@ -96,10 +98,208 @@ def _route(cost, start, end, sampling):
     return router.traceback(tuple(end)), float(costs[tuple(end)])
 
 
+#: Voxels of the finest axis searched round a bridge's own two ends when it is
+#: routed through the mask: room to follow a bend, not to wander off along
+#: the next vessel over.
+MASK_BRIDGE_WINDOW_PAD = 3
+
+
+def route_through_mask(
+    mask: np.ndarray,
+    start_um,
+    end_um,
+    voxel_size,
+    *,
+    pad: int = MASK_BRIDGE_WINDOW_PAD,
+):
+    """The cheapest path from *start_um* to *end_um* through cost
+    ``1 + d^2``, ``d`` the distance to the mask in voxels of the finest axis
+    (the skeleton router's cost, built from the mask), over the two ends'
+    bounding box padded by *pad*: an ``(N, 3)`` physical path from exactly
+    *start_um* to exactly *end_um*, or ``None`` when the window holds no
+    mask or routing fails.
+    """
+    spacing = np.asarray(voxel_size, dtype=float)
+    relative = _relative_spacing(spacing)
+    start, end = np.asarray(start_um, dtype=float), np.asarray(end_um, dtype=float)
+    shape = np.asarray(mask.shape)
+    a = np.clip(np.rint(start / spacing), 0, shape - 1).astype(int)
+    b = np.clip(np.rint(end / spacing), 0, shape - 1).astype(int)
+    reach = np.ceil(pad / relative - 1e-9).astype(int)
+    lo = np.maximum(np.minimum(a, b) - reach, 0)
+    hi = np.minimum(np.maximum(a, b) + reach + 1, shape)
+    window = np.asarray(mask[tuple(slice(int(l), int(h)) for l, h in zip(lo, hi))], dtype=bool)
+    if not window.any():
+        return None
+    distance = (
+        np.zeros(window.shape) if window.all()
+        else distance_transform_edt(~window, sampling=tuple(relative))
+    )
+    try:
+        path, _cost = _route(1.0 + distance**2, a - lo, b - lo, relative)
+    except Exception:
+        logger.debug("Routing a bridge through the mask failed", exc_info=True)
+        return None
+    interior = (np.asarray(path, dtype=float)[1:-1] + lo) * spacing
+    return np.vstack([start, interior.reshape(-1, 3), end])
+
+
+class MaskBridges:
+    """The test one graph reconnect pass runs on each bridge it would draw.
+
+    A bridge is the path the caller hands over, else the route through the
+    mask (:func:`route_through_mask`), else the straight line -- the first
+    that passes the mask-support test (``MaskSupport.accepts``) and, given
+    the two nodes it joins and a turn limit, continues each end the way its
+    vessel was heading (``build.gap_bridge_continues_terminal``, read along
+    the path's first ``GAP_BRIDGE_TANGENT_LENGTH_UM``: the path drawn, not the
+    chord) -- and it is kept when that path does not run beside an existing
+    edge in the same lumen (``_helpers.duplicates_existing_vessel``). The
+    optimise and orphan reconnects hand over ``validate_skeleton_connection``'s
+    line, which is the straight line where the skeleton runs along it; the
+    chord is then not measured again. *kind* is what the edges it accepts are
+    tagged with (``bridge_kind``), alongside their longest run through
+    background (``bridge_background_um``).
+    """
+
+    def __init__(self, G: nx.MultiGraph, support: MaskSupport, kind: str):
+        self.G = G
+        self.support = support
+        self.kind = kind
+        self._index = None
+        self.accepted = 0
+        self.refused_background = 0
+        self.refused_turn = 0
+        self.refused_duplicate = 0
+
+    def bridge(self, start_um, end_um, preferred=None, *, ends=None, max_turn_deg=None):
+        """``(path, support)`` for an acceptable bridge, else ``None``.
+        *preferred*, a physical path the caller already has, is tried before
+        the mask route. With *ends*, the ``(start node, end node)`` the bridge
+        joins, and *max_turn_deg*, a path leaving either end more than that
+        off its vessel's heading is passed over."""
+        start = np.asarray(start_um, float)
+        stop = np.asarray(end_um, float)
+        chord_measured: list = []
+
+        def candidates():
+            if preferred is not None and len(preferred) >= 2:
+                handed = np.asarray(preferred, dtype=float).reshape(-1, 3)
+                if _along_chord(handed, start, stop):
+                    chord_measured.append(True)
+                yield handed
+            routed = route_through_mask(
+                self.support.mask, start_um, end_um, self.support.voxel_size_zyx
+            )
+            if routed is not None:
+                yield routed
+            if not chord_measured:
+                yield np.vstack([start, stop])
+
+        turned = False
+        for path in candidates():
+            measured = self.support.support(path)
+            if not self.support.accepts_support(measured):
+                continue
+            if not self._continues_ends(path, ends, max_turn_deg):
+                turned = True
+                continue
+            break
+        else:
+            if turned:
+                self.refused_turn += 1
+            else:
+                self.refused_background += 1
+            return None
+        if self._index is None:
+            self._index = EdgeSampleIndex(self.G)
+        if duplicates_existing_vessel(
+            path, self.G, self.support.inside, self.support.radius, index=self._index,
+            judge_short_at_middle=True,
+        ):
+            self.refused_duplicate += 1
+            return None
+        self._index.add(path)
+        self.accepted += 1
+        return path, measured
+
+    def _continues_ends(self, path, ends, max_turn_deg) -> bool:
+        """Whether *path* leaves each of *ends* within *max_turn_deg* of the
+        way its vessel was heading (always, without both)."""
+        if ends is None or max_turn_deg is None:
+            return True
+        return path_continues_ends(self.G, path, ends, max_turn_deg)
+
+    def attributes(self, measured: BridgeMaskSupport) -> dict:
+        return {
+            "bridge_kind": self.kind,
+            "bridge_background_um": float(measured.longest_background_um),
+        }
+
+    def log_summary(self) -> None:
+        if self.accepted or self.refused_background or self.refused_turn or self.refused_duplicate:
+            logger.info(
+                "%s bridges: %d drawn through the mask; refused %d crossing background, "
+                "%d whose only way through the mask turned back on an end, and %d running "
+                "beside a vessel in the same lumen",
+                self.kind.capitalize(),
+                self.accepted,
+                self.refused_background,
+                self.refused_turn,
+                self.refused_duplicate,
+            )
+
+
+def path_continues_ends(G: nx.MultiGraph, path, ends, max_turn_deg: float) -> bool:
+    """Whether *path* leaves each of *ends* -- the ``(node at its start, node
+    at its end)``, either None or not in *G* for none -- within
+    *max_turn_deg* of the way that node's vessel was heading
+    (``build.gap_bridge_continues_terminal``, read along the path's first
+    ``GAP_BRIDGE_TANGENT_LENGTH_UM``): the path drawn, not the chord. A route
+    round background can leave an end sideways or back where the straight
+    line does not."""
+    from .build import GAP_BRIDGE_TANGENT_LENGTH_UM, gap_bridge_continues_terminal
+    from .cartwheel_guard import _point_along_polyline
+
+    path = np.asarray(path, dtype=float)
+    for node, walk in ((ends[0], path), (ends[1], path[::-1])):
+        if node is None or node not in G:
+            continue
+        ahead = _point_along_polyline(walk, GAP_BRIDGE_TANGENT_LENGTH_UM)
+        if not gap_bridge_continues_terminal(G, node, ahead, max_turn_deg=max_turn_deg):
+            return False
+    return True
+
+
+def _along_chord(path: np.ndarray, start: np.ndarray, stop: np.ndarray, tolerance_um: float = 1.0) -> bool:
+    """Whether every point of *path* lies within *tolerance_um* of the
+    straight segment from *start* to *stop*: the straight line, up to the
+    rounding of a line drawn through voxels."""
+    d = stop - start
+    length2 = float(d @ d)
+    if length2 <= 0.0:
+        return bool(np.all(np.linalg.norm(path - start, axis=1) <= tolerance_um))
+    t = np.clip((path - start) @ d / length2, 0.0, 1.0)
+    return bool(np.all(np.linalg.norm(path - (start + t[:, None] * d), axis=1) <= tolerance_um))
+
+
 #: Candidate pairs from which routing is handed to worker processes. skimage's
 #: router holds the GIL, so the worker threads otherwise take turns at it; the
 #: workers cost a second or two to start, worth it only for a real run.
 ROUTING_PROCESS_MIN_PAIRS = 32
+
+
+def _routing_environment() -> dict[str, str]:
+    """This process's environment with one OpenMP/BLAS thread per routing
+    worker. The workers already fill the cores, and threadpoolctl's limit
+    (:func:`nested_native_thread_limit`) holds only in the process that sets
+    it: a worker's numpy otherwise starts OpenBLAS with a thread per core and
+    commits ~659 MB doing it, against ~19 MB with one -- 13 GB for 20 workers,
+    which ran a Stack A build out of paging file. Routing does no BLAS, so the
+    paths are the same."""
+    from haemolynx.preprocessing.shared_volume_tasks import _NATIVE_THREAD_VARIABLES
+
+    return {**os.environ, **{name: "1" for name in _NATIVE_THREAD_VARIABLES}}
 
 
 #: What a routing worker process runs: it imports skimage and nothing else --
@@ -146,11 +346,13 @@ class _Router:
         if processes <= 1 or getattr(sys, "frozen", False):
             return
         try:
+            environment = _routing_environment()
             for _ in range(int(processes)):
                 worker = subprocess.Popen(
                     [sys.executable, "-c", _ROUTE_WORKER_CODE],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
+                    env=environment,
                 )
                 self._workers.append(worker)
                 self._idle.put(worker)
@@ -251,9 +453,10 @@ def reconnect_secondary_loop_edges(
     *max_workers* is how many threads prepare and route windows: by default
     one per CPU core (never more than there are candidate pairs).
     *routing_processes* is how many worker processes route (see
-    :class:`_Router`): by default one per worker thread, capped at the CPU
-    count, once there are :data:`ROUTING_PROCESS_MIN_PAIRS` candidate pairs;
-    0 or 1 routes in-thread. The same paths either way. Under the low-RAM
+    :class:`_Router`): by default one per worker thread, at most
+    :func:`~haemolynx.preprocessing.shared_volume_tasks.default_worker_count`
+    (eight, leaving a core), once there are :data:`ROUTING_PROCESS_MIN_PAIRS`
+    candidate pairs; 0 or 1 routes in-thread. The same paths either way. Under the low-RAM
     option the threads' windows still share one voxel budget, however many
     there are.
 
@@ -626,8 +829,10 @@ def reconnect_secondary_loop_edges(
     # the routing workers (one per thread) route them.
     max_workers = max_workers or max(1, min(os.cpu_count() or 1, len(pairs)))
     if routing_processes is None:
+        from haemolynx.preprocessing.shared_volume_tasks import default_worker_count
+
         routing_processes = (
-            min(max_workers, os.cpu_count() or 1)
+            min(max_workers, default_worker_count())
             if len(pairs) >= ROUTING_PROCESS_MIN_PAIRS
             else 0
         )

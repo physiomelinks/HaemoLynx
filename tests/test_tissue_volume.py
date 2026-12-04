@@ -394,6 +394,21 @@ def test_the_tissue_surface_file_holds_the_measured_mesh(tmp_path):
     assert not (tmp_path / "seg_statistics.csv").exists()
 
 
+@pytest.mark.parametrize("statistics_on", [True, False])
+def test_the_tissue_is_a_section_of_the_statistics_report_with_or_without_statistics(
+    tmp_path, statistics_on
+):
+    """The panel's Statistics tab shows the tissue measured, as its CSV has it."""
+    settings, network, G, _vessel = _stage_inputs(tmp_path, statistics=statistics_on)
+    solution = stages.Solution()
+    stages.export_results(settings, network, stages.HaemodynamicModel(graph=G), solution)
+
+    report = G.graph[stages.STATISTICS_REPORT]
+    assert report["sections"][stages.TISSUE_VOLUME_SECTION] == solution.tissue.rows()
+    assert report["mode"] == (settings["statistics_mode"] if statistics_on else None)
+    assert ("basic" in report["sections"]) is statistics_on
+
+
 def test_the_export_stage_measures_nothing_with_the_setting_off(tmp_path):
     settings, network, G, _vessel = _stage_inputs(tmp_path, measure_tissue_volume=False)
     solution = stages.Solution()
@@ -462,6 +477,30 @@ def test_one_network_is_measured_once_and_again_when_a_setting_changes(tmp_path,
     assert len(calls) == 3
 
 
+def test_a_new_raw_image_downsample_measures_the_tissue_again(tmp_path, monkeypatch):
+    """Regression: the cache was keyed without the raw image's downsample
+    factor, so a run resumed at the export after raw_image_downsample changed
+    divided vessel density by the tissue read at the old one."""
+    settings, network, _G, _vessel = _stage_inputs(tmp_path)
+    calls = []
+    real = stages.statistics.measure_tissue_volume
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stages.statistics, "measure_tissue_volume", counting)
+    first = stages.tissue_measurement(settings, network)
+    coarser = {**settings, "raw_image_downsample": "2x"}
+    # As the perturbations stage asks, before the export records the factor:
+    # the perturbations and the baseline divide by the tissue read at 2x.
+    assert stages.tissue_measurement(coarser, network) is not first
+    assert len(calls) == 2
+    assert network.graph.graph[stages.DOWNSAMPLE_GRAPH_ATTRIBUTE]["raw_factor"] == 2
+    assert stages.tissue_measurement(coarser, network) is network.tissue.tissue
+    assert len(calls) == 2
+
+
 def test_an_ilastik_label_segmentation_reads_its_minority_label_as_vessel(tmp_path):
     """A Simple Segmentation is labels 1 and 2, not 0 and 1: the vessels are
     what skeletonisation took as foreground, not every non-zero voxel."""
@@ -506,14 +545,14 @@ def test_a_memory_mapped_load_is_measured_and_its_file_released(tmp_path):
 # --- which raw image, and preflight -------------------------------------------
 
 
-def test_the_tissue_shares_the_fwhm_raw_image_and_channel_when_it_names_none():
-    settings = {"fwhm_raw_tiff_path": "raw.tif", "fwhm_raw_channel": 1}
+def test_the_tissue_shares_the_runs_raw_image_and_channel_when_it_names_none():
+    settings = {"raw_image_path": "raw.tif", "raw_image_channel": 1}
     assert tissue_raw_image(settings) == (
-        "raw.tif", 1, "fwhm_raw_tiff_path", "fwhm_raw_channel"
+        "raw.tif", 1, "raw_image_path", "raw_image_channel"
     )
     # Another channel of the same file.
     assert tissue_raw_image({**settings, "tissue_raw_channel": 2}) == (
-        "raw.tif", 2, "fwhm_raw_tiff_path", "tissue_raw_channel"
+        "raw.tif", 2, "raw_image_path", "tissue_raw_channel"
     )
     # Its own image wins, with its own channel.
     assert tissue_raw_image({**settings, "tissue_raw_tiff_path": "tissue.tif"}) == (
@@ -528,12 +567,12 @@ def test_preflight_refuses_a_tissue_measurement_with_no_raw_image():
     assert not check_tissue_volume_image({"measure_tissue_volume": False}).errors
 
 
-def test_preflight_refuses_a_missing_fwhm_image_the_tissue_would_share(tmp_path):
-    report = check_tissue_volume_image(
-        {"measure_tissue_volume": True, "fwhm_raw_tiff_path": str(tmp_path / "gone.tif")}
-    )
-    assert len(report.errors) == 1
-    assert "gone.tif" in report.errors[0]
+def test_preflight_refuses_a_missing_raw_image_the_tissue_would_share(tmp_path):
+    """The raw image's own must_exist reports it, whatever reads it."""
+    settings = {setting.name: setting.default for setting in SCHEMA}
+    settings.update(measure_tissue_volume=True, raw_image_path=tmp_path / "gone.tif")
+    errors = preflight(settings, SCHEMA).errors
+    assert sum("gone.tif" in error for error in errors) == 1
 
 
 def test_preflight_asks_for_a_channel_of_a_multi_channel_tissue_image(tmp_path):
@@ -552,6 +591,31 @@ def test_full_preflight_runs_the_tissue_check(tmp_path):
     settings["input_path"] = tmp_path / "raw.tif"
     errors = preflight(settings, SCHEMA).errors
     assert any("measure_tissue_volume needs the raw image" in error for error in errors)
+
+
+def _preflight_settings_with_a_raw_image(tmp_path, **overrides):
+    settings, _network, _G, vessel = _stage_inputs(tmp_path, **overrides)
+    tifffile.imwrite(tmp_path / "seg.tif", vessel.astype(np.uint8))
+    settings["raw_image_path"] = str(tmp_path / "raw.tif")
+    return settings
+
+
+def test_preflight_passes_a_tissue_measurement_left_to_the_raw_image(tmp_path):
+    """Unset is tissue_raw_tiff_path's ordinary use (the run's raw image), so
+    it is not demanded as a required path."""
+    settings = _preflight_settings_with_a_raw_image(tmp_path, tissue_raw_tiff_path=None)
+    report = preflight(settings, SCHEMA)
+    assert report.ok, report.errors
+    assert ("tissue_raw_tiff_path", "not set: uses the raw image") in report.passed
+
+
+def test_preflight_refuses_a_tissue_image_that_is_set_but_missing(tmp_path):
+    settings = _preflight_settings_with_a_raw_image(
+        tmp_path, tissue_raw_tiff_path=str(tmp_path / "gone_tissue.tif")
+    )
+    errors = preflight(settings, SCHEMA).errors
+    assert len(errors) == 1
+    assert errors[0].startswith("tissue_raw_tiff_path: ") and "gone_tissue.tif" in errors[0]
 
 
 # --- citations -----------------------------------------------------------------
@@ -614,4 +678,4 @@ def test_the_tissue_rows_sit_on_additional_measurements_under_their_own_toggle()
 def test_the_3d_distance_block_still_ends_right_before_statistics():
     names = SCHEMA.names
     assert names.index("measure_tissue_volume") > names.index("statistics")
-    assert names[names.index("statistics") - 1] == "measurement_3d_reference_h5_dataset_name"
+    assert names[names.index("statistics") - 1] == "pixel_classifier_3d_vessel_path"

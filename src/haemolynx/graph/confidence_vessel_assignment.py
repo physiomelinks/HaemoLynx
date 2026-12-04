@@ -5,11 +5,12 @@ from typing import Any
 
 import networkx as nx
 import numpy as np
-from scipy.ndimage import label
 
 from ._helpers import sort_nodes as _sort_nodes
-from .automated_vessel_assignment import (
+from .cut_at_large_vessel_volumes import CUT_FROM_LARGE_VESSEL
+from .terminal_node_assignment import (
     _build_dilation_schedule_microns,
+    _cut_from,
     _dilated_mask_from_cached_distance,
     _distance_from_mask_microns,
     _position_to_mask_index,
@@ -25,8 +26,14 @@ def _mask_component_metrics(mask: np.ndarray) -> dict[str, float]:
             "component_count": 0.0,
             "largest_component_fraction": 0.0,
         }
-    labeled, n_components = label(binary)
-    counts = np.bincount(labeled.ravel())
+    from haemolynx.preprocessing.slab_labels import ForegroundLabels
+
+    # ``label(binary)``'s components, labelled a slab of planes at a time and held at their voxels
+    # (``preprocessing.slab_labels.ForegroundLabels``), not in a label volume
+    # (8 bytes a voxel once a stack has 2**31 voxels).
+    labeled = ForegroundLabels(binary)
+    n_components = labeled.count
+    counts = labeled.sizes
     if counts.size <= 1:
         return {"component_count": 1.0, "largest_component_fraction": 1.0}
     component_sizes = counts[1:]
@@ -57,18 +64,31 @@ def assess_large_vessel_assignment_quality(
         )
     art_mask = large_arteriole_mask.astype(bool, copy=False)
     ven_mask = large_venule_mask.astype(bool, copy=False)
-    overlap = np.logical_and(art_mask, ven_mask)
-    union = np.logical_or(art_mask, ven_mask)
+    # Counted a slab of planes at a time: the overlap and the union were
+    # each a volume.
+    from haemolynx.preprocessing.memmap_support import slab_step
+
+    overlap_count = union_count = 0
+    step = slab_step(art_mask.shape)
+    for z0 in range(0, art_mask.shape[0], step):
+        a, v = np.asarray(art_mask[z0:z0 + step]), np.asarray(ven_mask[z0:z0 + step])
+        overlap_count += int(np.count_nonzero(a & v))
+        union_count += int(np.count_nonzero(a | v))
     overlap_fraction = 0.0
-    if np.any(union):
-        overlap_fraction = float(np.count_nonzero(overlap)) / float(np.count_nonzero(union))
+    if union_count:
+        overlap_fraction = float(overlap_count) / float(union_count)
 
     art_components = _mask_component_metrics(art_mask)
     ven_components = _mask_component_metrics(ven_mask)
 
     terminals = _terminal_nodes_with_position_pairs(G)
     coverage_hits = 0
-    for _node_id, node_pos in terminals:
+    for node_id, node_pos in terminals:
+        # A terminal the cut made sits one sample outside the mask it was cut
+        # from; every selector reads it as inside.
+        if G.nodes[node_id].get(CUT_FROM_LARGE_VESSEL) is not None:
+            coverage_hits += 1
+            continue
         idx = _position_to_mask_index(
             node_pos,
             voxel_size_zyx=voxel_size_zyx,
@@ -202,8 +222,15 @@ def select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidenc
     quality_min_terminal_coverage: float = 0.20,
     quality_max_component_count: int = 12,
     conservative_max_dilation_microns: float = 15.0,
+    low_memory: bool = False,
+    memmap_directory=None,
 ) -> dict[str, Any]:
-    """Confidence-based progressive terminal I/O assignment with unresolved nodes."""
+    """Confidence-based progressive terminal I/O assignment with unresolved nodes.
+
+    *low_memory* (the low-RAM option) makes each step's dilated masks a block
+    at a time on disk (``large_vessels.dilate_binary_mask_by_microns``), with
+    no distance volume of either mask (a float64 each, kept for every step).
+    The same masks, so the same assignment."""
     if large_arteriole_mask.shape != large_venule_mask.shape:
         raise ValueError(
             "large_arteriole_mask and large_venule_mask must share a shape. "
@@ -257,8 +284,20 @@ def select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidenc
 
     base_art = large_arteriole_mask.astype(bool, copy=False)
     base_ven = large_venule_mask.astype(bool, copy=False)
-    art_distance = _distance_from_mask_microns(base_art, voxel_size_zyx=voxel_size_zyx)
-    ven_distance = _distance_from_mask_microns(base_ven, voxel_size_zyx=voxel_size_zyx)
+    if low_memory:
+        from .large_vessels import dilate_binary_mask_by_microns
+
+        def dilated(base, _distance, *, dilation_microns):
+            return dilate_binary_mask_by_microns(
+                base, float(dilation_microns), voxel_size_zyx,
+                low_memory=True, memmap_directory=memmap_directory,
+            )
+
+        art_distance = ven_distance = None
+    else:
+        dilated = _dilated_mask_from_cached_distance
+        art_distance = _distance_from_mask_microns(base_art, voxel_size_zyx=voxel_size_zyx)
+        ven_distance = _distance_from_mask_microns(base_ven, voxel_size_zyx=voxel_size_zyx)
 
     assigned_inputs: set[Any] = set()
     assigned_outputs: set[Any] = set()
@@ -270,12 +309,12 @@ def select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidenc
     for dilation_microns in schedule:
         if not remaining_ids:
             break
-        step_art = _dilated_mask_from_cached_distance(
+        step_art = dilated(
             base_art,
             art_distance,
             dilation_microns=float(dilation_microns),
         )
-        step_ven = _dilated_mask_from_cached_distance(
+        step_ven = dilated(
             base_ven,
             ven_distance,
             dilation_microns=float(dilation_microns),
@@ -290,12 +329,29 @@ def select_terminal_nodes_from_large_vessel_masks_progressive_dilation_confidenc
             )
             if idx is None:
                 continue
-            in_art = bool(step_art[idx])
-            in_ven = bool(step_ven[idx])
+            cut = _cut_from(G, node_id)
+            in_art = bool(step_art[idx]) or cut == "arteriole"
+            in_ven = bool(step_ven[idx]) or cut == "venule"
             if not in_art and not in_ven:
                 continue
             if node_id not in first_hit_dilation:
                 first_hit_dilation[node_id] = float(dilation_microns)
+            if cut in ("arteriole", "venule"):
+                # The cut made this terminal where the vessel left that mask:
+                # its edge runs outside the mask, so an overlap score would
+                # never assign it. The cut's own answer is certain.
+                decision = "input" if cut == "arteriole" else "output"
+                node_confidence[node_id] = {
+                    "decision": decision,
+                    "reason": "cut_from_large_vessel",
+                    "confidence": 1.0,
+                    "score_gap": 1.0,
+                    "first_hit_dilation_microns": float(first_hit_dilation[node_id]),
+                    "evaluated_dilation_microns": float(dilation_microns),
+                }
+                (assigned_inputs if decision == "input" else assigned_outputs).add(node_id)
+                assigned_this_step.append(node_id)
+                continue
 
             metrics = compute_overlapping_terminal_assignment_metrics(
                 G,

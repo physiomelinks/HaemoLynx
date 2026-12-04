@@ -6,15 +6,15 @@ from typing import Any, Dict, Union
 
 import numpy as np
 import networkx as nx
-from networkx.algorithms.community import greedy_modularity_communities
-
 from haemolynx.graph.communities import (
     DEFAULT_MAX_NODES_EXACT,
     communities_for_weighting,
+    greedy_modularity_partition,
     simple_graph_with_edge_attr,
 )
 
 from ._sampling import REPRODUCIBILITY_SEED
+from .exact_betweenness import exact_betweenness_centrality
 
 #: Above this many nodes, betweenness centrality falls back to an
 #: approximate computation (`DEFAULT_BETWEENNESS_APPROX_K` source nodes)
@@ -62,7 +62,7 @@ def compute_communities(G: nx.Graph):
     # resistance, geometry/length, or solved |flow|) is
     # compute_weighted_communities_summary, all three reported together by
     # compute_betweenness_and_community_measurements.
-    return list(greedy_modularity_communities(G))
+    return greedy_modularity_partition(G)
 
 
 def compute_betweenness_summary(
@@ -78,7 +78,7 @@ def compute_betweenness_summary(
         return {"Betweenness Mean": 0.0, "Betweenness Max": 0.0}
 
     if n_nodes <= max_nodes_exact:
-        bet = nx.betweenness_centrality(G)
+        bet = exact_betweenness_centrality(G)
         method = "exact"
     else:
         k = min(approx_k, n_nodes)
@@ -99,8 +99,9 @@ def compute_betweenness(G: nx.Graph):
     # Plain topological betweenness. Weighted betweenness (by resistance,
     # geometry/length, or solved |flow|) is compute_weighted_betweenness_
     # summary, all three reported together by
-    # compute_betweenness_and_community_measurements.
-    return nx.betweenness_centrality(G)
+    # compute_betweenness_and_community_measurements. Exact: on a large
+    # network its searches run in worker processes (exact_betweenness).
+    return exact_betweenness_centrality(G)
 
 
 def compute_weighted_betweenness_summary(
@@ -122,7 +123,7 @@ def compute_weighted_betweenness_summary(
         return {"Betweenness Mean": 0.0, "Betweenness Max": 0.0}
 
     if n_nodes <= max_nodes_exact:
-        bet = nx.betweenness_centrality(G_s, weight="analysis_weight")
+        bet = exact_betweenness_centrality(G_s, weight="analysis_weight")
         method = "exact_weighted"
     else:
         k = min(approx_k, n_nodes)
@@ -164,6 +165,11 @@ def compute_weighted_communities_summary(
 ) -> Dict[str, Any]:
     """Compute weighted community summary using greedy modularity.
 
+    *source_attr*/*inverse_source_attr* name a distance, as for
+    :func:`compute_weighted_betweenness_summary`; modularity weighs each
+    vessel by its inverse, how strongly it ties its ends (conductance,
+    1/length, |flow|), parallel vessels' ties added.
+
     *precomputed*, when given, is a ``(communities, method)`` pair already
     produced by :func:`~haemolynx.graph.communities.communities_for_weighting`
     for this exact (*source_attr*, *inverse_source_attr*) -- lets a caller
@@ -183,15 +189,18 @@ def compute_weighted_communities_summary(
         # three named weightings `graph.communities` knows about -- fall
         # back to the same computation inline, so this function's public
         # signature stays general rather than restricted to those three.
-        transform = (lambda x: 1.0 / x) if inverse_source_attr else None
+        # The pair names a distance; modularity weighs a tie, its inverse,
+        # parallel vessels' ties added.
+        transform = None if inverse_source_attr else (lambda x: 1.0 / x)
         G_s = simple_graph_with_edge_attr(
-            G, source_attr=source_attr, transform=transform, target_attr="analysis_weight"
+            G, source_attr=source_attr, transform=transform, target_attr="analysis_weight",
+            combine="sum",
         )
         n_nodes = G_s.number_of_nodes()
         if n_nodes == 0:
             communities, method = [], "greedy_modularity_weighted"
         elif n_nodes <= max_nodes_exact:
-            communities = list(greedy_modularity_communities(G_s, weight="analysis_weight"))
+            communities = greedy_modularity_partition(G_s, weight="analysis_weight")
             method = "greedy_modularity_weighted"
         else:
             communities = list(nx.connected_components(G_s))
@@ -272,6 +281,15 @@ def compute_betweenness_and_community_measurements(
     }
 
 
+def _node_pressure(G: nx.Graph, node: Any) -> "float | None":
+    """The solved ``pressure`` (Pa) on *node*, or None."""
+    try:
+        pressure = float(G.nodes[node].get("pressure"))
+    except (TypeError, ValueError):
+        return None
+    return pressure if np.isfinite(pressure) else None
+
+
 def compute_flow_hierarchy(
     G: Union[nx.Graph, nx.MultiGraph],
     *,
@@ -294,14 +312,19 @@ def compute_flow_hierarchy(
     is worth checking as a modelling artefact (e.g. two boundary conditions
     fighting each other) rather than a real anatomical finding.
 
-    An edge with no determinate flow (missing/zero/non-finite
-    ``flow_signed`` -- dead after a large-vessel cut, or haemodynamics never
-    solved) is left out of the directed graph entirely, the same way a
-    missing resistance or length drops an edge from the weighted
-    betweenness/community models above; how many were dropped is reported
-    alongside so a high hierarchy reading is not silently inflated by
-    ignoring exactly the edges most likely to have an ambiguous direction.
+    An edge with no determinate flow is left out of the directed graph
+    entirely, the same way a missing resistance or length drops an edge from
+    the weighted betweenness/community models above: one the solve's
+    ``flow_state`` says carries none (behind a dead end inside the tissue or
+    a closed image-face end, or in a piece with no inlet and outlet), and
+    one with a missing, zero or non-finite ``flow_signed`` (haemodynamics
+    never solved, or a graph solved before flow states). How many were
+    dropped is reported alongside -- and of those, how many are behind dead
+    ends -- so a high hierarchy reading is not silently inflated by ignoring
+    exactly the edges most likely to have an ambiguous direction.
     """
+    from haemolynx.graph.prune import FLOW_STATE
+
     is_mg = isinstance(G, (nx.MultiGraph, nx.MultiDiGraph))
     directed = nx.MultiDiGraph()
     directed.add_nodes_from(G.nodes())
@@ -311,7 +334,13 @@ def compute_flow_hierarchy(
         else ((u, v, 0, data) for u, v, data in G.edges(data=True))
     )
     skipped = 0
+    behind_dead_ends = 0
     for u, v, _key, data in edge_iter:
+        state = data.get(FLOW_STATE)
+        if state is not None and state != "solved":
+            skipped += 1
+            behind_dead_ends += state in ("blind_end", "closed_end")
+            continue
         flow_val = data.get(signed_flow_attr)
         try:
             flow_float = float(flow_val) if flow_val is not None else float("nan")
@@ -320,7 +349,15 @@ def compute_flow_hierarchy(
         if not np.isfinite(flow_float) or flow_float == 0.0:
             skipped += 1
             continue
-        if flow_float > 0.0:
+        # flow_signed runs from the end the solve iterated first, which a
+        # rebuilt graph (bridges contracted) may iterate second: the two
+        # ends' solved pressures say which way it runs, where they differ.
+        p_u, p_v = (_node_pressure(G, n) for n in (u, v))
+        if p_u is not None and p_v is not None and p_u != p_v:
+            forward = p_u > p_v
+        else:
+            forward = flow_float > 0.0
+        if forward:
             directed.add_edge(u, v)
         else:
             directed.add_edge(v, u)
@@ -329,8 +366,10 @@ def compute_flow_hierarchy(
         return {
             "Flow Hierarchy": "N/A (no solved flow)",
             "Flow Hierarchy Edges Skipped": skipped,
+            "Flow Hierarchy Vessels Behind Dead Ends (excluded)": behind_dead_ends,
         }
     return {
         "Flow Hierarchy": float(nx.flow_hierarchy(directed)),
         "Flow Hierarchy Edges Skipped": skipped,
+        "Flow Hierarchy Vessels Behind Dead Ends (excluded)": behind_dead_ends,
     }

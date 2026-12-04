@@ -20,6 +20,7 @@ import pytest
 
 SUBPACKAGES = [
     "haemolynx",
+    "haemolynx.classifier",
     "haemolynx.graph",
     "haemolynx.io",
     "haemolynx.haemodynamics",
@@ -28,6 +29,7 @@ SUBPACKAGES = [
     "haemolynx.pipeline",
     "haemolynx.preprocessing",
     "haemolynx.statistics",
+    "haemolynx.synthetic",
     "haemolynx.visualization",
 ]
 

@@ -3,7 +3,7 @@
 Most runs change a handful of settings, and a tab that shows every one of its
 rows buries them. A setting the schema marks ``advanced`` therefore starts out
 hidden behind an "Advanced" button, and the button sits *under the setting it
-belongs to*: the FWHM gates appear under "Use FWHM edge diameters", not in one
+belongs to*: the FWHM gates appear under "Measure diameters from the raw image", not in one
 pile at the foot of the tab. The rules, all decided here and none in Qt:
 
 * **Anchor.** An advanced row hangs off its *anchor*: the innermost ordinary
@@ -147,26 +147,67 @@ class TabLayout:
 #: schema section, the way the panel has always drawn them.
 TAB_BOXES: Mapping[str, tuple[BoxSpec, ...]] = {
     "segment": (
+        # The low-RAM option first: it decides how everything below is read,
+        # the classifier's training and segmentation in napari included.
+        BoxSpec("memory", "Memory", subtree_of="use_memmap_loading"),
+        # The synthetic template's rows (and its Advanced button) are listed
+        # here too: they replace the segmented image when the Input choice
+        # asks for a synthetic network.
         BoxSpec(
-            "input",
-            None,
+            "segmented_input",
+            "Segmented file input",
             names=(
+                "network_source",
+                "synthetic_template_path",
+                "synthetic_template_source",
+                "synthetic_seed",
+                "synthetic_scale",
+                "synthetic_scale_axes",
+                "synthetic_extension_arteriole_density",
+                "synthetic_extension_venule_density",
+                "synthetic_interior_dead_ends",
+                "synthetic_open_ends",
+                "synthetic_bed_model",
                 "input_path",
-                "use_ilastik_segmentation",
-                "ilastik_unsegmented_image_path",
-                "ilastik_classifier_path",
-                "mid_run_postprocessing",
+                "segmentation_source",
+                "segmented_image_downsample",
             ),
-            rest=True,
         ),
+        BoxSpec(
+            "raw_input",
+            "Raw file input",
+            names=(
+                "raw_image_path",
+                "raw_image_channel",
+                "raw_image_stain",
+                "raw_image_downsample",
+            ),
+        ),
+        # Where every output goes -- stage caches and snapshots included.
+        BoxSpec("output", "Output", names=("output_dir",)),
+        # The two ways to segment the raw image in the run: an ilastik project,
+        # or the panel's own classifier (its Advanced button under its switch).
+        BoxSpec(
+            "run_segmentation",
+            "Run segmentation",
+            names=(
+                "use_ilastik_segmentation",
+                "ilastik_classifier_path",
+                "ilastik_vessel_label",
+                "use_pixel_classifier_segmentation",
+                "pixel_classifier_path",
+                "pixel_classifier_downsample",
+            ),
+        ),
+        BoxSpec("input", None, names=("mid_run_postprocessing",), rest=True),
         # The policy first: it decides whether the override is read at all.
         BoxSpec(
             "voxel_size",
             "Voxel size and axes",
             names=("image_axis_order", "voxel_size_policy", "voxel_size_override_xyz"),
         ),
-        BoxSpec("memory", "Memory", subtree_of="use_memmap_loading"),
         BoxSpec("segmentation_cleanup", "Segmentation cleanup", subtree_of="segmentation_cleanup"),
+        BoxSpec("crop_on_import", "Crop on import", subtree_of="crop_on_import"),
         # What tunes "Check segmented image"'s score; the panel adds the check
         # and optimise buttons themselves to this box.
         BoxSpec(
@@ -191,6 +232,8 @@ TAB_BOXES: Mapping[str, tuple[BoxSpec, ...]] = {
             "Small-vessel masks: arteriole and venule boundaries",
             subtree_of="use_small_vessel_masks_for_boundary_assignment",
         ),
+        # The masks' alternative, shown while they are off.
+        BoxSpec("vessel_size_classes", "Vessel classes by size", subtree_of="classify_vessels_by_size"),
         # Anything else about choosing boundaries that no role page places:
         # its own button above the role tabs, rather than falling in with
         # the node IDs below them.
@@ -209,7 +252,12 @@ TAB_BOXES: Mapping[str, tuple[BoxSpec, ...]] = {
         BoxSpec(
             "haemodynamics",
             None,
-            names=("run_haemodynamics", "do_equiv_resistance_calculation"),
+            names=(
+                "run_haemodynamics",
+                "haemodynamics_solver",
+                "do_equiv_resistance_calculation",
+                "equivalent_resistance_solver",
+            ),
         ),
         BoxSpec("boundary_pressures", "Boundary pressures", names=("inlet_p_bc", "outlet_p_bc")),
         BoxSpec(
@@ -219,7 +267,9 @@ TAB_BOXES: Mapping[str, tuple[BoxSpec, ...]] = {
             section_box_title("build_haemodynamic_model", "Diameters and pericytes"),
             names=(
                 "viscosity_law",
+                "pries_viscosity_form",
                 "haematocrit",
+                "red_cell_volume_fl",
                 "haematocrit_model",
                 "haematocrit_junction_rule",
                 "haematocrit_split_connector_length_um",
@@ -230,12 +280,10 @@ TAB_BOXES: Mapping[str, tuple[BoxSpec, ...]] = {
         BoxSpec("network_handling", "Network handling", rest=True),
     ),
     "export_results": (
-        # Where every output goes -- stage caches and snapshots included --
-        # so it leads the tab.
         BoxSpec(
             "export",
             None,
-            names=("vtk_output_prefix", "vtk_export", "visualize_vtk", "export_citations"),
+            names=("vtk_export", "visualize_vtk", "export_citations"),
             rest=True,
         ),
     ),
@@ -249,13 +297,35 @@ MOVE_BEFORE: Mapping[str, str] = {"do_fwhm_measurement": "use_raw_section_fallba
 
 #: An advanced row whose anchor is not what its ``requires`` would give.
 #: Tiling needs the Low RAM option on the Input tab, not anything on
-#: Skeletonise, but it is part of skeletonising.
-ANCHOR_OVERRIDES: Mapping[str, str] = {"skeletonize_tile_large_components": "do_skeletonize"}
+#: Skeletonise, but it is part of skeletonising. Mask-supported bridging is
+#: read by skeleton cleaning and by graph building alike, so it requires
+#: neither stage (a run loading its saved skeleton still bridges by it), and
+#: stays under Skeletonise's button with the other bridging rows.
+ANCHOR_OVERRIDES: Mapping[str, str] = {
+    "skeletonize_tile_large_components": "do_skeletonize",
+    "bridge_require_mask_support": "do_skeletonize",
+    # Graph building's clean-up, read by post processing too (an edited
+    # vessel's loops), so not under do_graph_building: kept beside the rest.
+    "remove_short_loops_under_um": "do_graph_building",
+    "short_loop_keep_hole_over_um": "do_graph_building",
+    # The thick-vessel split, graph building's last step, read by post
+    # processing too; its prerequisite is on Skeletonise. Not one of Checks.
+    "thick_vessel_fill_centreline_gaps": "do_graph_building",
+    "thick_vessel_extend_centreline_ends": "do_graph_building",
+    "thick_bridge_centreline_tolerance_um": "do_graph_building",
+    # How the mask is read, by the EDT cross-check and also by the ring fit
+    # and the size convention without haemodynamics: no prerequisite, kept
+    # with the cross-check's other rows.
+    "edt_diameter_method": "use_edt_diameter_crosscheck",
+    "edt_min_resolvable_diameter_um": "use_edt_diameter_crosscheck",
+    "edt_junction_proximity_exclusion_um": "use_edt_diameter_crosscheck",
+}
 
 #: What each button says, keyed by its anchor, or ``box:<key>`` for a box's
 #: own button. Anything unlisted says :data:`DEFAULT_ADVANCED_TITLE`.
 DEFAULT_ADVANCED_TITLE = "Advanced settings"
 ADVANCED_TITLES: Mapping[str, str] = {
+    "network_source": "Advanced synthetic network settings",
     "use_memmap_loading": "Advanced memory settings",
     "segmentation_cleanup_split_narrow_necks": "Advanced neck splitting",
     "segmentation_cleanup_reconnect_gaps": "Advanced gap reconnection",
@@ -264,6 +334,7 @@ ADVANCED_TITLES: Mapping[str, str] = {
     "use_thick_vessel_skeletonisation": "Advanced thick-vessel settings",
     "box:pipeline_stages": "Checks",
     "do_graph_building": "Advanced graph building",
+    "viscosity_law": "Advanced viscosity settings",
     "smooth_centrelines": "Advanced centreline smoothing",
     "use_large_vessel_masks": "Advanced large-vessel assignment",
     "cut_network_at_large_vessel_volumes": "Advanced cutting",
@@ -272,10 +343,9 @@ ADVANCED_TITLES: Mapping[str, str] = {
     "box:boundary_nodes": "Large-vessel boundary node IDs filled in by the run",
     "box:boundary_other": "Advanced boundary settings",
     "all_diams_const": "Advanced diameter table",
-    "use_fwhm_edge_diameters": "Advanced FWHM settings",
+    "measure_diameters_from_raw_image": "Advanced diameter measurement (FWHM and endothelial wall)",
     "do_fwhm_measurement": "Advanced FWHM measurement",
     "use_raw_section_fallback": "Advanced raw-section fit",
-    "use_endothelial_diameters": "Advanced endothelial settings",
     "use_edt_diameter_crosscheck": "Advanced mask-diameter settings",
     "box:diameters": "Advanced diameter settings",
     "run_haemodynamics": "Advanced haemodynamics",
@@ -284,9 +354,9 @@ ADVANCED_TITLES: Mapping[str, str] = {
     "box:network_handling": "Advanced network handling",
     "run_perturbations": "Advanced perturbation settings",
     "measurement_3d_to_cell_mask": "Advanced 3D distance settings",
+    "measure_pericytes": "Advanced pericyte settings",
     "statistics": "Choose statistics",
     "statistics_network_analysis": "Choose network measures",
-    "vtk_export": "Advanced VTK settings",
     "box:export": "Advanced export settings",
 }
 
@@ -301,6 +371,9 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "skeleton_bridge_weight_by_segmentation",
                 "skeleton_bridge_z_distance_weight",
                 "skeleton_bridge_min_facing_cosine",
+                "bridge_require_mask_support",
+                "bridge_max_background_gap_um",
+                "bridge_min_mask_fraction",
                 "skeleton_component_connectivity",
             ),
         ),
@@ -342,6 +415,10 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
+            "Large volumes (needs the Low RAM option on the Input tab)",
+            ("skeleton_thick_vessel_large_stack_tree",),
+        ),
+        (
             "Braiding check",
             (
                 "detect_thick_vessel_braiding",
@@ -381,6 +458,42 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "cluster_collapse_persistence_search_multiple",
             ),
         ),
+        (
+            "Mask recovery",
+            (
+                "recover_uncovered_mask_vessels",
+                "recovery_min_region_volume_um3",
+                "recovery_min_length_um",
+                "facing_dead_end_max_gap_um",
+                "remove_short_loops_under_um",
+                "lumen_cleanup_max_rounds",
+                "short_loop_keep_hole_over_um",
+                "lumen_cleanup_rewire_pairs",
+                "lumen_cleanup_guard_rejoins",
+                "retrace_lost_skeleton",
+            ),
+        ),
+        (
+            "Dead ends",
+            (
+                "extend_dead_ends_to_faces",
+                "trace_on_dead_ends",
+                "join_dead_ends_to_vessel_sides",
+                "stub_face_protection",
+                "remove_pieces_without_junction",
+                "remove_interior_dead_ends",
+                "recovery_short_loop_keep_hole_over_um",
+                "remove_interior_dead_ends_and_merge",
+            ),
+        ),
+        (
+            "Thick vessels",
+            (
+                "thick_vessel_fill_centreline_gaps",
+                "thick_vessel_extend_centreline_ends",
+                "thick_bridge_centreline_tolerance_um",
+            ),
+        ),
         ("Debugging", ("save_step_artifacts",)),
     ),
     "use_large_vessel_masks": (
@@ -404,7 +517,6 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "automated_vessel_assignment_enable_overlap_cleanup",
                 "automated_vessel_assignment_fast_mode",
                 "automated_vessel_assignment_apply_overlap_cleanup_in_normal_mode",
-                "automated_vessel_overlap_parallel_workers",
             ),
         ),
         (
@@ -445,7 +557,6 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "small_vessel_boundary_assignment_enable_overlap_cleanup",
                 "small_vessel_boundary_assignment_fast_mode",
                 "small_vessel_boundary_assignment_apply_overlap_cleanup_in_normal_mode",
-                "small_vessel_overlap_parallel_workers",
             ),
         ),
         (
@@ -495,9 +606,19 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
     ),
-    "use_fwhm_edge_diameters": (
+    "measure_diameters_from_raw_image": (
         (
-            "Profile sampling",
+            "Endothelial wall fit (an endothelial stain)",
+            (
+                "endothelial_min_ring_contrast",
+                "endothelial_wall_thickness_um",
+                "endothelial_psf_sigma_xy_um",
+                "endothelial_psf_sigma_z_um",
+                "endothelial_workers",
+            ),
+        ),
+        (
+            "FWHM profile sampling (a plasma stain)",
             (
                 "fwhm_transverse_profile_step_um",
                 "fwhm_transverse_half_extent_um",
@@ -510,7 +631,11 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
-            "Profile fit",
+            "Image blur (a plasma stain)",
+            ("raw_section_psf_sigma_xy_um", "raw_section_psf_sigma_z_um"),
+        ),
+        (
+            "FWHM profile fit",
             (
                 "fwhm_profile_model",
                 "fwhm_profile_baseline_mode",
@@ -521,7 +646,7 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
-            "Sample rejection",
+            "FWHM sample rejection",
             (
                 "fwhm_clip_profile_to_single_vessel",
                 "fwhm_clip_min_drop_fraction_of_center",
@@ -537,7 +662,7 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
-            "Junctions and neighbouring vessels",
+            "FWHM junctions and neighbouring vessels",
             (
                 "fwhm_branch_endpoint_exclusion_um",
                 "fwhm_junction_proximity_exclusion_um",
@@ -552,7 +677,7 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "fwhm_nonlocal_same_edge_half_extent_factor",
             ),
         ),
-        ("Per-vessel width", ("fwhm_edge_diameter_aggregation",)),
+        ("FWHM per-vessel width", ("fwhm_edge_diameter_aggregation",)),
     ),
     "do_fwhm_measurement": (
         (
@@ -575,7 +700,10 @@ ADVANCED_GROUPS: Mapping[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "statistics_shunt_max_route_fraction",
                 "statistics_current_flow",
                 "statistics_perfusion_territories",
+                "statistics_capillary_bed_joins",
+                "statistics_capillary_path_orders",
                 "statistics_transit_time",
+                "statistics_flux_heterogeneity",
             ),
         ),
         (

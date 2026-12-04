@@ -1,14 +1,14 @@
 """Interactive graph edits: split an edge, delete one and collapse, draw a new one.
 
-Pure graph/array operations only -- no Qt, no napari. :mod:`haemolynx.gui.graph_editor`
-is the interactive window that turns mouse clicks into calls here, so the
-editing rules themselves are testable without a viewer.
+Pure graph/array operations only -- no Qt, no napari -- for graph building's
+own steps (mask recovery, the thick-vessel split, the skeleton re-trace) and
+the A* routing behind the Post processing tab's Add vessel
+(:mod:`haemolynx.graph.post_processing`).
 
 A newly added edge here is deliberately left without ``branch_order``/
-``diameter_um``: haemodynamics reads those, not this module, and the "Edit"
-window's Regenerate action re-runs branch-order and diameter assignment over
-the whole (edited) graph rather than having this module guess a value for
-one new edge in isolation (see ``haemodynamics.poiseuille.set_poiseuille_resistances``
+``diameter_um``: haemodynamics reads those, not this module, and the stages
+after it assign both over the whole graph rather than this module guessing
+a value for one new edge in isolation (see ``haemodynamics.poiseuille.set_poiseuille_resistances``
 for what an edge missing either one costs -- a silent zero-conductance edge).
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ import networkx as nx
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-from ._helpers import calculate_path_length, next_node_id
+from ._helpers import calculate_path_length, next_node_id, orient_path_from_startpoint
 from .degree2 import create_trivial_merged_edge
 from .thick_vessel_junctions import IS_ZERO_RESISTANCE
 
@@ -54,10 +54,13 @@ def _edge_attrs_for_segment(
 
 
 def _closest_vertex_index(points: Sequence[Sequence[float]], target: Sequence[float]) -> int:
-    """Index of the polyline vertex closest to *target*."""
+    """Index of the polyline vertex closest to *target*; of two as close (a
+    point midway between them), the one first in position order, so the
+    split does not depend on which way the edge's path runs."""
     arr = np.asarray(points, dtype=float)
     distances = np.linalg.norm(arr - np.asarray(target, dtype=float), axis=1)
-    return int(np.argmin(distances))
+    tied = np.flatnonzero(distances <= distances.min() + 1e-9)
+    return int(min(tied, key=lambda i: tuple(arr[i])))
 
 
 def insert_node_on_edge(
@@ -68,6 +71,7 @@ def insert_node_on_edge(
     point_um: Sequence[float],
     *,
     reserved_ids: set[Any] | None = None,
+    node_id: Any = None,
 ) -> Any:
     """Split edge ``(u, v, key)`` at the vertex of its own path closest to
     *point_um*, inserting a new node there. Returns the node id at the split
@@ -78,6 +82,10 @@ def insert_node_on_edge(
     An edge drawn straight (no ``voxels``, per :func:`haemolynx.visualization.geometry.edge_polyline`'s
     own fallback) is split against a synthetic 2-point line between its
     nodes' ``pos`` instead.
+
+    *node_id* is the id a new node takes, for a caller adding many that keeps
+    its own count; by default the next numeric id free in *G* and
+    *reserved_ids*, which scans the whole graph.
     """
     data = G.get_edge_data(u, v, key)
     if data is None:
@@ -86,6 +94,12 @@ def insert_node_on_edge(
     voxels = list(data.get("voxels") or [])
     if len(voxels) < 2:
         voxels = [tuple(G.nodes[u]["pos"]), tuple(G.nodes[v]["pos"])]
+    elif "pos" in G.nodes[u]:
+        # An edge's points may run from either of its nodes; the pieces below
+        # are cut as running from u. Cut the other way, each piece got the
+        # other's points, and merging them later drew a straight jump across
+        # the gap (Stack A: 35 um).
+        voxels = list(orient_path_from_startpoint(voxels, G.nodes[u]["pos"]))
 
     index = _closest_vertex_index(voxels, point_um)
     if index == 0:
@@ -93,7 +107,7 @@ def insert_node_on_edge(
     if index == len(voxels) - 1:
         return v
 
-    new_node = next_node_id(G, set(reserved_ids or ()))
+    new_node = next_node_id(G, set(reserved_ids or ())) if node_id is None else node_id
     split_point = tuple(float(c) for c in voxels[index])
     G.add_node(new_node, pos=split_point)
 

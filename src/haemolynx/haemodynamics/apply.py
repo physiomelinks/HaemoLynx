@@ -5,7 +5,7 @@ import inspect
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import networkx as nx
 import numpy as np
@@ -13,9 +13,10 @@ import numpy as np
 from haemolynx import io
 from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
 from haemolynx.io.axis_order import CANONICAL_AXIS_ORDER
+from haemolynx.io.downsample import raw_volume_like_graph, segmentation_like_graph
 from haemolynx.parsers import prefixed_arguments
 from haemolynx.preprocessing.memmap_support import release_memmap_array
-from haemolynx.haemodynamics import automated
+from haemolynx.haemodynamics import fwhm_diameter
 from haemolynx.haemodynamics import edt_diameter
 from haemolynx.haemodynamics import endothelial
 from haemolynx.haemodynamics import fwhm_decoys
@@ -32,7 +33,12 @@ from haemolynx.haemodynamics.poiseuille import (
     positive_diameter_um,
     stamp_edge_diameters,
 )
-from haemolynx.haemodynamics.viscosity import describe_law
+from haemolynx.haemodynamics.resistance import pass_log_level
+from haemolynx.haemodynamics.viscosity import (
+    PRIES_FORM_SETTING,
+    describe_law,
+    run_viscosity_law,
+)
 from haemolynx.haemodynamics import pericyte_comparison as pericyte_comparison_haemodynamics
 from haemolynx.haemodynamics.constriction import resolve_generator
 from haemolynx.haemodynamics.constriction_strategy import (
@@ -68,6 +74,11 @@ FALLBACK_ZERO_RESISTANCE_VALUE = 1e-6
 #: measurement function's parameters one for one.
 FWHM_SETTING_PREFIX = "fwhm_"
 
+#: ``G.graph`` key: how the run's FWHM got its blur -- ``settings``,
+#: ``estimated`` or ``per_profile`` (fitted each profile's, holding none) --
+#: so vessels measured after an edit are fitted as the rest were.
+FWHM_PSF_SOURCE = "fwhm_psf_source"
+
 #: Seed used for the probabilistic pericyte cohort when the settings do not
 #: name one, so a run made through the library API repeats by default. The
 #: config file's ``pericyte_constriction_seed`` overrides it, and setting that
@@ -90,6 +101,7 @@ DIAMETER_DEFAULTS: dict[str, Any] = {
     "constriction_by_branch_order": {},
     "custom_edges": [],
     "viscosity_law": "pries",
+    "pries_viscosity_form": "auto",
     "diameter_basis": "plasma_column",
     "haematocrit": 0.45,
     "haematocrit_model": "fixed",
@@ -133,12 +145,19 @@ class HaemodynamicsApplyConfig:
     # Computed per run, not configured.
     comparison_output_csv_path: Path | None = None
     resistance_node_pair: tuple[int, int] | None = None
+    #: How the pericyte comparison finds each arm's two-point resistance:
+    #: ``"eigendecomposition"`` or ``"sparse"`` (``equivalent_resistance_solver``).
+    equivalent_resistance_solver: str = "eigendecomposition"
     #: Generator for the probabilistic pericyte cohort. Wins over the seed in
     #: ``diameters``, for a caller driving several runs off one stream.
     rng: np.random.Generator | None = None
     #: Spacing per array axis in canonical (z, y, x) order, not image-metadata (x, y, z).
     voxel_size_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0)
     axis_order: str = CANONICAL_AXIS_ORDER
+    #: The run's voxel-size override and policy, which a pericyte mask's
+    #: voxel size is read under as the image's is.
+    voxel_size_override_xyz: tuple[float, float, float] | None = None
+    voxel_size_policy: str = "auto"
     #: The low-RAM option: volumes loaded or built here live on disk in
     #: *memmap_directory*, and the EDT cross-check reads the mask pointwise.
     use_memmap: bool = False
@@ -163,6 +182,15 @@ class HaemodynamicsApplyConfig:
         if default is not None:
             return default
         return DIAMETER_DEFAULTS.get(name)
+
+    @property
+    def viscosity_law(self) -> str:
+        """The law resistances are computed by: ``viscosity_law``, held to one
+        form of Pries's law when ``pries_viscosity_form`` names one (see
+        :func:`haemolynx.haemodynamics.viscosity.run_viscosity_law`)."""
+        return run_viscosity_law(
+            {name: self.diameter(name) for name in ("viscosity_law", PRIES_FORM_SETTING)}
+        )
 
     @property
     def pericyte_constriction_seed(self) -> int | None:
@@ -238,13 +266,59 @@ def load_fwhm_raw_volume(config: HaemodynamicsApplyConfig) -> np.ndarray | None:
     path = _fwhm_raw_path(config)
     if path is None:
         return None
-    return automated.load_single_channel_tiff_volume(
+    return fwhm_diameter.load_single_channel_tiff_volume(
         path,
         axis_order=config.axis_order,
         use_memmap=config.use_memmap,
         memmap_directory=config.memmap_directory,
         channel=_fwhm_raw_channel(config),
     )
+
+
+def load_fwhm_raw_volume_like_graph(
+    config: HaemodynamicsApplyConfig, G: nx.MultiGraph
+) -> np.ndarray | None:
+    """The intensity volume FWHM fits, under *G*'s positions (see
+    :func:`_cropped_like_graph`), or ``None`` when no path is configured."""
+    return _cropped_like_graph(load_fwhm_raw_volume(config), G, config, "FWHM raw image")
+
+
+def _cropped_like_graph(
+    volume: np.ndarray | None, G: nx.MultiGraph, config: HaemodynamicsApplyConfig, description: str
+) -> np.ndarray | None:
+    """*volume*, read from disk, cut to the ``crop_on_import`` box *G* was
+    built in (io.crop) and reduced onto its grid (io.downsample), so its
+    voxels lie under the graph's positions. A disk-backed whole volume it
+    replaces is released."""
+    if volume is None:
+        return None
+    cropped = raw_volume_like_graph(
+        volume, G, description=description,
+        use_memmap=config.use_memmap, memmap_directory=config.memmap_directory,
+    )
+    if cropped is not volume and isinstance(volume, np.memmap):
+        release_memmap_array(volume)
+    return cropped
+
+
+def load_edt_mask_volume_like_graph(
+    config: HaemodynamicsApplyConfig, G: nx.MultiGraph
+) -> np.ndarray | None:
+    """The run's segmentation (``edt_mask_path``, binarised), placed under
+    *G*'s positions as import placed it (see
+    :func:`haemolynx.io.downsample.segmentation_like_graph`), or ``None``
+    when no path is configured: what a run without the volume in memory
+    reads."""
+    volume = load_edt_mask_volume(config)
+    if volume is None:
+        return None
+    placed = segmentation_like_graph(
+        volume, G, description="EDT mask",
+        use_memmap=config.use_memmap, memmap_directory=config.memmap_directory,
+    )
+    if placed is not volume and isinstance(volume, np.memmap):
+        release_memmap_array(volume)
+    return placed
 
 
 def _fwhm_raw_channel(config: HaemodynamicsApplyConfig) -> int | None:
@@ -269,6 +343,7 @@ def image_psf_for_fwhm(
     *,
     raw_volume: np.ndarray | None,
     vessel_mask: np.ndarray | None = None,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
 ) -> tuple[tuple[float, float, float] | None, dict[str, Any]]:
     """The one PSF the raw image's width measurements share, and how it was got
     -- :func:`image_psf_from_settings` with this run's FWHM settings."""
@@ -278,6 +353,8 @@ def image_psf_for_fwhm(
         voxel_size_zyx=config.voxel_size_zyx,
         raw_volume=raw_volume,
         vessel_mask=vessel_mask,
+        edges=edges,
+        memmap_directory=config.memmap_directory,
     )
 
 
@@ -288,17 +365,23 @@ def image_psf_from_settings(
     voxel_size_zyx: tuple[float, float, float],
     raw_volume: np.ndarray | None,
     vessel_mask: np.ndarray | None = None,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    workers: int | None = None,
+    memmap_directory=None,
 ) -> tuple[tuple[float, float, float] | None, dict[str, Any]]:
     """The one PSF the raw image's width measurements share, and how it was got.
 
     The raw-section settings' PSF when set; otherwise estimated from the
-    image's own wide vessels (:func:`raw_section.estimate_psf_sigma`), the
-    same estimate the raw-section fallback makes. ``None`` -- FWHM then fits
-    each profile's blur itself -- when ``fwhm_fix_blur_to_image_psf`` is off,
+    image's own wide vessels (:func:`raw_section.estimate_psf_sigma`, among
+    *edges* when given, over *workers* processes -- by default
+    :func:`sections.default_worker_count`), the same estimate the
+    raw-section fallback makes. ``None`` -- FWHM then fits each profile's
+    blur itself -- when ``fwhm_fix_blur_to_image_psf`` is off,
     the profile model is not ``blurred_lumen``, there is no raw image, or too
-    few wide vessels show their blur. *settings* holds the FWHM settings
-    (and the raw-section PSF, when set); *voxel_size_zyx* is the raw image's
-    unless the graph records its own (``image_voxel_size_zyx``).
+    few wide vessels show their blur, or they disagree on it. *settings*
+    holds the FWHM settings (and the raw-section PSF, when set);
+    *voxel_size_zyx* is the raw image's unless the graph records its own
+    (``image_voxel_size_zyx``).
     """
     if not bool(settings.get("fwhm_fix_blur_to_image_psf", True)):
         return None, {"source": "per_profile", "reason": "fwhm_fix_blur_to_image_psf is off"}
@@ -319,10 +402,113 @@ def image_psf_from_settings(
         average_um=float(
             settings.get("fwhm_longitudinal_average_um", raw_section.DEFAULT_AVERAGE_ALONG_VESSEL_UM)
         ),
+        edges=edges,
+        workers=sections.default_worker_count() if workers is None else int(workers),
+        memmap_directory=memmap_directory,
     )
     if psf is None:
         return None, {"source": "per_profile", **details}
     return tuple(float(v) for v in psf), {"source": "estimated", "psf_sigma_zyx": psf, **details}
+
+
+def measured_vessels(G: nx.MultiGraph) -> nx.MultiGraph:
+    """The edges of *G* a diameter measurement reads: every one but the
+    zero-resistance bridges, each the radius of a thick vessel rather than a
+    vessel (see :func:`assign_edge_diameters`). A view sharing *G*'s
+    attribute dicts, or *G* itself when it has no bridge."""
+    if not any(data.get(IS_ZERO_RESISTANCE) for _u, _v, data in G.edges(data=True)):
+        return G
+    return G.edge_subgraph(
+        (u, v, key) for u, v, key, data in G.edges(keys=True, data=True)
+        if not data.get(IS_ZERO_RESISTANCE)
+    )
+
+
+def fwhm_decoy_sample_size(config: HaemodynamicsApplyConfig) -> int:
+    """How many measured vessels the FWHM decoy check moves into tissue."""
+    return int(config.fwhm_setting("fwhm_decoy_check_sample_size", fwhm_decoys.DECOY_SAMPLE_SIZE))
+
+
+def measure_fwhm_diameters(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    raw_volume: np.ndarray | None = None,
+    vessel_mask: np.ndarray | None = None,
+    psf_sigma_zyx: tuple[float, float, float] | None = None,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    at_positions: Mapping[tuple[Any, Any, Any], Sequence[float]] | None = None,
+    branch_labels: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """FWHM widths of *G*'s edges (or of *edges*, measured among all of *G*'s)
+    exactly as a run measures them: *config*'s FWHM settings, axis order and
+    low-RAM option, the voxel size *G* records, and *vessel_mask* (the
+    binarised segmentation) for the lines to stop at the vessel beside.
+    The call a run, its decoy check and post processing make, for the FWHM
+    settings optimiser's trials to measure through. *at_positions* reads
+    the edges it names at those arc lengths instead (the pericyte
+    measurements' profiles; see
+    :func:`~haemolynx.haemodynamics.fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff`).
+    *branch_labels* is *G*'s label volume made beforehand (the same
+    function's), for a caller measuring the same vessels many times."""
+    return _measure_fwhm_diameters(
+        G, config, raw_volume=raw_volume, vessel_mask=vessel_mask,
+        psf_sigma_zyx=psf_sigma_zyx, **_subset(edges),
+        **({} if at_positions is None else {"at_positions": at_positions}),
+        **({} if branch_labels is None else {"branch_labels": branch_labels}),
+    )
+
+
+def measure_edt_diameters(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    mask_volume: np.ndarray,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+) -> dict[str, Any]:
+    """The segmentation's own widths of *G*'s edges (or of *edges*) exactly as
+    a run measures them before FWHM, which reads them as its first guess."""
+    return _measure_edt_diameters(G, config, mask_volume=mask_volume, **_subset(edges))
+
+
+def measure_mask_diameters(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    mask_volume: np.ndarray | None = None,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+) -> dict[str, Any]:
+    """The segmentation's own width of every vessel of *G* (or of *edges*),
+    ``edt_diameter_um``, and nothing else: no diameter is stamped. What the
+    size convention classes the vessels by when the run measures no
+    diameters (``run_haemodynamics`` off). *mask_volume* is the run's
+    segmentation as loaded, binarised here as :func:`assign_edge_diameters`
+    binarises it; without one, ``edt_mask_path`` is read. A zero-resistance
+    bridge is not measured."""
+    from haemolynx.io.load import _to_binary_volume_for_skeletonization
+
+    loaded = None
+    if mask_volume is None:
+        mask_volume = loaded = load_edt_mask_volume_like_graph(config, G)
+    if mask_volume is None:
+        return {
+            "skipped": True,
+            "reason": "no in-memory segmentation volume and no segmented image path",
+        }
+    binary = _to_binary_volume_for_skeletonization(
+        mask_volume, use_memmap=config.use_memmap, memmap_directory=config.memmap_directory
+    )
+    if edges is not None:
+        edges = [e for e in edges if not G.edges[tuple(e)].get(IS_ZERO_RESISTANCE)]
+    try:
+        return _measure_edt_diameters(
+            measured_vessels(G), config, mask_volume=binary, **_subset(edges)
+        )
+    finally:
+        if binary is not mask_volume and isinstance(binary, np.memmap):
+            release_memmap_array(binary)
+        if isinstance(loaded, np.memmap):
+            release_memmap_array(loaded)
 
 
 def _measure_fwhm_diameters(
@@ -333,17 +519,19 @@ def _measure_fwhm_diameters(
     vessel_mask: np.ndarray | None = None,
     psf_sigma_zyx: tuple[float, float, float] | None = None,
     edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    at_positions: Mapping[tuple[Any, Any, Any], Sequence[float]] | None = None,
+    branch_labels: np.ndarray | None = None,
 ) -> dict[str, Any]:
     path = _fwhm_raw_path(config)
-    if path is None:
+    if path is None and raw_volume is None:
         raise ValueError("use_fwhm_edge_diameters=True requires fwhm_raw_tiff_path.")
     voxel_sz = tuple(
         float(v) for v in G.graph.get("image_voxel_size_zyx", config.voxel_size_zyx)
     )
     measurement_parameters = inspect.signature(
-        automated.measure_edge_diameters_fwhm_from_raw_tiff
+        fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff
     ).parameters
-    return automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    return fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         G,
         voxel_size_zyx=voxel_sz,
         axis_order=config.axis_order,
@@ -357,6 +545,8 @@ def _measure_fwhm_diameters(
             "store_profile_debug": True,
             "profile_psf_sigma_zyx": psf_sigma_zyx,
             **_subset(edges),
+            **({} if at_positions is None else {"at_positions": at_positions}),
+            **({} if branch_labels is None else {"branch_labels": branch_labels}),
         },
     )
 
@@ -369,6 +559,7 @@ def _measure_raw_section_diameters(
     vessel_mask: np.ndarray | None = None,
     psf_sigma_zyx: tuple[float, float, float] | None = None,
     edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fit the raw cross-sections of the edges FWHM left without a width --
     or whose width was demoted (see :func:`poiseuille.fwhm_demotion_reason`),
@@ -378,14 +569,17 @@ def _measure_raw_section_diameters(
     section is averaged along the vessel, aggregation) and first guess, so
     the two read a vessel at the same places -- and, when *psf_sigma_zyx* is
     given, the same PSF FWHM held its blur at, rather than estimating it
-    again."""
+    again (from *calibration_edges*, when given)."""
     if raw_volume is None:
         path = _fwhm_raw_path(config)
         if path is None:
             return {"skipped": True, "reason": "no fwhm_raw_tiff_path to read sections from"}
-        raw_volume = automated.load_single_channel_tiff_volume(
-            path, axis_order=config.axis_order, use_memmap=config.use_memmap,
-            memmap_directory=config.memmap_directory, channel=_fwhm_raw_channel(config),
+        raw_volume = _cropped_like_graph(
+            fwhm_diameter.load_single_channel_tiff_volume(
+                path, axis_order=config.axis_order, use_memmap=config.use_memmap,
+                memmap_directory=config.memmap_directory, channel=_fwhm_raw_channel(config),
+            ),
+            G, config, "FWHM raw image",
         )
     voxel_sz = tuple(
         float(v) for v in G.graph.get("image_voxel_size_zyx", config.voxel_size_zyx)
@@ -435,6 +629,80 @@ def _measure_raw_section_diameters(
         aggregation=config.fwhm_setting("fwhm_edge_diameter_aggregation", "median"),
         guide_attribute=config.fwhm_setting("fwhm_diameter_guess_edge_attribute", "edt_diameter_um"),
         fallback_guide_um=float(config.fwhm_setting("fwhm_diameter_guess_um", None) or 4.0),
+        calibration_edges=calibration_edges,
+        calibration_workers=sections.default_worker_count(),
+        workers=sections.default_worker_count(),
+        memmap_directory=config.memmap_directory,
+    )
+
+
+def load_endothelial_volume_like_graph(
+    config: HaemodynamicsApplyConfig, G: nx.MultiGraph
+) -> np.ndarray | None:
+    """The endothelial channel the ring fit reads (``endothelial_image_path``,
+    ``endothelial_channel``), under *G*'s positions (see
+    :func:`_cropped_like_graph`), or ``None`` when no path is configured."""
+    path = config.endothelial_setting("endothelial_image_path")
+    if path is None:
+        return None
+    channel = config.endothelial_setting("endothelial_channel")
+    return _cropped_like_graph(
+        fwhm_diameter.load_single_channel_tiff_volume(
+            io.resolve_image_path_with_optional_zip(Path(path)),
+            axis_order=config.axis_order,
+            use_memmap=config.use_memmap,
+            memmap_directory=config.memmap_directory,
+            channel=None if channel is None else int(channel),
+        ),
+        G, config, "endothelial image",
+    )
+
+
+def endothelial_psf_and_wall(
+    config: HaemodynamicsApplyConfig, *, warn: bool = False
+) -> tuple[tuple[float, float, float] | None, float | None]:
+    """The ring fit's PSF ``(sigma_z, sigma_y, sigma_x)`` and wall thickness
+    as *config* sets them, each ``None`` where the image is to give it: the
+    PSF only when both its halves are set (*warn* says so when one is)."""
+    sigma_xy = config.endothelial_setting("endothelial_psf_sigma_xy_um")
+    sigma_z = config.endothelial_setting("endothelial_psf_sigma_z_um")
+    psf = None
+    if sigma_xy is not None and sigma_z is not None:
+        psf = (float(sigma_z), float(sigma_xy), float(sigma_xy))
+    elif warn and (sigma_xy is not None or sigma_z is not None):
+        logger.warning(
+            "Endothelial diameters: only one of endothelial_psf_sigma_xy_um and "
+            "endothelial_psf_sigma_z_um is set; estimating both from the image."
+        )
+    wall = config.endothelial_setting("endothelial_wall_thickness_um")
+    return psf, None if wall is None else float(wall)
+
+
+def _endothelial_arguments(G: nx.MultiGraph, config: HaemodynamicsApplyConfig) -> dict[str, Any]:
+    """The ring fit's arguments, but the image and the edges, as a run's
+    settings give them: the voxel size *G* records, the PSF and wall the
+    settings set (``None``: estimated from the image), the mask estimate's
+    junction zones, the contrast gate and the workers."""
+    psf, wall = endothelial_psf_and_wall(config, warn=True)
+    workers = int(config.endothelial_setting("endothelial_workers", 0))
+    if workers <= 0:
+        workers = sections.default_worker_count()
+    return dict(
+        voxel_size_zyx=tuple(
+            float(v) for v in G.graph.get("image_voxel_size_zyx", config.voxel_size_zyx)
+        ),
+        psf_sigma_zyx=psf,
+        wall_um=wall,
+        branch_endpoint_exclusion_um=float(
+            config.edt_setting("edt_junction_proximity_exclusion_um", 10.0)
+        ),
+        min_ring_contrast=float(
+            config.endothelial_setting(
+                "endothelial_min_ring_contrast", endothelial.ENDOTHELIAL_MIN_RING_CONTRAST
+            )
+        ),
+        workers=workers,
+        memmap_directory=config.memmap_directory,
     )
 
 
@@ -442,68 +710,125 @@ def _measure_endothelial_diameters(
     G: nx.MultiGraph,
     config: HaemodynamicsApplyConfig,
     edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    raw_volume: np.ndarray | None = None,
+    calibration: tuple[Any, Any, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read each edge's internal diameter off the endothelial stain.
 
-    Reads the configured channel of ``endothelial_image_path`` and hands the
+    Reads the configured channel of ``endothelial_image_path`` -- unless
+    *raw_volume*, that channel already loaded and cut to the graph's box, is
+    given, which is then the caller's to release -- and hands the
     measurement the PSF and wall thickness the settings give (each estimated
-    from the image when unset). Samples where the mask estimate does, clear
-    of the same junction zones."""
-    path = config.endothelial_setting("endothelial_image_path")
-    if path is None:
+    from the image when unset, from *calibration_edges* when given, unless
+    *calibration* is that estimate made beforehand). Samples where the mask
+    estimate does, clear of the same junction zones."""
+    if config.endothelial_setting("endothelial_image_path") is None and raw_volume is None:
         return {"skipped": True, "reason": "no endothelial_image_path to read the wall from"}
-    channel = config.endothelial_setting("endothelial_channel")
-    volume = automated.load_single_channel_tiff_volume(
-        io.resolve_image_path_with_optional_zip(Path(path)),
-        axis_order=config.axis_order,
-        use_memmap=config.use_memmap,
-        memmap_directory=config.memmap_directory,
-        channel=None if channel is None else int(channel),
-    )
-    voxel_sz = tuple(
-        float(v) for v in G.graph.get("image_voxel_size_zyx", config.voxel_size_zyx)
-    )
-    sigma_xy = config.endothelial_setting("endothelial_psf_sigma_xy_um")
-    sigma_z = config.endothelial_setting("endothelial_psf_sigma_z_um")
-    psf = None
-    if sigma_xy is not None and sigma_z is not None:
-        psf = (float(sigma_z), float(sigma_xy), float(sigma_xy))
-    elif sigma_xy is not None or sigma_z is not None:
-        logger.warning(
-            "Endothelial diameters: only one of endothelial_psf_sigma_xy_um and "
-            "endothelial_psf_sigma_z_um is set; estimating both from the image."
-        )
-    wall = config.endothelial_setting("endothelial_wall_thickness_um")
-    workers = int(config.endothelial_setting("endothelial_workers", 0))
-    if workers <= 0:
-        workers = sections.default_worker_count()
+    owned = raw_volume is None
+    volume = raw_volume if raw_volume is not None else load_endothelial_volume_like_graph(config, G)
     try:
         return endothelial.measure_edge_diameters_from_endothelium(
             G,
             endothelial_volume=volume,
-            voxel_size_zyx=voxel_sz,
-            psf_sigma_zyx=psf,
-            wall_um=None if wall is None else float(wall),
-            branch_endpoint_exclusion_um=float(
-                config.edt_setting("edt_junction_proximity_exclusion_um", 10.0)
-            ),
-            min_ring_contrast=float(
-                config.endothelial_setting(
-                    "endothelial_min_ring_contrast", endothelial.ENDOTHELIAL_MIN_RING_CONTRAST
-                )
-            ),
-            workers=workers,
-            memmap_directory=config.memmap_directory,
+            **_endothelial_arguments(G, config),
+            calibration_edges=calibration_edges,
+            calibration=calibration,
             **_subset(edges),
         )
     finally:
-        if isinstance(volume, np.memmap):
+        if owned and isinstance(volume, np.memmap):
             release_memmap_array(volume)
+
+
+def measure_endothelial_diameters(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    raw_volume: np.ndarray | None = None,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration: tuple[Any, Any, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """The internal diameters of *G*'s edges (or of *edges*, read among all
+    of *G*'s) exactly as a run reads them off its endothelial channel: the
+    settings in *config*, the voxel size *G* records, the PSF and wall
+    calibrated on *calibration_edges* where the settings leave them unset --
+    or *calibration*, :func:`calibrate_endothelial_rings`' answer for this
+    image and config made beforehand. The call a run makes, for the
+    endothelial settings optimiser's trials to measure through."""
+    return _measure_endothelial_diameters(
+        G, config, calibration_edges=calibration_edges, raw_volume=raw_volume,
+        calibration=calibration, **_subset(edges),
+    )
+
+
+def endothelial_calibration_fits(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    raw_volume: np.ndarray,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+) -> endothelial.RingCalibrationFits:
+    """The wide vessels' rings a run's ring fit calibrates on, fitted as it
+    fits them for *config*'s PSF (see :func:`endothelial.ring_calibration_fits`):
+    what :func:`calibrate_endothelial_rings` reads at any contrast gate."""
+    arguments = _endothelial_arguments(G, config)
+    return endothelial.ring_calibration_fits(
+        G, raw_volume, arguments["voxel_size_zyx"], psf_sigma_zyx=arguments["psf_sigma_zyx"],
+        edges=calibration_edges, workers=arguments["workers"],
+        memmap_directory=arguments["memmap_directory"],
+    )
+
+
+def calibrate_endothelial_rings(
+    G: nx.MultiGraph,
+    config: HaemodynamicsApplyConfig,
+    *,
+    raw_volume: np.ndarray,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    fits: endothelial.RingCalibrationFits | None = None,
+) -> tuple[Any, Any, dict[str, Any]] | None:
+    """The PSF and wall a run's ring fit estimates from the image for
+    *config* (:func:`endothelial.calibrate_from_rings` with its arguments),
+    from *fits* when they were made beforehand
+    (:func:`endothelial_calibration_fits`); ``None`` when the settings set
+    both, and nothing is estimated."""
+    arguments = _endothelial_arguments(G, config)
+    if arguments["psf_sigma_zyx"] is not None and arguments["wall_um"] is not None:
+        return None
+    return endothelial.calibrate_from_rings(
+        G, raw_volume, arguments["voxel_size_zyx"], psf_sigma_zyx=arguments["psf_sigma_zyx"],
+        min_contrast=arguments["min_ring_contrast"], edges=calibration_edges,
+        workers=arguments["workers"], memmap_directory=arguments["memmap_directory"], fits=fits,
+    )
+
+
+def _recorded_endothelial_calibration(
+    G: nx.MultiGraph, config: HaemodynamicsApplyConfig
+) -> tuple[tuple[float, float, float], float, dict[str, Any]] | None:
+    """The PSF and wall *G*'s run read its rings with
+    (``G.graph["endothelial_psf_sigma_zyx"]``, ``["endothelial_wall_um"]``),
+    as the *calibration* :func:`measure_endothelial_diameters` takes -- each
+    the settings' own where they set it; ``None`` when the run recorded
+    none. How a few vessels are measured as the rest were: calibrating again
+    on the whole edited network reads other rings, and takes a minute."""
+    recorded_psf = G.graph.get("endothelial_psf_sigma_zyx")
+    recorded_wall = G.graph.get("endothelial_wall_um")
+    if recorded_psf is None or recorded_wall is None:
+        return None
+    psf, wall = endothelial_psf_and_wall(config)
+    return (
+        tuple(float(v) for v in (recorded_psf if psf is None else psf)),
+        float(recorded_wall if wall is None else wall),
+        {"source": "recorded"},
+    )
 
 
 def load_edt_mask_volume(config: HaemodynamicsApplyConfig) -> np.ndarray | None:
     """The binary mask EDT diameter measurement samples from
-    ``edt_mask_path``, or ``None`` when no path is configured.
+    ``edt_mask_path`` -- the pipeline sets it to the run's segmented input --
+    or ``None`` when there is none.
 
     Only consulted when the caller has no in-memory segmentation volume to
     pass directly (the common case does -- ``assign_diameters`` already
@@ -516,8 +841,14 @@ def load_edt_mask_volume(config: HaemodynamicsApplyConfig) -> np.ndarray | None:
         return None
     from haemolynx.io.load import _to_binary_volume_for_skeletonization
 
-    path = io.resolve_image_path_with_optional_zip(Path(mask_path))
-    raw = automated.load_single_channel_tiff_volume(
+    try:
+        path = io.resolve_image_path_with_optional_zip(Path(mask_path))
+    except FileNotFoundError as error:
+        # A run resumed without its segmentation (a .haemorun moved, its image
+        # not): no mask widths, and the diameter chain's next sources stand in.
+        logger.warning("No mask widths measured: %s", error)
+        return None
+    raw = fwhm_diameter.load_single_channel_tiff_volume(
         path,
         axis_order=config.axis_order,
         use_memmap=config.use_memmap,
@@ -548,7 +879,7 @@ def _measure_edt_diameters(
         # Shares FWHM's own along-edge sample spacing and aggregation policy
         # rather than duplicating either as a separate EDT-only setting --
         # one aggregation policy for both techniques (see
-        # automated._aggregate_edge_diameter).
+        # fwhm_diameter._aggregate_edge_diameter).
         sample_spacing_along_edge_um=float(
             config.fwhm_setting("fwhm_sample_spacing_along_edge_um", 2.0)
         ),
@@ -563,6 +894,8 @@ def _measure_edt_diameters(
                 "edt_min_resolvable_diameter_um", edt_diameter.MIN_RESOLVABLE_DIAMETER_UM
             )
         ),
+        workers=sections.default_worker_count(),
+        memmap_directory=config.memmap_directory,
         **_subset(edges),
     )
 
@@ -573,11 +906,27 @@ def assign_edge_diameters(
     *,
     mask_volume: np.ndarray | None = None,
     edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    raw_volume: np.ndarray | None = None,
+    before_fallbacks: Callable[[nx.MultiGraph, list[tuple[Any, Any, Any]]], None] | None = None,
 ) -> tuple[nx.MultiGraph, dict[str, Any], np.ndarray | None]:
     """Stamp modelled diameters on *G* without writing resistance.
 
     Measures FWHM when that is enabled and ``do_fwhm_measurement`` is on.
     Otherwise keeps measured / override values already on the graph.
+
+    *raw_volume* is the run's raw channel already loaded and cut to the
+    graph's crop box (the pipeline loads it once, to read its stain, and
+    hands it on here): FWHM and the endothelial fit read it instead of
+    loading the file again. It is returned as the third value, as a volume
+    loaded here would be, and stays the caller's to release.
+
+    With *calibration_edges* (``(u, v, key)``), what is learnt from the
+    whole image -- the PSF the width fits share, the endothelial wall, the
+    FWHM decoy check's sample -- comes from those vessels alone, while every
+    edge is still measured: the pipeline passes the vessels its
+    haemodynamics stage will keep, so ones it is about to remove cannot
+    shape the widths of the ones it keeps.
 
     With *edges* (``(u, v, key)``), only those are measured -- EDT, FWHM,
     the raw-section fit and the endothelium, whichever the run uses, FWHM
@@ -586,9 +935,13 @@ def assign_edge_diameters(
     keeps its measurement, and a table or class-median diameter follows its
     branch order. How the post_process stage brings hand-edited vessels in
     line: FWHM holds its blur at the PSF the run already recorded
-    (``G.graph["fwhm_psf_sigma_zyx"]``) rather than estimating it again, and
-    the decoy check -- a statistic of the whole image, already reported --
-    is not run again.
+    (``G.graph["fwhm_psf_sigma_zyx"]``), or fits each profile's where the run
+    held none (:data:`FWHM_PSF_SOURCE`), rather than estimating it again, the
+    raw-section fit (where FWHM held none) and the ring fit read with the
+    blur and wall theirs recorded (``raw_section_psf_sigma_zyx``,
+    ``endothelial_psf_sigma_zyx``, ``endothelial_wall_um``), and the decoy
+    check -- a statistic of the whole image, already reported -- is not run
+    again.
 
     When ``use_edt_diameter_crosscheck`` is on, also measures each edge's
     diameter from the segmentation mask's own inscribed radius (*mask_volume*
@@ -597,7 +950,7 @@ def assign_edge_diameters(
     initial diameter guess from it instead of the one global
     ``diameter_guess_um`` every edge would otherwise share regardless of
     its real width (see
-    :func:`haemolynx.haemodynamics.automated.measure_edge_diameters_fwhm_from_raw_tiff`'s
+    :func:`haemolynx.haemodynamics.fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff`'s
     ``diameter_guess_edge_attribute``, default ``"edt_diameter_um"`` --
     exactly what this stamps). Independently of that seeding, EDT also
     still serves its original two purposes: a fallback for an edge FWHM
@@ -607,30 +960,98 @@ def assign_edge_diameters(
     independent of that fallback -- reordering which measurement runs
     first changes neither, since EDT never reads anything FWHM produces.
 
+    A zero-resistance bridge is not measured, and nothing is learnt from
+    it: it is the radius of a thick vessel, not a vessel. Diameters are
+    measured on the vessels alone, and each bridge then takes the diameter
+    of the widest vessel at its ends -- the thick vessel it reaches into --
+    with ``diameter_source`` ``"bridge"``; its resistance is set apart
+    anyway (:func:`apply_final_resistance_overrides`).
+
+    *before_fallbacks* is handed to ``stamp_edge_diameters``: called with
+    *G* and the edges with no width of their own once the measured widths are
+    stamped, before a class median or the table fills those in. The size
+    convention (``classify_vessels_by_size``) classes the vessels and assigns
+    their branch orders there; without it nothing changes.
+
     Returns the graph, a summary, and the raw FWHM intensity volume when a
     FWHM path is set.
     """
     clear_edge_resistances(G)
+    bridges = [
+        (u, v, key) for u, v, key, data in G.edges(keys=True, data=True)
+        if data.get(IS_ZERO_RESISTANCE)
+    ]
+    if bridges:
+        def not_a_bridge(edge_list):
+            if edge_list is None:
+                return None
+            return [e for e in edge_list if not G.edges[tuple(e)].get(IS_ZERO_RESISTANCE)]
+
+        _vessels, summary, raw_volume = assign_edge_diameters(
+            measured_vessels(G),
+            config,
+            mask_volume=mask_volume,
+            edges=not_a_bridge(edges),
+            calibration_edges=not_a_bridge(calibration_edges),
+            raw_volume=raw_volume,
+            before_fallbacks=(
+                None if before_fallbacks is None
+                else lambda _vessels, waiting: before_fallbacks(G, waiting)
+            ),
+        )
+        _stamp_bridge_diameters(G, bridges, default_diameter=float(config.diameter("default_diameter", 4.0)))
+        summary["bridges"] = len(bridges)
+        return G, summary, raw_volume
     summary: dict[str, Any] = {}
     loaded_mask: np.ndarray | None = None
     edges = None if edges is None else [tuple(edge) for edge in edges]
+    if calibration_edges is not None:
+        calibration_edges = [tuple(edge) for edge in calibration_edges]
     wants_mask = (edges is None or bool(edges)) and (
         config.use_edt_diameter_crosscheck
         or (
             config.use_fwhm_edge_diameters
-            and (config.do_fwhm_measurement or edges is not None)
+            and (config.do_fwhm_measurement or edges is not None or _no_fwhm_measurement(G))
         )
     )
     if mask_volume is None and wants_mask:
         # No segmentation in memory (e.g. a resumed run): read it from
-        # edt_mask_path -- the run's own segmented input unless set -- once,
-        # for both the EDT widths and FWHM's neighbouring-vessel stops.
-        mask_volume = loaded_mask = load_edt_mask_volume(config)
+        # edt_mask_path -- the run's own segmented input -- once, for both
+        # the EDT widths and FWHM's neighbouring-vessel stops.
+        mask_volume = loaded_mask = load_edt_mask_volume_like_graph(config, G)
     try:
-        return _assign_edge_diameters_binarised(G, config, summary, mask_volume, edges)
+        return _assign_edge_diameters_binarised(
+            G, config, summary, mask_volume, edges, calibration_edges, raw_volume=raw_volume,
+            before_fallbacks=before_fallbacks,
+        )
     finally:
         if isinstance(loaded_mask, np.memmap):
             release_memmap_array(loaded_mask)
+
+
+def _no_fwhm_measurement(G: nx.MultiGraph) -> bool:
+    """Whether no vessel of *G* carries an FWHM measurement, so that keeping
+    the ones measured (``do_fwhm_measurement`` off) would keep nothing."""
+    return not any(
+        "fwhm_status" in data or "fwhm_diameter_um" in data for _u, _v, data in G.edges(data=True)
+    )
+
+
+def _stamp_bridge_diameters(
+    G: nx.MultiGraph, bridges: list[tuple[Any, Any, Any]], *, default_diameter: float
+) -> None:
+    """Each bridge the diameter of the widest vessel at its ends."""
+    for u, v, key in bridges:
+        widths = [
+            float(data["diameter_um"])
+            for node in (u, v)
+            for _a, _b, data in G.edges(node, data=True)
+            if not data.get(IS_ZERO_RESISTANCE)
+            and positive_diameter_um(data.get("diameter_um")) is not None
+        ]
+        data = G.edges[u, v, key]
+        data["diameter_um"] = max(widths) if widths else float(default_diameter)
+        data["diameter_source"] = "bridge"
 
 
 def _assign_edge_diameters_binarised(
@@ -639,6 +1060,9 @@ def _assign_edge_diameters_binarised(
     summary: dict[str, Any],
     mask_volume: np.ndarray | None,
     edges: list[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: list[tuple[Any, Any, Any]] | None = None,
+    raw_volume: np.ndarray | None = None,
+    before_fallbacks=None,
 ) -> tuple[nx.MultiGraph, dict[str, Any], np.ndarray | None]:
     if mask_volume is not None:
         # The segmentation exactly as the skeleton was made from it -- the
@@ -661,7 +1085,10 @@ def _assign_edge_diameters_binarised(
     else:
         made_binary_on_disk = False
     try:
-        return _assign_edge_diameters_with_mask(G, config, summary, mask_volume, edges)
+        return _assign_edge_diameters_with_mask(
+            G, config, summary, mask_volume, edges, calibration_edges, raw_volume=raw_volume,
+            before_fallbacks=before_fallbacks,
+        )
     finally:
         if made_binary_on_disk:
             release_memmap_array(mask_volume)
@@ -673,16 +1100,27 @@ def _assign_edge_diameters_with_mask(
     summary: dict[str, Any],
     mask_volume: np.ndarray | None,
     edges: list[tuple[Any, Any, Any]] | None = None,
+    calibration_edges: list[tuple[Any, Any, Any]] | None = None,
+    raw_volume: np.ndarray | None = None,
+    before_fallbacks=None,
 ) -> tuple[nx.MultiGraph, dict[str, Any], np.ndarray | None]:
-    raw_volume: np.ndarray | None = None
     subset = edges is not None
     # An empty subset (only deletions were made) measures nothing: it is here
     # for the re-stamp below, a table diameter following a new branch order.
     measuring = not subset or bool(edges)
+    # do_fwhm_measurement off keeps the FWHM widths a run already measured;
+    # a network FWHM never measured (a fresh run from settings a resumed run
+    # saved with it off) has none to keep, and is measured.
+    nothing_to_keep = not subset and _no_fwhm_measurement(G)
+    if config.use_fwhm_edge_diameters and not config.do_fwhm_measurement and nothing_to_keep:
+        logger.warning(
+            "do_fwhm_measurement is off, but no vessel has an FWHM measurement to keep: "
+            "measuring them."
+        )
     remeasure = bool(
         measuring
         and config.use_fwhm_edge_diameters
-        and (config.do_fwhm_measurement or subset)
+        and (config.do_fwhm_measurement or subset or nothing_to_keep)
     )
     keep_existing = subset or bool(
         config.use_fwhm_edge_diameters and not config.do_fwhm_measurement
@@ -692,7 +1130,9 @@ def _assign_edge_diameters_with_mask(
     if config.use_edt_diameter_crosscheck and not measuring:
         use_edt_fallback = config.edt_diameter_prefer_over_table_on_fwhm_failure
     elif config.use_edt_diameter_crosscheck:
-        edt_mask = mask_volume if mask_volume is not None else load_edt_mask_volume(config)
+        edt_mask = (
+            mask_volume if mask_volume is not None else load_edt_mask_volume_like_graph(config, G)
+        )
         if edt_mask is not None:
             summary["edt"] = _measure_edt_diameters(
                 G, config, mask_volume=edt_mask, **_subset(edges)
@@ -703,7 +1143,7 @@ def _assign_edge_diameters_with_mask(
         else:
             summary["edt"] = {
                 "skipped": True,
-                "reason": "no in-memory segmentation volume and no edt_mask_path configured",
+                "reason": "no in-memory segmentation volume and no segmented image path",
             }
 
     use_raw_section_fallback = bool(
@@ -711,20 +1151,33 @@ def _assign_edge_diameters_with_mask(
     )
     use_endothelial = bool(config.endothelial_setting("use_endothelial_diameters", False))
     if use_endothelial and measuring:
-        summary["endothelial"] = _measure_endothelial_diameters(G, config, **_subset(edges))
+        summary["endothelial"] = _measure_endothelial_diameters(
+            G, config, calibration_edges=calibration_edges, raw_volume=raw_volume,
+            calibration=_recorded_endothelial_calibration(G, config) if subset else None,
+            **_subset(edges),
+        )
     demote_flagged = bool(config.fwhm_setting("fwhm_demote_flagged_edges", True))
     if config.use_fwhm_edge_diameters and measuring:
-        raw_volume = load_fwhm_raw_volume(config)
+        if raw_volume is None:
+            raw_volume = load_fwhm_raw_volume_like_graph(config, G)
         if remeasure:
             recorded = G.graph.get("fwhm_psf_sigma_zyx") if subset else None
             if recorded is not None:
                 psf = tuple(float(v) for v in recorded)
                 summary["fwhm_psf"] = {"source": "recorded", "psf_sigma_zyx": psf}
+            elif subset and G.graph.get(FWHM_PSF_SOURCE) == "per_profile":
+                # The run held no blur (none to estimate, or held off), and
+                # fitted each profile's: so are the edited vessels', rather
+                # than an estimate the rest were never measured with.
+                psf = None
+                summary["fwhm_psf"] = {"source": "recorded", "psf_sigma_zyx": None}
             else:
                 psf, psf_details = image_psf_for_fwhm(
-                    G, config, raw_volume=raw_volume, vessel_mask=mask_volume
+                    G, config, raw_volume=raw_volume, vessel_mask=mask_volume,
+                    edges=calibration_edges,
                 )
                 summary["fwhm_psf"] = psf_details
+                G.graph[FWHM_PSF_SOURCE] = psf_details.get("source")
                 if psf is not None:
                     G.graph["fwhm_psf_sigma_zyx"] = psf
                 else:
@@ -750,14 +1203,11 @@ def _assign_edge_diameters_with_mask(
                         float(v)
                         for v in G.graph.get("image_voxel_size_zyx", config.voxel_size_zyx)
                     ),
-                    sample_size=int(
-                        config.fwhm_setting(
-                            "fwhm_decoy_check_sample_size", fwhm_decoys.DECOY_SAMPLE_SIZE
-                        )
-                    ),
+                    sample_size=fwhm_decoy_sample_size(config),
                     guide_attribute=config.fwhm_setting(
                         "fwhm_diameter_guess_edge_attribute", "edt_diameter_um"
                     ),
+                    edges=calibration_edges,
                 )
             # Flagged before anything reads the widths, so a flagged width can
             # hand its edge on to the next source -- the raw-section fit
@@ -768,8 +1218,14 @@ def _assign_edge_diameters_with_mask(
                 )
             summary["fwhm_demoted"] = mark_fwhm_demotions(G, enabled=demote_flagged)
             if use_raw_section_fallback:
+                # Edited vessels only: the fit's own blur estimate, where FWHM
+                # held none, is the run's too.
+                section_psf = psf
+                if section_psf is None and subset:
+                    section_psf = G.graph.get("raw_section_psf_sigma_zyx")
                 summary["raw_section"] = _measure_raw_section_diameters(
-                    G, config, raw_volume=raw_volume, vessel_mask=mask_volume, psf_sigma_zyx=psf,
+                    G, config, raw_volume=raw_volume, vessel_mask=mask_volume,
+                    psf_sigma_zyx=section_psf, calibration_edges=calibration_edges,
                     **_subset(edges),
                 )
         else:
@@ -789,6 +1245,7 @@ def _assign_edge_diameters_with_mask(
             config.diameter("diameter_class_median_min_edges", DEFAULT_CLASS_MEDIAN_MIN_EDGES)
         ),
         fresh_edges=edges,
+        before_fallbacks=before_fallbacks,
     )
     if config.use_edt_diameter_crosscheck and not remeasure:
         warn_ratio = float(config.edt_setting("edt_fwhm_disagreement_warn_ratio", 1.5))
@@ -828,11 +1285,14 @@ def _run_pericyte_comparison(
         constriction_spacing=config.diameter("constriction_spacing_um"),
         use_probabilistic_pericyte_constriction=bool(config.diameter("use_probabilistic_pericyte_constriction")),
         pericyte_constriction_probability=float(config.diameter("pericyte_constriction_probability")),
-        viscosity_law=config.diameter("viscosity_law"),
+        viscosity_law=config.viscosity_law,
         haematocrit=float(config.diameter("haematocrit")),
         diameter_basis=config.diameter("diameter_basis"),
         axis_order=config.axis_order,
         rng=rng,
+        equivalent_resistance_solver=config.equivalent_resistance_solver,
+        voxel_size_override_xyz=config.voxel_size_override_xyz,
+        voxel_size_policy=config.voxel_size_policy,
     )
 
     active_pericyte_indices: list[int] | None = None
@@ -889,7 +1349,8 @@ def _zero_out_thick_vessel_bridge_resistances(G: nx.MultiGraph) -> int:
     for u, v, key in tagged_edges:
         G[u][v][key]["resistance"] = zero_value
         G[u][v][key]["conductance"] = 1.0 / zero_value
-    logger.info(
+    logger.log(
+        pass_log_level(logging.INFO),
         "Thin-vessel-to-fat-vessel bridges: gave %d edge(s) a negligible "
         "resistance (%.3e Pa.s/m^3, %.0e x the network's own smallest) "
         "instead of a Poiseuille one.",
@@ -944,7 +1405,7 @@ def _assign_poiseuille_resistances(
     poiseuille_model = PoiseuilleModel(
         constriction_length=config.diameter("constriction_length_um"),
         constriction_spacing=config.diameter("constriction_spacing_um"),
-        viscosity_law=config.diameter("viscosity_law"),
+        viscosity_law=config.viscosity_law,
         haematocrit=config.diameter("haematocrit"),
         diameter_basis=config.diameter("diameter_basis"),
     )
@@ -967,7 +1428,7 @@ def _assign_poiseuille_resistances(
             prefer_edge_fwhm_baseline=bool(config.use_fwhm_edge_diameters),
             constriction_length=config.diameter("constriction_length_um"),
             constriction_spacing=config.diameter("constriction_spacing_um"),
-            viscosity_law=config.diameter("viscosity_law"),
+            viscosity_law=config.viscosity_law,
             haematocrit=config.diameter("haematocrit"),
             diameter_basis=config.diameter("diameter_basis"),
             constriction_probability=(
@@ -989,6 +1450,8 @@ def _assign_poiseuille_resistances(
             max_pericyte_diameter_um=config.diameter("pericyte_max_diameter_um"),
             axis_order=config.axis_order,
             rng=rng,
+            voxel_size_override_xyz=config.voxel_size_override_xyz,
+            voxel_size_policy=config.voxel_size_policy,
         )
         results[strategy] = strategy_results
     else:

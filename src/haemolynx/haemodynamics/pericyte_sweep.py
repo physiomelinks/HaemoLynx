@@ -1,7 +1,8 @@
 """Pericyte dilation and inlet-pressure sweeps over a vascular network.
 
-Repeatedly re-solves one network while dilating its vessels and/or varying the
-inlet pressure, producing the flow and equivalent-resistance curves used to
+Repeatedly re-solves one network while dilating its capillaries (the vessels
+pericytes sit on: arterioles and venules keep their diameters) and/or varying
+the inlet pressure, producing the flow and equivalent-resistance curves used to
 compare pericyte tone between conditions.
 
 Kept here rather than in an example because both the whole-network solve and
@@ -19,27 +20,40 @@ from __future__ import annotations
 
 import csv
 import logging
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import networkx as nx
 import numpy as np
+import scipy.sparse as sp
 
 from .apply import apply_final_resistance_overrides
+from .capillary import dilate_capillaries
 from .constriction_strategy import (
     constriction_strategy_kwargs,
+    placed_pericyte_mask,
     set_resistances_for_constriction_strategy,
 )
 from .haematocrit_distribution import JUNCTION_RULE_NO_SEPARATION, iterate_flow_and_haematocrit
-from .poiseuille import PoiseuilleModel, scale_stored_edge_diameters
+from .poiseuille import PoiseuilleModel
+from .viscosity import run_diameter_basis, run_viscosity_law
 from .resistance import (
+    FLOW_SOLVER_DENSE,
+    boundary_flow,
     build_conductance_matrix_from_graph,
     calc_laplacian_from_conductance_matrix,
     reachable_through_conductances,
     reachable_unknown_node_indices,
+    solve_reduced_laplacian_sparse,
 )
-from .sweep_flows import build_sweep_flow_grid, record_flows_after_solve
+from .sweep_flows import (
+    PericyteSites,
+    build_sweep_flow_grid,
+    edge_pericyte_sites,
+    record_flows_after_solve,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +69,34 @@ SWEEP_COLUMNS = (
     "equivalent_resistance",
 )
 
+#: The sweep CSVs' header for each result column that carries no unit in its
+#: name: the same name with its unit (the results themselves keep the plain
+#: names, which the plots and the viewer read).
+SWEEP_CSV_HEADERS = {
+    "total_inlet_flow": "total_inlet_flow_m3_s",
+    "total_outlet_flow": "total_outlet_flow_m3_s",
+    "flow_balance_error": "flow_balance_error_m3_s",
+    "equivalent_resistance": "equivalent_resistance_pa_s_per_m3",
+}
+
+
+def write_sweep_rows(
+    results: list[Mapping[str, Any]], columns: Sequence[str], csv_path: Path | str
+) -> Path:
+    """Write *results* to *csv_path* under *columns*, each renamed by
+    :data:`SWEEP_CSV_HEADERS`, one row per sweep point."""
+    csv_path = Path(csv_path)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=[SWEEP_CSV_HEADERS.get(c, c) for c in columns]
+        )
+        writer.writeheader()
+        writer.writerows(
+            {SWEEP_CSV_HEADERS.get(k, k): v for k, v in row.items()} for row in results
+        )
+    return csv_path
+
 
 def solve_pressure_and_boundary_flow(
     conductance: np.ndarray,
@@ -64,14 +106,20 @@ def solve_pressure_and_boundary_flow(
     outlet_p_bc: float,
     inlet_nodes: list[int],
     outlet_nodes: list[int],
+    resistance_inlet_nodes: list[int] | None = None,
 ) -> dict[str, Any]:
     """Solve nodal pressures and total flow through the boundary node sets.
 
     Returns the pressure field, the flow summed over the inlets and over the
-    outlets, and the network's equivalent resistance.
+    outlets, and the network's equivalent resistance: the drop over the flow
+    in through *resistance_inlet_nodes* (every inlet when None).
     """
     return unit_pressure_solve(
-        conductance, node_list, inlet_nodes=inlet_nodes, outlet_nodes=outlet_nodes
+        conductance,
+        node_list,
+        inlet_nodes=inlet_nodes,
+        outlet_nodes=outlet_nodes,
+        resistance_inlet_nodes=resistance_inlet_nodes,
     ).at(inlet_p_bc, outlet_p_bc)
 
 
@@ -100,6 +148,10 @@ class UnitPressureSolve:
     connected: bool
     #: Nodes listed as both an inlet and an outlet.
     both_ends: tuple
+    #: Flow per Pa of drop in through the designated inlets alone, which the
+    #: equivalent resistance divides by as the run's network resistance does;
+    #: None when every inlet is designated (no open end's ghost among them).
+    resistance_inlet_flow: float | None = None
 
     def at(self, inlet_p_bc: float, outlet_p_bc: float) -> dict[str, Any]:
         """Pressures, boundary flows and equivalent resistance at these pressures."""
@@ -119,10 +171,15 @@ class UnitPressureSolve:
             )
         pressure = np.where(self.reached, outlet_p_bc + drop * self.pressure, 0.0)
         total_inlet_flow = drop * self.inlet_flow
+        # The totals count the open ends' flows too, so the balance closes;
+        # the resistance is the designated inlets', as the run's own is.
+        resistance_inflow = drop * (
+            self.inlet_flow if self.resistance_inlet_flow is None else self.resistance_inlet_flow
+        )
         # Exact zero only: flows are in m^3/s and physiologically ~1e-14, so any
         # absolute tolerance would swallow every real result.
         equivalent_resistance = (
-            np.inf if total_inlet_flow == 0.0 else drop / total_inlet_flow
+            np.inf if resistance_inflow == 0.0 else drop / resistance_inflow
         )
         return {
             "pressure": pressure,
@@ -138,9 +195,17 @@ def unit_pressure_solve(
     *,
     inlet_nodes: list[int],
     outlet_nodes: list[int],
+    resistance_inlet_nodes: list[int] | None = None,
 ) -> UnitPressureSolve:
     """Solve *conductance* once at a unit pressure drop -- see
-    :class:`UnitPressureSolve` for how that answers every other drop."""
+    :class:`UnitPressureSolve` for how that answers every other drop.
+
+    *resistance_inlet_nodes* are the inlets whose inflow the equivalent
+    resistance divides by: the designated ones, when *inlet_nodes* also holds
+    an open end's ghost (:func:`haemolynx.haemodynamics.open_ends.augment`).
+
+    A ``scipy.sparse`` *conductance* (``haemodynamics_solver="sparse"``) is
+    solved by sparse LU, to the same pressures to rounding."""
     if not inlet_nodes:
         raise ValueError("inlet_nodes cannot be empty for flow/resistance sweep.")
     if not outlet_nodes:
@@ -195,7 +260,11 @@ def unit_pressure_solve(
             "conductive path to any boundary node; their pressure stays 0 "
             "and their edges carry zero flow."
         )
-    if unknown_idx.size:
+    if unknown_idx.size and sp.issparse(laplacian):
+        pressure[unknown_idx] = solve_reduced_laplacian_sparse(
+            laplacian, pressure, unknown_idx, known_idx
+        )
+    elif unknown_idx.size:
         l_uu = laplacian[np.ix_(unknown_idx, unknown_idx)]
         l_uk = laplacian[np.ix_(unknown_idx, known_idx)]
         rhs = -l_uk @ pressure[known_idx]
@@ -210,6 +279,8 @@ def unit_pressure_solve(
             ) from exc
 
     def _boundary_flow(nodes: Iterable[int]) -> float:
+        if sp.issparse(conductance):
+            return boundary_flow(conductance, pressure, [node_to_idx[n] for n in nodes])
         total = 0.0
         for node_id in nodes:
             i = node_to_idx[node_id]
@@ -226,6 +297,11 @@ def unit_pressure_solve(
         outlet_flow=_boundary_flow(outlet_nodes),
         connected=connected,
         both_ends=tuple(both_ends),
+        resistance_inlet_flow=(
+            None
+            if resistance_inlet_nodes is None
+            else _boundary_flow(n for n in resistance_inlet_nodes if n in node_to_idx)
+        ),
     )
 
 
@@ -246,11 +322,20 @@ def solve_sweep_point(
     (:func:`~haemolynx.haemodynamics.haematocrit_distribution.iterate_flow_and_haematocrit`),
     at the run's own boundary pressures: the haematocrit follows how flow
     divides at each junction, which scaling the pressure drop leaves alone,
-    so the one fixed point serves every inlet pressure. Then one unit solve.
+    so the one fixed point serves every inlet pressure. Then one unit solve,
+    from the resistances that fixed point left, with the run's
+    ``haemodynamics_solver``.
 
     Returns the unit solve, its node order, and the haematocrit iteration's
-    report (``None`` without one).
+    report (``None`` without one). The open-end conditions the baseline's
+    solve kept on the graph (:mod:`haemolynx.haemodynamics.open_ends`) are
+    solved with too: each is a conductance to the inlet or the outlet
+    pressure, so the unit solve still scales with the drop.
     """
+    from .open_ends import augment, conditions_on_graph
+
+    open_ends = conditions_on_graph(G)
+    solver = settings.get("haemodynamics_solver") or FLOW_SOLVER_DENSE
     iterated = None
     if settings.get("haematocrit_model") == "distributed_iterative":
         outlet_p = float(settings["outlet_p_bc"])
@@ -268,11 +353,25 @@ def solve_sweep_point(
             max_iterations=int(settings.get("haematocrit_distribution_max_iterations", 20)),
             tolerance=float(settings.get("haematocrit_distribution_tolerance", 0.01)),
             junction_rule=settings.get("haematocrit_junction_rule") or JUNCTION_RULE_NO_SEPARATION,
+            solver=solver,
+            # The unit solve just below is that final solve.
+            final_solve=False,
+            open_ends=open_ends,
         )
-    conductance, node_list = build_conductance_matrix_from_graph(G)
+    conductance, node_list = build_conductance_matrix_from_graph(G, solver=solver)
+    matrix, names, _index, extra_in, extra_out = augment(conductance, list(node_list), open_ends)
     unit = unit_pressure_solve(
-        conductance, list(node_list), inlet_nodes=inlet_nodes, outlet_nodes=outlet_nodes
+        matrix,
+        names,
+        inlet_nodes=[*inlet_nodes, *extra_in],
+        outlet_nodes=[*outlet_nodes, *extra_out],
+        resistance_inlet_nodes=list(inlet_nodes) if extra_in else None,
     )
+    if open_ends:
+        # The ghosts' flows stay in the totals (every drop of blood in and
+        # out), not in the resistance; their pressures are not the graph's.
+        n = len(node_list)
+        unit = dataclasses.replace(unit, pressure=unit.pressure[:n], reached=unit.reached[:n])
     return unit, list(node_list), iterated
 
 
@@ -328,14 +427,14 @@ def haematocrit_sweep_report(iterations: Sequence[dict[str, Any] | None]) -> dic
     }
 
 
-def dilate_graph_diameters(
-    G: nx.MultiGraph, dilation_factor: float
-) -> nx.MultiGraph:
-    """A copy of *G* with every measured FWHM diameter scaled."""
-    dilated = G.copy()
-    for _, _, _, edge_data in dilated.edges(keys=True, data=True):
-        scale_stored_edge_diameters(edge_data, dilation_factor)
-    return dilated
+def is_capillary_custom_edge(G: nx.MultiGraph, pair: Sequence[Any]) -> bool:
+    """Whether a ``custom_edges`` pair ``(u, v)`` names a capillary of *G*,
+    so a pericyte sweep's capillary dilation reaches its fixed diameter."""
+    from .constriction import is_capillary_branch_order
+
+    u, v = pair
+    edges = G.get_edge_data(u, v) or G.get_edge_data(v, u) or {}
+    return any(is_capillary_branch_order(data.get("branch_order")) for data in edges.values())
 
 
 def inclusive_int_range(
@@ -381,6 +480,7 @@ def _apply_sweep_resistances(
     dilation_factor: float,
     sweep_dilation: bool,
     poiseuille_model: PoiseuilleModel,
+    pericyte_mask_placed=None,
 ) -> nx.MultiGraph:
     """Resistances for one sweep grid point.
 
@@ -402,7 +502,9 @@ def _apply_sweep_resistances(
         G, _strategy, _strategy_results = set_resistances_for_constriction_strategy(
             G,
             **constriction_strategy_kwargs(
-                settings, diameter_by_branch_order=scaled_diameters
+                settings,
+                diameter_by_branch_order=scaled_diameters,
+                pericyte_mask_placed=pericyte_mask_placed,
             ),
         )
     else:
@@ -412,7 +514,13 @@ def _apply_sweep_resistances(
             prefer_edge_fwhm_diameter=True,
         )
 
-    apply_baseline_overrides(G, settings, poiseuille_model, custom_edge_diameter_scale=dilation_factor)
+    apply_baseline_overrides(
+        G,
+        settings,
+        poiseuille_model,
+        custom_edge_diameter_scale=dilation_factor,
+        scaled_custom_edge=is_capillary_custom_edge,
+    )
     return G
 
 
@@ -422,16 +530,28 @@ def apply_baseline_overrides(
     poiseuille_model: PoiseuilleModel,
     *,
     custom_edge_diameter_scale: float = 1.0,
+    scaled_custom_edge: Callable[[nx.MultiGraph, Sequence[Any]], bool] | None = None,
 ) -> None:
     """The baseline's own last resistance writes (custom edges, thick-vessel
-    bridges), redone on a perturbed graph so those edges match the baseline."""
-    apply_final_resistance_overrides(
-        G,
-        poiseuille_model,
-        custom_edges=settings.get("custom_edges"),
-        custom_edge_diameter=settings.get("custom_edge_diameter"),
-        custom_edge_diameter_scale=custom_edge_diameter_scale,
-    )
+    bridges), redone on a perturbed graph so those edges match the baseline.
+
+    *custom_edge_diameter_scale* scales the custom edges' fixed diameter with
+    a dilation: every one's, or, given *scaled_custom_edge*, only those it
+    says the dilation reaches (a capillary dilation's capillaries)."""
+    custom = settings.get("custom_edges") or []
+    pairs = list(custom.keys() if isinstance(custom, Mapping) else custom)
+    groups = [(pairs, custom_edge_diameter_scale)]
+    if scaled_custom_edge is not None and custom_edge_diameter_scale != 1.0:
+        scaled = [pair for pair in pairs if scaled_custom_edge(G, pair)]
+        groups = [([pair for pair in pairs if pair not in scaled], 1.0), (scaled, custom_edge_diameter_scale)]
+    for edges, scale in groups:
+        apply_final_resistance_overrides(
+            G,
+            poiseuille_model,
+            custom_edges=edges,
+            custom_edge_diameter=settings.get("custom_edge_diameter"),
+            custom_edge_diameter_scale=scale,
+        )
 
 
 def run_pericyte_dilation_pressure_sweep(
@@ -443,6 +563,8 @@ def run_pericyte_dilation_pressure_sweep(
     output_dir: Path | str,
     sweep_dilation: bool = True,
     sweep_pressure: bool = True,
+    pericyte_mask_placed=None,
+    heartbeat: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Sweep dilation and/or inlet pressure, writing a CSV of curves.
 
@@ -452,16 +574,25 @@ def run_pericyte_dilation_pressure_sweep(
     * dilation only — pericyte tone at the run's fixed ``inlet_p_bc``
     * pressure only — inlet pressure on the undilated network
 
-    When dilation is swept, each grid point dilates diameters then applies the
-    existing constriction strategy (periodic / probabilistic / mask) using the
+    When dilation is swept, each grid point dilates the capillaries' diameters
+    (arterioles and venules keep theirs) then applies the existing constriction
+    strategy (periodic / probabilistic / mask) using the
     merged *settings*, so ``constriction_length_um``, ``constriction_spacing_um``
     and probability flags change the resistances. Pressure-only sweeps stay on
     uniform Poiseuille.
+
+    *pericyte_mask_placed* is the pericyte mask read and placed once
+    (:func:`~haemolynx.haemodynamics.constriction_strategy.placed_pericyte_mask`);
+    without it a mask the settings name is read and placed here, once, for
+    every grid point. *heartbeat* is called at each grid point: a cancelled
+    run raises from it.
     """
     if not sweep_dilation and not sweep_pressure:
         raise ValueError(
             "A sweep must vary dilation, inlet pressure, or both; got neither."
         )
+    if sweep_dilation and pericyte_mask_placed is None:
+        pericyte_mask_placed = placed_pericyte_mask(G, settings)
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -469,9 +600,9 @@ def run_pericyte_dilation_pressure_sweep(
     poiseuille_model = PoiseuilleModel(
         constriction_length=float(settings.get("constriction_length_um", 40.0)),
         constriction_spacing=float(settings.get("constriction_spacing_um", 100.0)),
-        viscosity_law=settings.get("viscosity_law", "pries"),
+        viscosity_law=run_viscosity_law(settings),
         haematocrit=float(settings.get("haematocrit", 0.45)),
-        diameter_basis=settings.get("diameter_basis", "plasma_column"),
+        diameter_basis=run_diameter_basis(settings),
     )
     diameter_by_branch_order = settings["diameter_by_branch_order"]
     outlet_pressure_pa = float(settings["outlet_p_bc"])
@@ -481,15 +612,16 @@ def run_pericyte_dilation_pressure_sweep(
 
     results: list[dict[str, Any]] = []
     recorded_flows: list[dict[str, np.ndarray]] = []
+    recorded_sites: list[PericyteSites] = []
     iterations: list[dict[str, Any] | None] = []
     last_node_list: list[int] = []
     for dilation_percent in dilation_values:
+        if heartbeat is not None:
+            heartbeat()
         dilation_factor = 1.0 + (float(dilation_percent) / 100.0)
-        dilated = dilate_graph_diameters(G, dilation_factor)
-        scaled_diameters = {
-            branch_order: float(diameter_um) * dilation_factor
-            for branch_order, diameter_um in diameter_by_branch_order.items()
-        }
+        dilated, scaled_diameters, _capillaries, _measured = dilate_capillaries(
+            G, diameter_by_branch_order, dilation_factor
+        )
 
         def recompute_resistances(
             graph=dilated, scaled=scaled_diameters, factor=dilation_factor
@@ -501,6 +633,7 @@ def run_pericyte_dilation_pressure_sweep(
                 dilation_factor=factor,
                 sweep_dilation=sweep_dilation,
                 poiseuille_model=poiseuille_model,
+                pericyte_mask_placed=pericyte_mask_placed,
             )
 
         recompute_resistances()
@@ -523,6 +656,10 @@ def run_pericyte_dilation_pressure_sweep(
         )
         results.extend(rows)
         recorded_flows.extend(flows)
+        if sweep_dilation:
+            # Only a dilation sweep places constrictions; every inlet pressure
+            # at this dilation shares its sites.
+            recorded_sites.extend([edge_pericyte_sites(dilated)] * len(flows))
 
     if sweep_dilation and sweep_pressure:
         csv_name = "pericyte_dilation_pressure_sweep.csv"
@@ -549,6 +686,7 @@ def run_pericyte_dilation_pressure_sweep(
         axis_values=axis_values,
         recorded=recorded_flows,
         node_list=last_node_list,
+        pericyte_sites=recorded_sites if sweep_dilation else None,
     )
     logger.info(
         f"{label}: {len(results)} points "
@@ -565,13 +703,7 @@ def run_pericyte_dilation_pressure_sweep(
 
 def write_sweep_csv(results: list[Mapping[str, Any]], csv_path: Path | str) -> Path:
     """Write sweep *results* to *csv_path*, one row per sweep point."""
-    csv_path = Path(csv_path)
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    with csv_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(SWEEP_COLUMNS))
-        writer.writeheader()
-        writer.writerows(results)
-    return csv_path
+    return write_sweep_rows(results, SWEEP_COLUMNS, csv_path)
 
 
 def _arteriole_dilation_percents(
@@ -597,6 +729,7 @@ def run_arteriole_dilation_pressure_sweep(
     output_dir: Path | str,
     sweep_dilation: bool = True,
     sweep_pressure: bool = True,
+    heartbeat: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Sweep arteriole whole-branch diameter and/or inlet pressure.
 
@@ -607,7 +740,8 @@ def run_arteriole_dilation_pressure_sweep(
     placed.
 
     *sweep_dilation* and *sweep_pressure* choose which axes move; both True is
-    the combined arteriole×pressure sweep.
+    the combined arteriole×pressure sweep. *heartbeat* is called at each grid
+    point.
     """
     if not sweep_dilation and not sweep_pressure:
         raise ValueError(
@@ -623,12 +757,12 @@ def run_arteriole_dilation_pressure_sweep(
     poiseuille_model = PoiseuilleModel(
         constriction_length=float(settings.get("constriction_length_um", 40.0)),
         constriction_spacing=float(settings.get("constriction_spacing_um", 100.0)),
-        viscosity_law=settings.get("viscosity_law", "pries"),
+        viscosity_law=run_viscosity_law(settings),
         haematocrit=float(settings.get("haematocrit", 0.45)),
-        diameter_basis=settings.get("diameter_basis", "plasma_column"),
+        diameter_basis=run_diameter_basis(settings),
     )
     diameter_by_branch_order = settings["diameter_by_branch_order"]
-    prefer_measured = bool(settings.get("use_fwhm_edge_diameters", True))
+    prefer_measured = bool(settings.get("measure_diameters_from_raw_image", True))
     outlet_pressure_pa = float(settings["outlet_p_bc"])
 
     dilation_values = _arteriole_dilation_percents(settings, sweep=sweep_dilation)
@@ -639,6 +773,8 @@ def run_arteriole_dilation_pressure_sweep(
     iterations: list[dict[str, Any] | None] = []
     last_node_list: list[int] = []
     for dilation_percent in dilation_values:
+        if heartbeat is not None:
+            heartbeat()
         scale = percent_change_to_scale(float(dilation_percent))
         scaled, scaled_table, _summary = scale_arteriole_diameters(
             G,

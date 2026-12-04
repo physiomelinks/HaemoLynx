@@ -25,6 +25,7 @@ from haemolynx.gui.results import (
     BOUNDARY_NODES,
     BRANCH_HOVER,
     DEFAULT_VESSEL_COLOUR,
+    DRAWN_ON_TOP,
     EDGE_COLUMNS,
     FLOW_DIRECTION,
     FWHM_PROFILES,
@@ -35,7 +36,9 @@ from haemolynx.gui.results import (
     NODES,
     PERICYTE_POINT_SIZE,
     PERICYTES,
+    POINTS_PROJECTION,
     SKELETON,
+    VECTORS_PROJECTION,
     VESSEL_LABEL_POINT_SIZE,
     VESSEL_LABELS,
     VESSEL_TUBES,
@@ -57,6 +60,7 @@ from haemolynx.gui.results import (
     node_points,
     pericyte_points,
     polylines_to_vectors,
+    with_projection_mode,
     z_slice_window,
     z_window_is_full,
 )
@@ -112,6 +116,49 @@ def built(graph=None, voxel_size_zyx=(1.0, 1.0, 1.0)) -> ResultLayers:
 
 def spec_named(group, name):
     return next(spec for spec in group.layers if spec.name == name)
+
+
+def test_the_network_layers_name_naparis_projection_mode():
+    """Points and vectors off the slice shown shrink and fade through napari's
+    projection_mode, never the out_of_slice_display napari 0.9 deprecated."""
+    results = ResultLayers()
+    graph = results.stage_finished("build_network", network(a_graph()))
+    boundaries = results.stage_finished("assign_boundaries", SimpleNamespace(
+        inlet_nodes=[0], outlet_nodes=[3], arteriole_boundary_nodes=[],
+        venule_boundary_nodes=[], resistance_node_pair=None))
+    specs = [spec for group in (graph, boundaries) for spec in group.layers
+             if spec.kind in {"points", "vectors"}]
+    assert {spec.kind for spec in specs} == {"points", "vectors"}
+    for spec in specs:
+        assert "out_of_slice_display" not in spec.options, spec.name
+    assert spec_named(graph, VESSELS).options["projection_mode"] == VECTORS_PROJECTION
+    assert spec_named(graph, NODES).options["projection_mode"] == POINTS_PROJECTION
+    assert spec_named(boundaries, BOUNDARY_NODES).options["projection_mode"] == POINTS_PROJECTION
+
+
+@pytest.mark.parametrize(
+    "kind, out_of_slice, mode",
+    [
+        ("points", True, POINTS_PROJECTION),
+        ("vectors", True, VECTORS_PROJECTION),
+        ("points", False, "all"),
+        ("vectors", False, "all"),
+    ],
+)
+def test_a_saved_out_of_slice_display_becomes_its_projection_mode(kind, out_of_slice, mode):
+    """A run saved before carries the old option: it reaches napari as the
+    mode napari itself makes of it, and the saved options stay as they were."""
+    saved = {"size": 3.0, "out_of_slice_display": out_of_slice}
+    assert with_projection_mode(kind, saved) == {"size": 3.0, "projection_mode": mode}
+    assert saved == {"size": 3.0, "out_of_slice_display": out_of_slice}
+
+
+def test_options_without_the_old_name_pass_through():
+    assert with_projection_mode("points", {"size": 2.0}) == {"size": 2.0}
+    assert with_projection_mode(
+        "points", {"projection_mode": "none", "out_of_slice_display": True}
+    ) == {"projection_mode": "none"}
+    assert with_projection_mode("shapes", {"out_of_slice_display": True}) == {}
 
 
 # --- the registration test, which is the one that matters --------------------
@@ -268,6 +315,27 @@ def test_boundary_nodes_start_hidden():
     assert spec_named(group, BOUNDARY_NODES).visible is False
 
 
+def test_a_synthetic_networks_inlets_and_outlets_are_shown():
+    """Harvey, 2026-10-25 (D2a): a synthetic run's flow goes in at its
+    inlets and out at its outlets, so the viewer shows them."""
+    from haemolynx.gui.results import NETWORK_SOURCE_SYNTHETIC
+    from haemolynx.synthetic.generate import SYNTHETIC
+    from haemolynx.synthetic.template import GRAPH_NETWORK_SOURCE
+
+    assert NETWORK_SOURCE_SYNTHETIC == SYNTHETIC
+    graph = a_graph()
+    graph.graph[GRAPH_NETWORK_SOURCE] = SYNTHETIC
+    results = ResultLayers()
+    results.stage_finished("build_network", network(graph))
+    group = results.stage_finished(
+        "assign_boundaries",
+        SimpleNamespace(inlet_nodes=[0], outlet_nodes=[3], arteriole_boundary_nodes=[], venule_boundary_nodes=[], graph=graph),
+    )
+    layer = spec_named(group, BOUNDARY_NODES)
+    assert layer.visible is True
+    assert list(layer.features["role"]) == ["inlet", "outlet"]
+
+
 # --- geometry ----------------------------------------------------------------
 
 
@@ -351,6 +419,114 @@ def test_the_vessels_layer_carries_the_identity_of_each_edge():
         assert len(vessels.features[column]) == len(vessels.data)
 
 
+def _runs(rows):
+    """Runs of consecutive Vectors rows each starting where the last ended."""
+    rows = np.asarray(rows, dtype=float)
+    joined = np.all(np.isclose(rows[1:, 0], rows[:-1, 0] + rows[:-1, 1]), axis=1)
+    return 1 + int((~joined).sum())
+
+
+def test_the_vessels_layer_flags_the_zero_resistance_bridges():
+    """What the tubes draw a bridge by, row for row with the Vectors."""
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+
+    graph = a_graph()
+    list(graph.edges(keys=True, data=True))[1][3][IS_ZERO_RESISTANCE] = True
+    vessels = spec_named(built(graph).stage_finished("build_network", network(graph)), VESSELS)
+    flags = np.asarray(vessels.features[IS_ZERO_RESISTANCE])
+    assert len(flags) == len(vessels.data)
+    np.testing.assert_array_equal(flags, np.asarray(vessels.features["edge_index"]) == 1)
+
+
+def test_a_bridge_is_drawn_dashed_and_every_vessel_else_whole():
+    """A zero-resistance bridge is not vessel, and the vessels layer says so:
+    its 10 µm are drawn as three dashes, every other vessel in one piece."""
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+
+    graph = a_graph()
+    list(graph.edges(keys=True, data=True))[1][3][IS_ZERO_RESISTANCE] = True
+    vessels = spec_named(built(graph).stage_finished("build_network", network(graph)), VESSELS)
+    edge = np.asarray(vessels.features["edge_index"])
+    data = np.asarray(vessels.data, dtype=float)
+    bridge = data[edge == 1]
+    assert _runs(bridge) == 3
+    assert np.linalg.norm(bridge[:, 1], axis=1).sum() < 10.0
+    np.testing.assert_allclose(bridge[0, 0], [10.0, 0.0, 0.0])
+    np.testing.assert_allclose(bridge[-1, 0] + bridge[-1, 1], [20.0, 0.0, 0.0])
+    for whole in (0, 2):
+        assert _runs(data[edge == whole]) == 1
+        assert np.linalg.norm(data[edge == whole][:, 1], axis=1).sum() == pytest.approx(10.0)
+
+
+def test_a_perturbations_vessels_draw_its_bridges_dashed_too():
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+
+    result = a_perturbation("art_dilate_20")
+    list(result.graph.edges(keys=True, data=True))[1][3][IS_ZERO_RESISTANCE] = True
+    group = built().stage_finished("run_perturbations", a_perturbation_run(result))
+    vessels = spec_named(group, perturbation_layer_names("art_dilate_20")[0])
+    edge = np.asarray(vessels.features["edge_index"])
+    assert len(edge) == len(vessels.data)
+    assert _runs(np.asarray(vessels.data)[edge == 1]) == 3
+    assert np.asarray(vessels.features[IS_ZERO_RESISTANCE])[edge == 1].all()
+
+
+def test_dashes_lie_on_the_path_from_its_first_point_to_its_last():
+    """Equal dashes and equal gaps, in the proportion asked for, stretched to
+    fit: the pattern starts and ends on a dash."""
+    from haemolynx.gui.results import BRIDGE_DASH_UM, BRIDGE_GAP_UM, dash_polyline
+
+    path = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0], [0.0, 8.0, 12.0]])
+    dashes = dash_polyline(path)
+    assert len(dashes) == round((20.0 + BRIDGE_GAP_UM) / (BRIDGE_DASH_UM + BRIDGE_GAP_UM))
+    np.testing.assert_allclose(dashes[0][0], path[0])
+    np.testing.assert_allclose(dashes[-1][-1], path[-1])
+    corner = [dash for dash in dashes if dash[0, 2] < 12.0 and dash[-1, 1] > 0.0]
+    assert len(corner) == 1 and [0.0, 0.0, 12.0] in corner[0].tolist()
+    for dash in dashes:
+        on_first = np.isclose(dash[:, 1], 0.0) & (dash[:, 2] <= 12.0 + 1e-9)
+        on_second = np.isclose(dash[:, 2], 12.0)
+        assert np.all(on_first | on_second) and np.allclose(dash[:, 0], 0.0)
+
+    def along(point):
+        return point[2] + point[1]
+
+    lengths = np.array([along(dash[-1]) - along(dash[0]) for dash in dashes])
+    gaps = np.array([along(b[0]) - along(a[-1]) for a, b in zip(dashes, dashes[1:])])
+    np.testing.assert_allclose(lengths, lengths[0])
+    np.testing.assert_allclose(gaps, gaps[0])
+    assert lengths[0] / gaps[0] == pytest.approx(BRIDGE_DASH_UM / BRIDGE_GAP_UM)
+    assert lengths.sum() + gaps.sum() == pytest.approx(20.0)
+
+
+def test_a_bridge_shorter_than_a_dash_is_still_two_dashes():
+    """Else it would be drawn solid, like the vessels round it."""
+    from haemolynx.gui.results import dash_polyline
+
+    dashes = dash_polyline(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+    assert len(dashes) == 2
+    assert dashes[0][-1, 2] < dashes[1][0, 2]
+    still = np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]])
+    assert [dash.tolist() for dash in dash_polyline(still)] == [still.tolist()]
+
+
+def test_vectors_draw_only_the_dashes_of_a_dashed_path():
+    """Each dash's own segments, owned by the path; a flag that is not True
+    -- NaN, None -- leaves its path whole."""
+    from haemolynx.gui.results import dash_polyline
+
+    paths, _ = edge_polylines(a_graph())
+    vectors, owner = polylines_to_vectors(paths, dashed=[np.nan, True, None])
+    for whole in (0, 2):
+        mine = vectors[owner == whole]
+        np.testing.assert_allclose(mine[:, 0] + mine[:, 1], paths[whole][1:])
+    want = np.concatenate([
+        np.stack([dash[:-1], np.diff(dash, axis=0)], axis=1) for dash in dash_polyline(paths[1])
+    ])
+    np.testing.assert_allclose(vectors[owner == 1], want)
+    assert owner.tolist() == sorted(owner.tolist())
+
+
 def test_a_column_is_empty_until_its_stage_runs_but_never_absent():
     """Declared from the first layer, filled when its stage gets to it.
 
@@ -410,6 +586,23 @@ def test_boundary_roles_are_disjoint_and_carry_their_names():
     assert boundaries.features["role"].tolist() == ["inlet", "outlet"]
     assert boundaries.colour_kind == "categorical"
     assert len(boundaries.data) == 2
+
+
+def test_terminal_nodes_are_drawn_over_the_vessels_they_sit_in():
+    """A terminal node where a large vessel leaves the image sits inside that
+    vessel's tube and mask; depth-tested, either hides it whole. Red on a
+    red vessel it needs its rim too."""
+    assert BOUNDARY_NODES in DRAWN_ON_TOP
+    group = built().stage_finished(
+        "assign_boundaries",
+        SimpleNamespace(inlet_nodes=[0], outlet_nodes=[3],
+                        arteriole_boundary_nodes=[], venule_boundary_nodes=[],
+                        resistance_node_pair=None),
+    )
+    options = spec_named(group, BOUNDARY_NODES).options
+    assert options["blending"] == "translucent_no_depth"
+    assert options["border_color"] == "white"
+    assert options["border_width"] > 0
 
 
 def test_a_run_with_no_boundary_nodes_says_so_rather_than_drawing_nothing():
@@ -516,6 +709,44 @@ def test_the_equivalent_resistance_is_reported():
     assert "1.2500e+16" in group.note
 
 
+def test_both_resistances_are_reported_and_named():
+    group = built().stage_finished(
+        "solve",
+        SimpleNamespace(pressure=np.zeros(4), node_list=[0, 1, 2, 3],
+                        equivalent_resistance=1.25e16, network_resistance=7.5e15),
+    )
+    assert "Two-point equivalent resistance (first inlet to first outlet) 1.2500e+16" in group.note
+    assert "Network resistance (pressure drop / total inflow) 7.5000e+15" in group.note
+
+
+def test_the_two_point_resistance_names_the_nodes_it_was_found_between():
+    """They are the first inlet and outlet only until Post processing chooses others."""
+    group = built().stage_finished(
+        "solve",
+        SimpleNamespace(pressure=np.zeros(4), node_list=[0, 1, 2, 3],
+                        equivalent_resistance=1.25e16, equivalent_resistance_nodes=(2, 3)),
+    )
+    assert "Two-point equivalent resistance (node 2 to node 3) 1.2500e+16" in group.note
+
+
+def test_a_solve_with_neither_resistance_just_says_solved():
+    group = built().stage_finished(
+        "solve",
+        SimpleNamespace(pressure=np.zeros(4), node_list=[0, 1, 2, 3],
+                        equivalent_resistance=None),
+    )
+    assert group.note == "Solved."
+
+
+def test_a_run_without_haemodynamics_does_not_say_solved():
+    """Regression: with run_haemodynamics off the solve stage hands on an empty
+    Solution, and the Haemodynamics tab's note still read "Solved."."""
+    from haemolynx.pipeline.stages import Solution
+
+    group = built().stage_finished("solve", Solution())
+    assert group.note == "Not solved: haemodynamics are off."
+
+
 # --- pericytes ---------------------------------------------------------------
 
 
@@ -592,6 +823,119 @@ def test_the_fwhm_layers_draw_the_sampled_line_and_the_measured_width_apart():
     assert total_length(FWHM_WIDTHS) == pytest.approx(10.0)
 
 
+def test_fwhm_layers_start_hidden():
+    """The fit lines and the raw image sit on the vessels. They stay in the
+    layer list, off, until the user selects one."""
+    from haemolynx.gui.results import FWHM_WIDTHS
+
+    graph = a_graph(diameter_um=5.0, diameter_source="measured")
+    for _u, _v, _key, data in graph.edges(keys=True, data=True):
+        data["fwhm_profile_lines_phys"] = [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]
+        data["fwhm_measured_lines_phys"] = [[[0.0, 0.0, 0.0], [0.0, 0.5, 0.0]]]
+    raw = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    group = built(graph).stage_finished(
+        "assign_diameters", SimpleNamespace(graph=graph, fwhm_raw=raw)
+    )
+    for name in (FWHM_RAW, FWHM_PROFILES, FWHM_WIDTHS):
+        assert spec_named(group, name).visible is False
+
+
+def test_a_later_stage_does_not_force_the_fwhm_layers_hidden_again():
+    """Solve redraws the lines. That redraw must not set visible=False, or
+    a layer the user has switched on is turned off again."""
+    from haemolynx.gui.results import FWHM_WIDTHS
+
+    graph = a_graph(diameter_um=5.0, diameter_source="measured")
+    for _u, _v, _key, data in graph.edges(keys=True, data=True):
+        data["fwhm_profile_lines_phys"] = [[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]]
+        data["fwhm_measured_lines_phys"] = [[[0.0, 0.0, 0.0], [0.0, 0.5, 0.0]]]
+    results = built(graph)
+    results.stage_finished("assign_diameters", SimpleNamespace(graph=graph))
+    solved = results.stage_finished("solve", _solved(graph))
+    for name in (FWHM_PROFILES, FWHM_WIDTHS):
+        assert spec_named(solved, name).visible is True
+
+
+def _measured_with_a_stray():
+    """The three-vessel line plus a stray vessel (nodes 10-11) far off along
+    y, every vessel with one FWHM line across its middle."""
+    graph = a_graph(diameter_um=5.0, diameter_source="measured")
+    for node_id, z in ((10, 0.0), (11, 10.0)):
+        graph.add_node(node_id, pos=np.array([z, 100.0, 0.0]))
+    graph.add_edge(10, 11, key=0, voxels=[[0.0, 100.0, 0.0], [10.0, 100.0, 0.0]],
+                   length=10.0, segment_id=10, diameter_um=5.0, diameter_source="measured")
+    for u, v, _key, data in graph.edges(keys=True, data=True):
+        z, y = (graph.nodes[u]["pos"][0] + graph.nodes[v]["pos"][0]) / 2, graph.nodes[u]["pos"][1]
+        data["fwhm_profile_lines_phys"] = [[[z, y - 7.5, 0.0], [z, y + 7.5, 0.0]]]
+        data["fwhm_measured_lines_phys"] = [[[z, y - 2.5, 0.0], [z, y + 2.5, 0.0]]]
+    return graph
+
+
+def _solved(graph):
+    nodes = list(graph)
+    return SimpleNamespace(graph=graph, pressure=np.zeros(len(nodes)), node_list=nodes,
+                           equivalent_resistance=None)
+
+
+def test_the_fwhm_lines_of_vessels_network_handling_removed_are_not_drawn():
+    """Regression: the lines were drawn once, from the Diameters stage's
+    network, and never again -- so a vessel removed at the start of the
+    haemodynamics (no inlet and outlet in its branch) kept its lines over a
+    segmented blob the network no longer had."""
+    from haemolynx.gui.results import FWHM_WIDTHS
+
+    graph = _measured_with_a_stray()
+    results = built(graph)
+    results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph))
+    diameters = results.stage_finished("assign_diameters", SimpleNamespace(graph=graph))
+    assert len(spec_named(diameters, FWHM_PROFILES).data) == 4
+    pruned = graph.subgraph([0, 1, 2, 3]).copy()
+
+    solved = results.stage_finished("solve", _solved(pruned))
+
+    for name in (FWHM_PROFILES, FWHM_WIDTHS):
+        vectors = spec_named(solved, name).data
+        assert len(vectors) == 3, name
+        assert np.all(vectors[:, 0, 1] < 50.0), name  # none at the stray's y=100
+
+
+def test_a_fwhm_layer_left_with_no_line_is_emptied_not_left_standing():
+    graph = _measured_with_a_stray()
+    for u, v, _key, data in graph.edges(keys=True, data=True):
+        if u != 10:
+            del data["fwhm_profile_lines_phys"], data["fwhm_measured_lines_phys"]
+    results = built(graph)
+    results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph))
+    results.stage_finished("assign_diameters", SimpleNamespace(graph=graph))
+
+    solved = results.stage_finished("solve", _solved(graph.subgraph([0, 1, 2, 3]).copy()))
+
+    assert spec_named(solved, FWHM_PROFILES).data.shape == (0, 2, 3)
+
+
+def test_a_run_that_drew_no_fwhm_lines_gets_no_fwhm_layer_from_the_solve():
+    graph = a_graph()
+    results = built(graph)
+    results.stage_finished("assign_diameters", SimpleNamespace(graph=graph))
+
+    solved = results.stage_finished("solve", _solved(graph))
+
+    assert FWHM_PROFILES not in [spec.name for spec in solved.layers]
+
+
+def test_post_processing_drops_the_fwhm_lines_of_a_vessel_deleted_by_hand():
+    graph = _measured_with_a_stray()
+    results = built(graph)
+    results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph))
+    results.stage_finished("assign_diameters", SimpleNamespace(graph=graph))
+    edited = graph.copy()
+    edited.remove_edge(2, 3, key=0)
+
+    group = results.stage_finished("post_process", _post_processed_solution(edited))
+
+    assert len(spec_named(group, FWHM_PROFILES).data) == 3
+
+
 def test_assign_diameters_note_counts_diameter_sources():
     graph = a_graph(diameter_um=6.0, diameter_source="table", branch_order="B01")
     group = built(graph).stage_finished("assign_diameters", SimpleNamespace(graph=graph))
@@ -620,7 +964,7 @@ def test_the_model_stage_adds_no_layer_but_repaints_the_network():
         "build_haemodynamic_model", SimpleNamespace(graph=graph, results={})
     )
     assert group.layers == ()
-    assert group.recolour == ((VESSELS, "resistance"),)
+    assert group.recolour == ((VESSELS, "resistance_log10"),)
     assert "3 of 3" in group.note
 
 
@@ -635,7 +979,9 @@ def test_the_view_is_turned_to_3d_once_when_the_first_geometry_arrives():
 
 
 def test_masks_are_shown_as_translucent_volume_layers():
-    """Enabled masks arrive as Image volumes with the role colours, switched on."""
+    """Enabled masks arrive as Image volumes with the role colours. Their
+    spec shows them; the first view of the network hides them
+    (test_the_first_view_of_a_network_hides_the_volumes_round_it)."""
     from haemolynx.gui.results import MASK_COLOURS, MASK_LAYERS
 
     art = np.zeros((4, 4, 4), dtype=bool)
@@ -666,7 +1012,7 @@ def test_masks_are_shown_as_translucent_volume_layers():
     assert mask.options["rendering"] == "mip"
     assert mask.options["blending"] == "translucent"
     assert mask.options["mask_colour"] == MASK_COLOURS["large_arteriole_mask"]
-    assert mask.data.dtype == np.float32
+    assert mask.data.dtype == np.uint8, "one byte a voxel, not a float32 copy"
 
 
 def test_boundaries_show_the_small_masks_boundary_labelling_read():
@@ -731,19 +1077,21 @@ def test_vessel_mask_volume_layers_skip_missing_and_keep_role_colours():
     assert by_name[MASK_LAYERS["large_arteriole_mask"]].scale == (1.5, 1.0, 0.5)
 
 
-def test_mask_role_colours_are_dark_and_light_red_and_green():
-    """Large = dark, small = light; arterioles red, venules green."""
+def test_mask_role_colours_are_dark_and_light_red_and_blue():
+    """Large = dark, small = light; arterioles red, venules blue -- as signed
+    branch order colours the two sides, and not red beside green, the pair a
+    red-green colour-blind eye cannot tell apart."""
     from haemolynx.gui.results import MASK_COLOURS
 
     large_a = MASK_COLOURS["large_arteriole_mask"]
     small_a = MASK_COLOURS["small_arteriole_mask"]
     large_v = MASK_COLOURS["large_venule_mask"]
     small_v = MASK_COLOURS["small_venule_mask"]
-    # Red channel dominates for arterioles; green for venules.
+    # Red channel dominates for arterioles; blue for venules.
     assert large_a[0] > large_a[1] and large_a[0] > large_a[2]
     assert small_a[0] > small_a[1] and small_a[0] > small_a[2]
-    assert large_v[1] > large_v[0] and large_v[1] > large_v[2]
-    assert small_v[1] > small_v[0] and small_v[1] > small_v[2]
+    assert large_v[2] > large_v[0] and large_v[2] > large_v[1]
+    assert small_v[2] > small_v[0] and small_v[2] > small_v[1]
     # Light roles are brighter (higher RGB sum) than their dark counterparts.
     assert sum(small_a[:3]) > sum(large_a[:3])
     assert sum(small_v[:3]) > sum(large_v[:3])
@@ -815,6 +1163,14 @@ def test_edge_columns_includes_vascular_community_as_a_text_column():
     assert OPTIONAL_EDGE_COLUMNS["vascular_community"] == "export_results"
     assert TEXT_COLUMNS >= {"vascular_community"}
     assert "vascular_community" in edge_columns_for_settings()
+
+
+def test_a_surrounds_vessels_can_be_coloured_by_which_network_they_are():
+    from haemolynx.gui.results import OPTIONAL_EDGE_COLUMNS, TEXT_COLUMNS, edge_columns_for_settings
+
+    assert OPTIONAL_EDGE_COLUMNS["network_part"] == "build_network"
+    assert TEXT_COLUMNS >= {"network_part"}
+    assert "network_part" in edge_columns_for_settings()
 
 
 def test_edge_columns_excludes_flow_dir_axis_components_when_colouring_is_off():
@@ -1032,7 +1388,7 @@ def test_export_results_does_not_disturb_the_current_vessel_colouring():
         SimpleNamespace(node_list=list(graph.nodes),
                         pressure=np.array([1000.0, 900.0, 700.0, 500.0])),
     )
-    assert spec_named(solve_group, VESSELS).colour_by == "flow_abs"
+    assert spec_named(solve_group, VESSELS).colour_by == "flow_abs_log10"
 
     export_group = results.stage_finished("export_results", SimpleNamespace(graph=graph))
     assert spec_named(export_group, VESSELS).colour_by is None
@@ -1310,7 +1666,7 @@ def test_no_napari_import_appears_in_the_source():
 
 
 def test_topology_steps_are_not_drawn_unless_asked_for():
-    """Eleven extra rebuilds in the middle of the slowest stage, so: opt in."""
+    """Fifteen extra rebuilds in the middle of the slowest stage, so: opt in."""
     results = built()
     group = results.stage_finished("topology_step:prune_vascular_stubs", a_graph())
     assert group.layers == ()
@@ -1439,7 +1795,7 @@ def test_vessel_layers_always_include_flow_abs_log10_once_flows_exist():
         np.asarray(vessels.features["flow_abs_log10"], dtype=float),
         flow_abs_log10_value(1e-12),
     )
-    assert spec_named(group, VESSELS).colour_by == "flow_abs"
+    assert spec_named(group, VESSELS).colour_by == "flow_abs_log10"
 
 
 # --- the range a colour bar should span --------------------------------------
@@ -2302,7 +2658,7 @@ def test_merging_stage_groups_keeps_each_layers_final_state():
         StageLayers(stage="assign_boundaries", title="4. Boundaries",
                     layers=(spec(VESSELS, 7), spec(BOUNDARY_NODES, 2)),
                     recolour=((NODES, "degree"), (IMAGE, "x"))),
-        StageLayers(stage="solve", title="7. Haemodynamics", layers=(spec(IMAGE, 3),),
+        StageLayers(stage="solve", title="6. Haemodynamics", layers=(spec(IMAGE, 3),),
                     recolour=((VESSELS, "flow_abs"),), note="solved"),
     ]
 
@@ -2313,8 +2669,145 @@ def test_merging_stage_groups_keeps_each_layers_final_state():
     # IMAGE's recolour came before its last spec, which redraws it.
     assert dict(merged.recolour) == {NODES: "degree", VESSELS: "flow_abs"}
     assert merged.ndisplay == 3
-    assert (merged.stage, merged.title, merged.note) == ("solve", "7. Haemodynamics", "solved")
+    assert (merged.stage, merged.title, merged.note) == ("solve", "6. Haemodynamics", "solved")
     assert merge_stage_layers([]) is None
+
+
+def test_a_merged_replay_keeps_a_layer_hidden_that_one_spec_hid():
+    """Applied in turn, a hidden spec hides a layer and a later shown one keeps
+    what is on screen, so the nodes -- hidden when the network is built --
+    stay hidden. The merge kept only the last spec, shown, so Load run opened
+    every saved run with its point cloud of nodes over the vessels."""
+    from haemolynx.gui.results import merge_stage_layers
+
+    results = ResultLayers()
+    built_group = results.stage_finished("build_network", network(a_graph()))
+    solved = results.stage_finished(
+        "solve", SimpleNamespace(node_list=[0, 1, 2, 3], pressure=np.zeros(4))
+    )
+    assert spec_named(built_group, NODES).visible is False
+    assert spec_named(solved, NODES).visible is True
+
+    merged = merge_stage_layers([built_group, solved])
+    assert spec_named(merged, NODES).visible is False
+    assert spec_named(merged, VESSELS).visible is True
+    # Its data and features are the last spec's, as before.
+    assert spec_named(merged, NODES).features["pressure"].tolist() == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_the_first_view_of_a_network_hides_the_volumes_round_it():
+    """The segmented image and the vessel masks fill the image box; shown with
+    the network they hid every vessel tube (a saved Batch E run opened as dark red
+    and nothing else). The group that first draws the network -- the one
+    turning the view to 3D, in a run or a replay -- hides them; no other does."""
+    from haemolynx.gui.results import (
+        MASK_LAYERS,
+        VOLUMES_ROUND_THE_NETWORK,
+        hidden_on_first_view,
+        merge_stage_layers,
+    )
+
+    assert set(VOLUMES_ROUND_THE_NETWORK) == {IMAGE, *MASK_LAYERS.values()}
+    results = ResultLayers()
+    skeleton = results.stage_finished("skeletonise", SimpleNamespace(
+        image=np.zeros((4, 4, 4)), skeleton=np.zeros((4, 4, 4), dtype=bool),
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0),
+    ))
+    mask = np.zeros((4, 4, 4), dtype=bool)
+    first = results.stage_finished("build_network", network(a_graph(), large_arteriole_mask=mask))
+    again = results.stage_finished("build_network", network(a_graph(), large_arteriole_mask=mask))
+
+    assert hidden_on_first_view(skeleton) == ()
+    assert set(hidden_on_first_view(first)) >= {IMAGE, MASK_LAYERS["large_arteriole_mask"]}
+    assert hidden_on_first_view(again) == ()
+    # A replay of the run (Load run) is its first view too.
+    assert hidden_on_first_view(merge_stage_layers([skeleton, first])) == VOLUMES_ROUND_THE_NETWORK
+
+
+def test_haemodynamics_colours_by_log_resistance_and_the_solve_by_log_flow():
+    """Resistance goes as the fourth power of the width and flow spans orders
+    of magnitude: on a straight scale 96% of Stack A's flow and 99% of its
+    resistance sat in the bottom tenth, one colour. Their log10 is what the
+    stages colour by, and the straight columns stay to pick."""
+    from haemolynx.gui.results import RESISTANCE_LOG10
+
+    graph = a_graph(conductance=1e-18)
+    resistances = (1e12, 1e15, 1e18)
+    for (_u, _v, _k, data), resistance in zip(graph.edges(keys=True, data=True), resistances):
+        data["resistance"] = resistance
+        data["flow_abs"] = data["flow_signed"] = 1e3 / resistance
+    group = built(graph).stage_finished(
+        "solve", SimpleNamespace(node_list=list(graph.nodes), pressure=np.zeros(4))
+    )
+    vessels = spec_named(group, VESSELS)
+
+    assert DEFAULT_VESSEL_COLOUR["build_haemodynamic_model"] == RESISTANCE_LOG10
+    np.testing.assert_allclose(
+        sorted(set(np.asarray(vessels.features[RESISTANCE_LOG10]))), [12.0, 15.0, 18.0]
+    )
+    assert "resistance" in vessels.features
+    assert vessels.colour_by == "flow_abs_log10"
+    assert vessels.contrast_limits == pytest.approx((-15.0, -9.0))
+
+
+def test_a_solve_with_no_flows_colours_by_branch_order_as_before():
+    """No flows: log flow is declared but blank, so the solve colours by
+    branch order, as it did when it coloured by flow."""
+    group = built(a_graph(branch_order="B01")).stage_finished(
+        "solve", SimpleNamespace(node_list=[0, 1, 2, 3], pressure=np.zeros(4))
+    )
+    vessels = spec_named(group, VESSELS)
+    assert np.isnan(np.asarray(vessels.features["flow_abs_log10"], dtype=float)).all()
+    assert vessels.colour_by == "branch_order"
+
+
+def test_a_default_log_column_a_layer_lacks_falls_back_to_its_straight_one():
+    from haemolynx.gui.results import default_colour_column
+
+    assert default_colour_column("flow_abs_log10", {"flow_abs_log10": 1}) == "flow_abs_log10"
+    assert default_colour_column("resistance_log10", {"resistance": 1}) == "resistance"
+    assert default_colour_column("resistance_log10", {}) is None
+    assert default_colour_column("diameter_um", {}) is None
+    assert default_colour_column(None, {"flow_abs": 1}) is None
+
+
+def test_log_flow_colours_span_the_flowing_vessels_only():
+    """A vessel carrying no flow sits at log10 flow's floor (-20), orders of
+    magnitude under the least real flow; spanning it put every flowing vessel
+    at the top of the map. It takes the bottom colour all the same."""
+    from haemolynx.gui.results import colour_values_for_range, log10_flow_floor
+
+    assert log10_flow_floor() == -20.0
+    values = np.array([-20.0, -14.0, -12.0, np.nan])
+    np.testing.assert_allclose(colour_values_for_range("flow_abs_log10", values), [-14.0, -12.0])
+    np.testing.assert_allclose(colour_values_for_range("diameter_um", values), [-20.0, -14.0, -12.0])
+    # Nothing flowing at all: the floor is all there is to span.
+    np.testing.assert_allclose(colour_values_for_range("flow_abs_log10", [-20.0]), [-20.0])
+
+    graph = a_graph(conductance=1e-18)
+    for (_u, _v, _k, data), flow in zip(graph.edges(keys=True, data=True), (0.0, 1e-14, 1e-12)):
+        data["flow_abs"] = data["flow_signed"] = flow
+    group = built(graph).stage_finished(
+        "solve", SimpleNamespace(node_list=list(graph.nodes), pressure=np.zeros(4))
+    )
+    assert spec_named(group, VESSELS).contrast_limits == pytest.approx((-14.0, -12.0))
+
+
+def test_a_sweep_keeps_one_log_flow_range_over_its_whole_grid():
+    """Moving a sweep's slider must not re-stretch its colours: log10 flow
+    spans the least flow above none to the most, over every grid point."""
+    from haemolynx.gui.results import sweep_flow_colour_limits
+
+    sweep = SimpleNamespace(
+        flow_abs=np.array([[0.0, 1e-14, 1e-12], [np.nan, 1e-13, 1e-10]]),
+        global_flow_abs_limits=lambda: (0.0, 1e-10),
+    )
+    assert sweep_flow_colour_limits(sweep, "flow_abs") == (0.0, 1e-10)
+    assert sweep_flow_colour_limits(sweep, "flow_abs_log10") == pytest.approx((-14.0, -10.0))
+    assert sweep_flow_colour_limits(sweep, "diameter_um") is None
+    assert sweep_flow_colour_limits(
+        SimpleNamespace(flow_abs=np.zeros(3)), "flow_abs_log10"
+    ) is None
 
 
 def test_a_restored_stage_is_followed_without_building_its_layers(monkeypatch):
@@ -2349,6 +2842,26 @@ def test_a_restored_stage_is_followed_without_building_its_layers(monkeypatch):
     assert restored._graph is cut_graph
 
 
+def _post_processed_solution(graph, edited_vessels=1):
+    """What the Post processing stage hands on after solving an edited network
+    again: that solve, carrying what was brought in line."""
+    node_list = list(graph)
+    pressure = np.linspace(100.0, 0.0, len(node_list))
+    for node, value in zip(node_list, pressure):
+        graph.nodes[node]["pressure"] = float(value)
+    for u, v, _key, data in graph.edges(keys=True, data=True):
+        data["flow_signed"] = 1e-12
+        data["flow_abs"] = 1e-12
+    return SimpleNamespace(
+        graph=graph,
+        pressure=pressure,
+        node_list=node_list,
+        equivalent_resistance=None,
+        network_resistance=1.0e15,
+        post_processed={"edited_vessels": edited_vessels},
+    )
+
+
 def test_post_processing_draws_the_edited_network_even_when_it_has_more_vessels():
     """A later stage's larger graph is normally a stale copy and refused; the
     Post processing stage changes the network on purpose -- a vessel drawn by
@@ -2362,30 +2875,51 @@ def test_post_processing_draws_the_edited_network_even_when_it_has_more_vessels(
     edited = a_graph()
     edited.add_edge(0, 3, key=0, voxels=[[0.0, 0.0, 0.0], [30.0, 5.0, 0.0]], length=30.4)
 
-    group = results.stage_finished(
-        "post_process",
-        SimpleNamespace(graph=edited, results={"post_process": {"edited_vessels": 1}}),
-    )
+    group = results.stage_finished("post_process", _post_processed_solution(edited))
 
     assert results._graph is edited
     (vessels,) = [spec for spec in group.layers if spec.name == VESSELS]
     assert set(np.asarray(vessels.features["edge_index"])) == {0, 1, 2, 3}
     # And the later stages keep it: it is the canonical graph now.
-    results.stage_finished("build_haemodynamic_model", SimpleNamespace(graph=edited))
+    results.stage_finished("export_results", SimpleNamespace(graph=edited))
     assert results._graph is edited
 
 
+def test_post_processing_draws_the_edited_network_as_the_solve_does():
+    """The stage solves the edited network again, so it is drawn as a solve
+    is: vessels by flow, nodes by pressure, and the note says it re-solved."""
+    from haemolynx.gui.results import NODES, VESSELS
+
+    results = ResultLayers()
+    graph = a_graph()
+    results.stage_finished("build_network", network(graph))
+    results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph))
+
+    group = results.stage_finished("post_process", _post_processed_solution(graph, 2))
+
+    (vessels,) = [spec for spec in group.layers if spec.name == VESSELS]
+    assert vessels.colour_by == DEFAULT_VESSEL_COLOUR["solve"] == "flow_abs_log10"
+    (nodes,) = [spec for spec in group.layers if spec.name == NODES]
+    assert nodes.colour_by == "pressure"
+    assert list(nodes.features["pressure"]) == pytest.approx([100.0, 200.0 / 3, 100.0 / 3, 0.0])
+    assert group.stage == "post_process"
+    assert "2 edited vessel(s) in line" in group.note and "solved again" in group.note
+
+
 def test_an_unedited_post_processing_pass_draws_nothing_again():
-    """Diameters' layers already show the network; redrawing a whole-brain
+    """Haemodynamics' layers already show the network; redrawing a whole-brain
     vessels layer for a stage that did nothing would be wasted."""
     results = ResultLayers()
     graph = a_graph()
     results.stage_finished("build_network", network(graph))
     results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph))
 
-    group = results.stage_finished("post_process", SimpleNamespace(graph=graph, results={}))
+    group = results.stage_finished(
+        "post_process", SimpleNamespace(graph=graph, post_processed=None)
+    )
 
     assert group.layers == ()
+    assert group.note == "No edits."
     assert results._graph is graph
 
 
@@ -2432,3 +2966,121 @@ def test_export_results_draws_no_tissue_surface_when_none_was_measured():
         group = built(graph).stage_finished("export_results", output)
         assert TISSUE_SURFACE not in {spec.name for spec in group.layers}
         assert "Tissue" not in group.note
+
+
+def test_post_processing_draws_the_boundary_nodes_it_left_keeping_the_layers_toggle():
+    """Inlets and outlets set by hand on the Terminal nodes list are drawn
+    with the solve: the boundary-nodes layer as the stage left the lists.
+    Its spec is visible, so the viewer keeps whether the layer was shown."""
+    results = ResultLayers()
+    graph = a_graph()
+    results.stage_finished("build_network", network(graph))
+    results.stage_finished("assign_boundaries", SimpleNamespace(graph=graph, inlet_nodes=[0], outlet_nodes=[3]))
+    solution = _post_processed_solution(graph, 0)
+    solution.post_processed["boundary_nodes"] = {
+        "inlet_nodes": [0], "outlet_nodes": [3, 2], "arteriole_boundary_nodes": [],
+        "venule_boundary_nodes": [], "large_arteriole_boundary_nodes": [1],
+        "large_venule_boundary_nodes": [],
+    }
+
+    group = results.stage_finished("post_process", solution)
+
+    boundaries = spec_named(group, BOUNDARY_NODES)
+    assert list(boundaries.features["role"]) == ["inlet", "outlet", "outlet"]
+    assert list(boundaries.features["node_id"]) == [0, 3, 2]
+    assert boundaries.visible is True
+    assert np.allclose(boundaries.data, [[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [20.0, 0.0, 0.0]])
+    # Without the lists (an older stage output) no boundary layer is drawn again.
+    del solution.post_processed["boundary_nodes"]
+    group = results.stage_finished("post_process", solution)
+    assert BOUNDARY_NODES not in [spec.name for spec in group.layers]
+
+
+def test_a_node_whose_every_vessel_is_unsolved_shows_no_pressure():
+    """PLAN_dead_ends.md Phase 8: the solve leaves 0 Pa (or its junction's
+    pressure) on the nodes of vessels it did not solve; the viewer greys those
+    vessels and must not colour their nodes as a reading. The graph keeps the
+    value: transit time and a resumed run read it."""
+    import networkx as nx
+
+    from haemolynx.graph import FLOW_SOLVED
+    from haemolynx.gui.results import unsolved_node_pressures
+
+    G = nx.MultiGraph()
+    G.add_edge(0, 1, **{FLOW_SOLVED: True})
+    G.add_edge(1, 2, **{FLOW_SOLVED: False})
+    G.add_edge(3, 4, **{FLOW_SOLVED: False})
+    G.add_node(5)
+    G.add_edge(6, 7)  # a graph part never solved keeps its values
+
+    values = unsolved_node_pressures(G, [0, 1, 2, 3, 4, 5, 6], [9.0, 8.0, 8.0, 0.0, 0.0, 1.0, 2.0])
+
+    assert values[0] == 9.0 and values[1] == 8.0 and np.isnan(values[2])
+    assert np.isnan(values[3]) and np.isnan(values[4])
+    assert values[5] == 1.0 and values[6] == 2.0
+
+
+def test_the_signed_branch_order_column_is_each_vessels_own_generation():
+    """Colouring by generations from the bed reads each vessel in its own
+    tree (graph.branch_order.branch_order_generations): a shallow tree's
+    arteriole is -1, beside the deep tree's -2, on the vessels drawn, even
+    with one before them that cannot be drawn."""
+    from haemolynx.gui.results import BRANCH_ORDER_SIGNED, _add_branch_order_scales
+
+    G = nx.MultiGraph()
+    G.add_edge(90, 91, branch_order="Art1")  # no positions: not drawn
+    for n, p in {0: (0, 0, 0), 1: (0, 0, 10), 2: (0, 0, 20), 3: (0, 0, 30), 4: (0, 5, 30),
+                 10: (0, 20, 0), 11: (0, 20, 10), 12: (0, 20, 20)}.items():
+        G.add_node(n, pos=np.asarray(p, dtype=float))
+    for (u, v), label in {(0, 1): "Art1", (1, 2): "Art2", (2, 3): "B01", (2, 4): "B01",
+                          (10, 11): "Art1", (11, 12): "B01"}.items():
+        G.add_edge(u, v, branch_order=label)
+    _paths, identity = edge_polylines(G)
+    columns = {name: identity[name] for name in ("edge_index", "u", "v", "key")}
+    columns.update(edge_features(G, ["branch_order"]))
+
+    _add_branch_order_scales(columns, G)
+    signed = {(int(u), int(v)): s for u, v, s in zip(columns["u"], columns["v"], columns[BRANCH_ORDER_SIGNED])}
+    assert signed == {(0, 1): -2.0, (1, 2): -1.0, (2, 3): 0.0, (2, 4): 0.0, (10, 11): -1.0, (11, 12): 0.0}
+
+    # Without the graph, from the labels: both Art1 are the deeper tree's.
+    _add_branch_order_scales(columns)
+    labelled = dict(zip(columns["branch_order"], columns[BRANCH_ORDER_SIGNED]))
+    assert labelled["Art1"] == -2.0
+
+
+def test_the_export_note_names_only_what_was_written():
+    """It said "Wrote the VTK, statistics and plots." whatever was written --
+    and the panel starts with plots off."""
+    from haemolynx.gui.results import export_note
+
+    assert export_note(()) == "Wrote no files: VTK, statistics, plots and citations are all off."
+    assert export_note(("statistics",)) == "Wrote the statistics."
+    assert export_note(("VTK", "statistics", "citations")) == "Wrote the VTK, statistics and citations."
+
+    graph = a_graph()
+    group = built(graph).stage_finished(
+        "export_results", SimpleNamespace(graph=graph, exported=("statistics",))
+    )
+    assert group.note.startswith("Wrote the statistics.")
+    assert "plots" not in group.note
+
+
+def test_reset_lets_go_of_the_last_runs_skeleton():
+    """reset() kept the skeleton: a low-RAM run's stayed in use on disk into
+    the next run."""
+    import gc
+    import weakref
+
+    results = ResultLayers()
+    skeleton = np.zeros((4, 4, 4), dtype=bool)
+    gone = weakref.ref(skeleton)
+    volume = SimpleNamespace(
+        image=np.zeros((4, 4, 4)), skeleton=skeleton,
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0),
+    )
+    results.stage_restored("skeletonise", volume)
+    del volume, skeleton
+    results.reset()
+    gc.collect()
+    assert gone() is None

@@ -41,12 +41,51 @@ def test_default_schema_is_the_pipelines_settings():
         "input_path",
         "voxel_size_override_xyz",
         "inlet_p_bc",
-        "vtk_output_prefix",
+        "output_dir",
         "cut_network_at_large_vessel_volumes",
     ):
         assert name in schema, f"{name} missing from the pipeline schema"
     assert "cut_large_vessel_sample_densely" not in schema
+    assert "vtk_output_prefix" not in schema
     assert schema.title
+
+
+def test_a_config_from_before_the_output_folder_reads_its_prefix_as_the_folder():
+    """vtk_output_prefix named the VTK files' stem inside the run's folder;
+    output_dir is that folder."""
+    schema = default_schema()
+    assert schema.validate({})["output_dir"] == Path("outputs")
+    old = schema.validate({"vtk_output_prefix": "results/run_one/network"})
+    assert old["output_dir"] == Path("results/run_one")
+    assert "vtk_output_prefix" not in old
+    # A value of the new setting's own wins.
+    both = schema.validate({"vtk_output_prefix": "results/run_one/network", "output_dir": "mine"})
+    assert both["output_dir"] == Path("mine")
+    assert schema.validate({"vtk_output_prefix": None})["output_dir"] == Path("outputs")
+
+
+def test_resolve_settings_reads_the_retired_prefix_in_a_dict_or_an_override():
+    """The examples' entry points take an already-resolved dict and overrides:
+    an old name in either reaches the output folder, not the default."""
+    from haemolynx.pipeline import resolve_settings
+
+    schema = default_schema()
+    configured = {**schema.defaults(), "output_dir": Path("from_config")}
+    given = resolve_settings(
+        configured, schema=schema, config_path=None, overrides={"vtk_output_prefix": "given/run"}
+    )
+    assert given["output_dir"] == Path("given")
+    old = resolve_settings({**schema.defaults(), "vtk_output_prefix": "old/run"}, schema=schema, config_path=None)
+    assert old["output_dir"] == Path("old")
+
+
+def test_the_output_folder_is_on_the_input_tab_and_the_stages_read_it():
+    from haemolynx.gui.tabs import assign_to_stages
+    from haemolynx.pipeline.naming import run_output_dir
+
+    assert assign_to_stages(default_schema())["output_dir"] == "1. Input"
+    assert run_output_dir({"output_dir": "out"}) == Path("out")
+    assert run_output_dir({"output_dir": ""}) is None and run_output_dir({}) is None
 
 
 def test_default_schema_is_stable_between_calls():
@@ -84,7 +123,8 @@ def test_use_memmap_loading_defaults_off_and_lives_under_input_and_segmentation(
     assert setting.default is False
     assert setting.kind == "bool"
     assert setting.section == "Input and segmentation"
-    assert setting.requires == ()
+    # An image run's setting: a synthetic network has no image to memory-map.
+    assert setting.requires == ("network_source=segmented_image",)
 
 
 def test_memmap_directory_defaults_unset_and_requires_use_memmap_loading():
@@ -100,17 +140,18 @@ def test_memmap_directory_defaults_unset_and_requires_use_memmap_loading():
 
 def test_skeletonize_tiling_settings_default_off_and_chain_their_requires():
     """skeletonize_tile_large_components requires use_memmap_loading (the
-    residual-case fallback only exists once memmap loading is already on);
-    its own two children require it in turn, matching the same
-    master-toggle-plus-children pattern use_thick_vessel_skeletonisation's
-    own settings already use in this section."""
+    residual-case fallback only exists once memmap loading is already on)
+    and do_skeletonize (only a skeleton being made is tiled); its own two
+    children require it in turn, matching the same master-toggle-plus-children
+    pattern use_thick_vessel_skeletonisation's own settings already use in
+    this section."""
     schema = default_schema()
 
     toggle = schema["skeletonize_tile_large_components"]
     assert toggle.default is False
     assert toggle.kind == "bool"
     assert toggle.section == "Pipeline stages"
-    assert toggle.requires == ("use_memmap_loading",)
+    assert toggle.requires == ("use_memmap_loading", "do_skeletonize")
 
     max_voxels = schema["skeletonize_tile_max_voxels"]
     assert max_voxels.default == 200_000_000
@@ -159,11 +200,13 @@ def test_measurement_3d_to_cell_mask_is_declared_right_before_statistics():
     children = (
         "measurement_3d_to_cell_mask",
         "cell_mask_path",
+        "use_pixel_classifier_cell_segmentation",
+        "pixel_classifier_cell_path",
         "cell_mask_h5_dataset_name",
         "measurement_3d_vessel_mask_path",
         "measurement_3d_vessel_mask_h5_dataset_name",
-        "measurement_3d_reference_image_path",
-        "measurement_3d_reference_h5_dataset_name",
+        "use_pixel_classifier_3d_vessel_segmentation",
+        "pixel_classifier_3d_vessel_path",
     )
     assert names[end - len(children) : end] == children
 
@@ -216,21 +259,36 @@ def _non_default_probe_value(setting):
     return None
 
 
-def _first_unmet_prerequisite(setting) -> tuple[str, object]:
-    """One ``(setting_name, value)`` pair that makes *setting*'s first
-    prerequisite unmet -- ``all()`` over requires means unmeeting just one
-    is enough to make the whole setting ineffective."""
+def _value_meeting(prerequisite: str) -> tuple[str, object]:
+    """One ``(setting_name, value)`` pair under which *prerequisite* holds."""
+    schema = default_schema()
+    name, test, expected = parse_prerequisite(prerequisite)
+    if test in ("equals", "not_equals"):
+        choices = schema[name].choices or ()
+        return name, expected if test == "equals" else next(c for c in choices if c != expected)
+    if test == "off":
+        return name, None if schema[name].kind == "path" else False
+    return name, "_probe" if schema[name].kind == "path" else True
+
+
+def _first_unmet_prerequisite(setting) -> dict[str, object]:
+    """Values that make *setting*'s first prerequisite unmet -- ``all()``
+    over requires means unmeeting just one is enough to make the whole
+    setting ineffective. A ``!gate`` rule is unmet only while the gate is
+    *in effect*, so the gate's own prerequisites are met alongside it."""
     prerequisite = setting.requires[0]
     name, test, expected = parse_prerequisite(prerequisite)
     if test == "equals":
         choices = default_schema()[name].choices or ()
         other = next((c for c in choices if c != expected), expected)
-        return name, other
+        return {name: other}
     if test == "not_equals":
-        return name, expected
+        return {name: expected}
     if test == "off":
-        return name, True
-    return name, False
+        values = dict(_value_meeting(rule) for rule in default_schema()[name].requires)
+        values[name] = True
+        return values
+    return {name: None if default_schema()[name].kind == "path" else False}
 
 
 def test_every_requires_prerequisite_names_a_real_setting():
@@ -281,16 +339,12 @@ def test_every_gated_setting_is_ineffective_when_its_prerequisite_is_off():
         if probe is None:
             skipped.append(setting.name)
             continue
-        unmet_name, unmet_value = _first_unmet_prerequisite(setting)
-        resolved = {
-            **defaults,
-            setting.name: setting.coerce(probe),
-            unmet_name: unmet_value,
-        }
+        unmet = _first_unmet_prerequisite(setting)
+        resolved = {**defaults, **unmet, setting.name: setting.coerce(probe)}
         messages = schema.ineffective_settings(resolved)
         assert any(f"Setting '{setting.name}'" in message for message in messages), (
             f"{setting.name} requires {setting.requires!r}, but setting it to "
-            f"{probe!r} while {unmet_name}={unmet_value!r} did not get flagged "
+            f"{probe!r} while {unmet!r} did not get flagged "
             "as ineffective -- something may still read it while its own "
             "prerequisite is off."
         )
@@ -453,3 +507,191 @@ def test_a_bare_package_import_can_configure_a_run(tmp_path):
     assert result.returncode == 0, result.stderr
     assert int(result.stdout.strip().splitlines()[-1]) == len(default_schema())
     assert (tmp_path / "cfg.yaml").is_file()
+
+
+def test_a_setting_graph_building_reads_is_not_hidden_behind_skeletonising():
+    """Regression (PLAN_bridging.md F8): the mask-supported bridging settings
+    required do_skeletonize, so a run loading its saved skeleton hid them
+    -- and graph building, which reads them, still did. Every setting graph
+    building reads is checked, through its whole chain of prerequisites."""
+    from haemolynx.gui.form import prerequisite_chain
+    from haemolynx.pipeline import default_schema
+    from haemolynx.pipeline.stages import graph_build_arguments
+
+    schema = default_schema()
+    read: set = set()
+
+    class Recording(dict):
+        def __getitem__(self, name):
+            read.add(name)
+            return super().__getitem__(name)
+
+        def get(self, name, default=None):
+            read.add(name)
+            return super().get(name, default)
+
+    graph_build_arguments(Recording(schema.defaults()))
+
+    assert {"bridge_require_mask_support", "bridge_max_background_gap_um"} <= read
+    hidden = {
+        name for name in read
+        if name in schema and any(rule.lstrip("!").split("=")[0].split("!")[0] == "do_skeletonize"
+                                  for rule in prerequisite_chain(schema, name))
+    }
+    assert not hidden
+
+
+#: The toggles that skip a stage, reusing what it saved: a setting another
+#: stage reads must not hide behind one of them.
+_STAGE_TOGGLES = {"do_skeletonize": "skeletonise", "do_graph_building": "build_network"}
+
+#: Reads that only report a setting, deciding nothing: the empty-skeleton
+#: error names the skeleton clean-up that may have emptied it.
+_READ_ONLY_TO_REPORT = {
+    "build_network": {"skeleton_min_branch_length", "skeleton_min_component_percent"},
+}
+
+
+def _settings_each_stage_reads() -> dict[str, set[str]]:
+    """The settings each stage function of ``pipeline.stages`` reads, by
+    name: ``settings["x"]`` and ``settings.get("x")`` in its body and in
+    every function of the module it calls, and each
+    ``prefixed_arguments(settings, prefix, parameters_of(f))``'s names.
+    Names built at run time (``f"{role}_..."``) are not seen."""
+    import ast
+    import inspect
+
+    from haemolynx.parsers import parameters_of
+    from haemolynx.pipeline import stages
+
+    functions = {
+        node.name: node for node in ast.parse(inspect.getsource(stages)).body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    def direct(function):
+        reads, calls = set(), set()
+        for node in ast.walk(function):
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                    and node.value.id == "settings" and isinstance(node.slice, ast.Constant)
+                    and isinstance(node.slice.value, str)):
+                reads.add(node.slice.value)
+            if not isinstance(node, ast.Call):
+                continue
+            called = node.func
+            if (isinstance(called, ast.Attribute) and called.attr == "get"
+                    and isinstance(called.value, ast.Name) and called.value.id == "settings"
+                    and node.args and isinstance(node.args[0], ast.Constant)):
+                reads.add(node.args[0].value)
+            if isinstance(called, ast.Name):
+                calls.add(called.id)
+                if called.id == "prefixed_arguments" and len(node.args) == 3:
+                    prefix = node.args[1].value
+                    target = eval(ast.unparse(node.args[2].args[0]), vars(stages))
+                    reads.update(prefix + name for name in parameters_of(target))
+        return reads, calls
+
+    found = {name: direct(function) for name, function in functions.items()}
+
+    def closure(name, seen):
+        if name in seen or name not in found:
+            return set()
+        seen.add(name)
+        reads, calls = found[name]
+        return reads.union(*(closure(callee, seen) for callee in calls))
+
+    return {stage: closure(stage, set()) for stage in (
+        "segment", "skeletonise", "build_network", "assign_boundaries", "assign_diameters",
+        "build_haemodynamic_model", "solve", "post_process", "run_perturbations", "export_results",
+    )}
+
+
+def test_no_setting_a_stage_reads_hides_behind_another_stages_toggle():
+    """PLAN_bridging.md Phase 3: a setting a stage reads must be shown while
+    that stage runs. With do_skeletonize off the skeleton is loaded, but
+    graph building still splits the thick vessels (the region read back
+    beside the skeleton) and post processing bridges edited vessels into
+    them; with do_graph_building off the graph is loaded, but post
+    processing still judges an edited vessel's stubs and loops. The panel
+    reads every setting's whole chain of prerequisites (`form.
+    prerequisite_chain`), so a row needing either toggle hid while a stage
+    went on reading it."""
+    from haemolynx.gui.form import prerequisite_chain
+    from haemolynx.parsers import prerequisite_name
+    from haemolynx.pipeline import default_schema
+
+    schema = default_schema()
+    reads = _settings_each_stage_reads()
+    assert {"bridge_require_mask_support", "thick_vessel_fill_centreline_gaps"} <= reads["build_network"]
+    assert "skeleton_closing_radius" in reads["skeletonise"], "the prefixed reads are seen"
+
+    hidden = {
+        (stage, name, toggle)
+        for stage, names in reads.items()
+        for name in names - _READ_ONLY_TO_REPORT.get(stage, set())
+        if name in schema
+        for toggle in {prerequisite_name(rule) for rule in prerequisite_chain(schema, name)}
+        if _STAGE_TOGGLES.get(toggle, stage) != stage
+    }
+    assert not hidden
+
+
+def test_with_a_saved_skeleton_and_graph_the_thick_vessel_split_stays_in_effect():
+    """The rows the stages go on reading are in effect with both stages
+    skipped; the thin-arm join and the braiding check, read only while
+    skeletonising, are not."""
+    from haemolynx.pipeline import default_schema
+
+    schema = default_schema()
+    values = schema.defaults()
+    values.update(do_skeletonize=False, do_graph_building=False, use_thick_vessel_skeletonisation=True)
+
+    ineffective = " ".join(schema.ineffective_settings(values))
+    for name in ("use_thick_vessel_skeletonisation", "skeleton_thick_vessel_min_radius_um",
+                 "thick_vessel_fill_centreline_gaps", "thick_bridge_centreline_tolerance_um",
+                 "min_stub_length", "remove_short_loops_under_um"):
+        assert name not in ineffective
+    values.update(
+        skeleton_thick_vessel_max_bridge_radius_multiple=1.0,
+        detect_thick_vessel_braiding=not schema["detect_thick_vessel_braiding"].default,
+    )
+    ineffective = " ".join(schema.ineffective_settings(values))
+    assert "skeleton_thick_vessel_max_bridge_radius_multiple" in ineffective
+    assert "detect_thick_vessel_braiding" in ineffective
+
+
+def test_bridging_settings_are_in_effect_with_a_saved_skeleton():
+    from haemolynx.pipeline import default_schema
+
+    schema = default_schema()
+    values = schema.defaults()
+    values.update(do_skeletonize=False, bridge_max_background_gap_um=1.0, bridge_min_mask_fraction=0.5)
+
+    assert not [m for m in schema.ineffective_settings(values) if "bridge_" in m]
+    values["bridge_require_mask_support"] = False
+    assert any("bridge_max_background_gap_um" in m for m in schema.ineffective_settings(values))
+
+
+def test_the_graph_tab_rows_follow_the_readers_they_have():
+    """Regressions: the interior recovery read the recovery thresholds while
+    they were greyed under mask recovery off; the consistency thresholds
+    showed under the low-RAM option, which skips the checks they warn by;
+    and no Graph-tab row greyed for a synthetic network, which reads none."""
+    from haemolynx.gui.form import prerequisite_chain
+    from haemolynx.pipeline import default_schema
+    from haemolynx.pipeline.progress import STAGES
+
+    schema = default_schema()
+    values = {**schema.defaults(), "recover_uncovered_mask_vessels": False, "remove_interior_dead_ends": True,
+              "recovery_min_length_um": 50.0, "recovery_min_region_volume_um3": 500.0}
+    assert not [m for m in schema.ineffective_settings(values) if "recovery_min" in m]
+
+    values = {**schema.defaults(), "use_memmap_loading": True, "graph_missing_vessel_warn_below": 0.5}
+    assert any("graph_missing_vessel_warn_below" in m for m in schema.ineffective_settings(values))
+
+    (graph_tab,) = [stage for stage in STAGES if stage.call == "build_network"]
+    ungated = [
+        name for name in graph_tab.settings
+        if "network_source=segmented_image" not in prerequisite_chain(schema, name)
+    ]
+    assert ungated == []

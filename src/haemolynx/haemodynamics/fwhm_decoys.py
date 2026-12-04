@@ -13,7 +13,7 @@ speck scale. An FWHM width inside that range is one a speck could have
 produced; every measured edge is flagged ``fwhm_in_speck_width_range`` when
 there are enough decoy widths to set one. Nothing changes a diameter.
 
-On a real embryonic brain stack, accepting one sample, FWHM measured 28% of
+On a real brain stack, accepting one sample, FWHM measured 28% of
 decoys, at 2.1-4.3 um (5-95%) with a median fit R^2 of 0.93 -- better than
 on the vessels -- and 53% of the vessels it had measured read inside that
 range; several read 2-3 um on a speck inside a band several times wider.
@@ -23,10 +23,12 @@ decoys measured, at 2.3-3.7 um, with 20% of the 112 in that range.
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import networkx as nx
 import numpy as np
+
+from .poiseuille import edge_selection
 
 __all__ = [
     "DECOY_SAMPLE_SIZE",
@@ -83,11 +85,14 @@ def decoy_centrelines(
     *,
     rng: np.random.Generator,
     guide_attribute: str | None = "edt_diameter_um",
+    min_clearance_um: float | None = None,
 ) -> list[tuple[tuple, np.ndarray, float]]:
     """``(edge, decoy centreline, guide width)`` for each of *edges* that one
     fits beside: its own centreline moved sideways -- perpendicular to its
     overall direction, nearest distance first -- to where it stays clear of
-    every vessel voxel (see :data:`DECOY_MIN_CLEARANCE_UM`)."""
+    every vessel voxel (see :data:`DECOY_MIN_CLEARANCE_UM`), or of
+    *min_clearance_um* when that is given (a planted vessel needs room for
+    its whole profile, see :mod:`.fwhm_planted`)."""
     spacing = np.asarray(voxel_size_zyx, dtype=float)
     found = []
     for edge in edges:
@@ -100,7 +105,10 @@ def decoy_centrelines(
         direction /= norm
         guide = data.get(guide_attribute) if guide_attribute else None
         guide = float(guide) if guide is not None and np.isfinite(float(guide)) and float(guide) > 0 else 4.0
-        clearance = max(DECOY_MIN_CLEARANCE_UM, 0.75 * guide)
+        clearance = max(
+            DECOY_MIN_CLEARANCE_UM,
+            0.75 * guide if min_clearance_um is None else float(min_clearance_um),
+        )
         placed = None
         for distance in DECOY_DISTANCES_UM:
             for _attempt in range(_DIRECTIONS_PER_DISTANCE):
@@ -129,13 +137,16 @@ def decoy_probe_graph(
     rng: np.random.Generator,
     guide_attribute: str | None = "edt_diameter_um",
     copy_attributes=(),
+    seed_guess: bool = True,
 ) -> nx.MultiGraph | None:
     """A graph of one edge per decoy of *edges* (see :func:`decoy_centrelines`),
     ready to measure, or ``None`` when none fits beside its vessel.
 
-    Each decoy edge carries its guide width as *guide_attribute* and a copy of
-    its own edge's *copy_attributes*, so a measurement guided by any of those
-    reads it as it would the vessel.
+    Each decoy edge carries a copy of its own edge's *copy_attributes*, and
+    its guide width as *guide_attribute* where its vessel has one of its own
+    (and *seed_guess*), so a measurement guided by any of those reads it as
+    it would the vessel: FWHM's first guess at a vessel with no mask width
+    is the run's one global guess, and so is its decoy's.
     """
     decoys = decoy_centrelines(
         G, edges, vessel_mask, voxel_size_zyx, rng=rng, guide_attribute=guide_attribute
@@ -149,7 +160,7 @@ def decoy_probe_graph(
                  "length": float(np.sum(np.linalg.norm(np.diff(line, axis=0), axis=1)))}
         source = G.edges[edge]
         attrs.update({name: source[name] for name in copy_attributes if name in source})
-        if guide_attribute:
+        if guide_attribute and seed_guess and _positive(source.get(guide_attribute)):
             attrs[guide_attribute] = guide
         probe.add_edge(2 * index, 2 * index + 1, key=0, **attrs)
     return probe
@@ -196,6 +207,7 @@ def fwhm_decoy_check(
     sample_size: int = DECOY_SAMPLE_SIZE,
     seed: int = 0,
     guide_attribute: str | None = "edt_diameter_um",
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
 ) -> dict[str, Any]:
     """Measure decoys of up to *sample_size* FWHM-measured edges of *G* with
     *measure* (the run's own FWHM, on a graph) and report how often, and how
@@ -206,6 +218,10 @@ def fwhm_decoy_check(
     on every FWHM-measured edge. Returns the report; it has ``skipped`` and
     a ``reason`` when there is no mask to find vessel-free tissue with, or
     nothing FWHM measured.
+
+    With *edges* (``(u, v, key)``), decoys are made only beside those, and
+    ``measured_in_speck_width_range`` is their share; every measured edge is
+    still flagged, since the speck range is the image's.
     """
     report: dict[str, Any] = {}
     for _u, _v, data in G.edges(data=True):
@@ -222,10 +238,18 @@ def fwhm_decoy_check(
     if not measured:
         report.update(skipped=True, reason="FWHM measured no edge")
         return report
+    chosen = edge_selection(edges)
+    pool = [
+        (u, v, key) for u, v, key in measured
+        if chosen is None or (frozenset((u, v)), key) in chosen
+    ]
+    if not pool:
+        report.update(skipped=True, reason="FWHM measured none of the edges to sample")
+        return report
     rng = np.random.default_rng(seed)
-    order = rng.permutation(len(measured))[: max(1, int(sample_size))]
+    order = rng.permutation(len(pool))[: max(1, int(sample_size))]
     probe = decoy_probe_graph(
-        G, [measured[i] for i in order], vessel_mask, voxel_size_zyx,
+        G, [pool[i] for i in order], vessel_mask, voxel_size_zyx,
         rng=rng, guide_attribute=guide_attribute,
     )
     if probe is None:
@@ -233,6 +257,10 @@ def fwhm_decoy_check(
         return report
     measure(probe)
     report.update(speck_width_report(G, probe, measured))
+    if "measured_in_speck_width_range" in report and len(pool) < len(measured):
+        report["measured_in_speck_width_range"] = float(
+            np.mean([bool(G.edges[edge]["fwhm_in_speck_width_range"]) for edge in pool])
+        )
     G.graph["fwhm_decoy_check"] = dict(report)
     return report
 

@@ -4,7 +4,7 @@ A plasma label shows the column blood fills; an endothelial label (claudin-5,
 CD31, isolectin...) shows the wall round it. Across a vessel wide enough to
 resolve it, the endothelial channel is a bright ring round a dark lumen, and
 the ring's inner edge is the vessel's internal diameter -- wall to wall, what
-``diameter_basis="anatomical"`` means, so each edge measured this way carries
+``diameter_basis="endothelial"`` (once ``anatomical``) means, so each edge measured this way carries
 that basis for its own viscosity (see
 ``haemodynamics.poiseuille.edge_diameter_basis``).
 
@@ -15,7 +15,7 @@ dark elliptical lumen and a bright wall ring round it, both seen through the
 microscope's blur projected onto the plane. The internal diameter is the
 lumen's area-equivalent one.
 
-On synthetic rings with this repository's embryonic stack's blur (sigma 1.0
+On synthetic rings with Stack A's blur (sigma 1.0
 um across, 3.5 um along z) and wall (1.3 um), the internal diameter is within
 1% from 6 um up at any orientation and 3-6% at 4 um; a 3 um vessel lying in
 the image plane is not resolved.
@@ -40,11 +40,14 @@ across -- a vessel lying in the image plane -- the lumen is fitted round, its
 width set by the sharp axis. A lumen narrower than the blur hiding its edge
 is not resolved, and falls back.
 
-This is the run's alternative to FWHM (``use_endothelial_diameters``): the
+This is how a run measures an endothelial raw image
+(``measure_diameters_from_raw_image`` with ``raw_image_stain`` endothelial),
+where a plasma label would be measured by FWHM: the
 diameter chain becomes endothelium -> segmentation mask -> branch-order table.
 """
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Iterable, Literal
@@ -53,23 +56,31 @@ import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.optimize import least_squares
 
-from .automated import _aggregate_edge_diameter, _arc_length_parameterize
+from .fwhm_diameter import _aggregate_edge_diameter, _arc_length_parameterize
 from .edt_diameter import _centreline_tangents, edge_sample_targets
 from .sections import (
     averaged_section,
+    bootstrap_interval,
+    calibration_sites,
+    is_planar,
     projected_sigma,
     psf_from_section_blurs,
+    relative_half_width,
     ring_images,
     run_edge_tasks,
     section_axes,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "ENDOTHELIAL_MIN_RING_CONTRAST",
+    "RingCalibrationFits",
     "RingFit",
     "calibrate_from_rings",
     "fit_ring_section",
     "measure_edge_diameters_from_endothelium",
+    "ring_calibration_fits",
 ]
 
 #: The weakest wall a reading is accepted for: the fitted wall's brightness
@@ -99,11 +110,19 @@ MAX_READINGS_PER_EDGE = 5
 #: How far a section is averaged along the vessel (um).
 DEFAULT_AVERAGE_ALONG_VESSEL_UM = 4.0
 
-#: Rings the PSF is estimated from: vessels at least this wide by their guide.
+#: Rings the PSF is estimated from: vessels at least this wide by their guide,
+#: read at the same sites as the raw image's blur estimate (see
+#: :func:`~haemolynx.haemodynamics.sections.calibration_sites`), up to this
+#: many sections.
 PSF_CALIBRATION_MIN_GUIDE_UM = 6.0
-PSF_CALIBRATION_MAX_SECTIONS = 150
+PSF_CALIBRATION_MAX_SECTIONS = 5000
+#: The fewest vessels (edges) with a ring that passes the calibration is made from.
 PSF_CALIBRATION_MIN_FITS = 12
 PSF_CALIBRATION_MIN_AXIAL_FITS = 5
+#: The widest 95% interval (half its width, as a fraction of the estimate)
+#: the blur may have and still be used, as for the raw image's
+#: (:data:`~haemolynx.haemodynamics.raw_section.PSF_CALIBRATION_MAX_RELATIVE_INTERVAL`).
+PSF_CALIBRATION_MAX_RELATIVE_INTERVAL = 0.15
 _AXIAL_TILT = 0.5
 
 _PLANE_STEP_UM = 0.25
@@ -131,6 +150,13 @@ class RingFit:
     other_axis_z: float
     #: The lumen's centre in the section's own axes (a, b), um from the centreline.
     centre_ab_um: tuple[float, float] = (0.0, 0.0)
+    #: The fitted brightness of the background, and of the lumen and the wall
+    #: above it, before the blur: the model is ``background + lumen *
+    #: (unit lumen) + wall * (unit ring)``, each unit image seen through the
+    #: blur (:func:`~haemolynx.haemodynamics.sections.ring_images`).
+    background_level: float = float("nan")
+    lumen_level: float = float("nan")
+    wall_level: float = float("nan")
 
 
 def _ring_radius(smooth, valid, offsets, rr, step, guide_um):
@@ -193,6 +219,9 @@ def fit_ring_section(
         sigma_a, sigma_b = 0.5, 1.0
     else:
         sigma_a, sigma_b = projected_sigma(a, psf_sigma_zyx), projected_sigma(b, psf_sigma_zyx)
+        if is_planar(volume):
+            # A single plane's section is its line revolved: blurred alike both ways.
+            sigma_b = sigma_a
     blur = max(sigma_a, sigma_b)
     extent = max(6.0, 1.2 * float(guide_um) + 3.0 + 3.0 * blur)
     # Half the finer blur is as fine as the section needs sampling: the
@@ -323,6 +352,9 @@ def fit_ring_section(
         sigma_other_um=sigma_b,
         other_axis_z=abs(float(b[0])),
         centre_ab_um=(float(p[3]), float(p[4])),
+        background_level=float(p[0]),
+        lumen_level=float(p[1]),
+        wall_level=float(p[2]),
     ), "ok"
 
 
@@ -354,6 +386,66 @@ def _guide_diameter(data: dict, guide_attribute: str | None, fallback_um: float)
     return float(fallback_um)
 
 
+@dataclass(frozen=True)
+class RingCalibrationFits:
+    """The sections a calibration reads and each one's ring, fitted with its
+    wall free, and its blur too unless *psf_sigma_zyx* was given: all of
+    :func:`calibrate_from_rings`' fitting, which its contrast gate then only
+    picks among. Made once, it serves a calibration at any gate."""
+
+    #: The blur the rings were fitted with; ``None``: fitted free.
+    psf_sigma_zyx: tuple[float, float, float] | None
+    sections_tried: int
+    edges_tried: int
+    #: Each vessel's sections, ``(fit, reason)`` as :func:`fit_ring_section`
+    #: returns them, one tuple per vessel.
+    readings: tuple[tuple[tuple[RingFit | None, str], ...], ...]
+
+
+def ring_calibration_fits(
+    G: Any,
+    volume: np.ndarray,
+    voxel_size_zyx,
+    *,
+    psf_sigma_zyx=None,
+    guide_attribute: str | None = "edt_diameter_um",
+    average_um: float = DEFAULT_AVERAGE_ALONG_VESSEL_UM,
+    seed: int = 0,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    workers: int = 1,
+    memmap_directory=None,
+) -> RingCalibrationFits:
+    """The rings :func:`calibrate_from_rings` reads, fitted (see
+    :class:`RingCalibrationFits`); the arguments are its own."""
+    sites = calibration_sites(
+        G, guide_um=lambda data: _guide_diameter(data, guide_attribute, 0.0),
+        min_guide_um=PSF_CALIBRATION_MIN_GUIDE_UM, average_um=average_um,
+        max_sections=PSF_CALIBRATION_MAX_SECTIONS, seed=seed, edges=edges,
+    )
+    psf = None if psf_sigma_zyx is None else tuple(float(v) for v in psf_sigma_zyx)
+    payloads = [
+        {
+            "poly": np.asarray(G.edges[edge]["voxels"], dtype=float),
+            "targets": targets,
+            "guide": _guide_diameter(G.edges[edge], guide_attribute, 0.0),
+            "spacing": tuple(float(v) for v in voxel_size_zyx),
+            "psf": psf,
+            "average": float(average_um),
+        }
+        for edge, targets in sites
+    ]
+    readings = run_edge_tasks(
+        _calibration_rings, payloads, volume=volume, workers=workers,
+        memmap_directory=memmap_directory,
+    )
+    return RingCalibrationFits(
+        psf_sigma_zyx=psf,
+        sections_tried=int(sum(len(targets) for _edge, targets in sites)),
+        edges_tried=len(sites),
+        readings=tuple(tuple(edge_readings) for edge_readings in readings),
+    )
+
+
 def calibrate_from_rings(
     G: Any,
     volume: np.ndarray,
@@ -364,74 +456,144 @@ def calibrate_from_rings(
     average_um: float = DEFAULT_AVERAGE_ALONG_VESSEL_UM,
     min_contrast: float = ENDOTHELIAL_MIN_RING_CONTRAST,
     seed: int = 0,
+    edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    workers: int = 1,
+    memmap_directory=None,
+    fits: RingCalibrationFits | None = None,
 ) -> tuple[tuple[float, float, float] | None, float | None, dict[str, Any]]:
     """``(psf_sigma_zyx, wall_um, details)`` from the image's wide vessels'
-    rings; ``(None, None, details)`` when too few show them.
+    rings; ``(None, None, details)`` when too few show them, or they do not
+    agree on the blur.
 
-    The middle section of each of up to :data:`PSF_CALIBRATION_MAX_SECTIONS`
-    edges at least :data:`PSF_CALIBRATION_MIN_GUIDE_UM` wide is fitted with
-    its wall free, and its blur free too unless *psf_sigma_zyx* is given. A
-    robust fit over their blurs gives sigma_xy and sigma_z (see
+    Every edge at least :data:`PSF_CALIBRATION_MIN_GUIDE_UM` wide -- among
+    *edges* (``(u, v, key)``) when given -- is read at its middle and every
+    few microns out from it, as the raw image's blur estimate reads them
+    (:func:`~haemolynx.haemodynamics.raw_section.estimate_psf_sigma`; up to
+    :data:`PSF_CALIBRATION_MAX_SECTIONS` sections), each fitted with its wall
+    free, and its blur free too unless *psf_sigma_zyx* is given. A robust fit
+    over their blurs gives sigma_xy and sigma_z (see
     :func:`~haemolynx.haemodynamics.sections.psf_from_section_blurs`); their
     median wall is the wall every other section is fitted with. Across the
     y-x plane a thin wall's thickness and the blur trade against each other,
     so this pair is the image's, consistent with each other rather than each
     exact: the ring's middle -- what fixes a lumen -- is what they agree on.
+
+    ``details`` reports each value's 95% interval (``sigma_xy_interval_um``,
+    ``sigma_z_interval_um``, ``wall_interval_um``; a vessel's sections
+    resampled together, *seed* seeding the resampling); a blur interval wider
+    than :data:`PSF_CALIBRATION_MAX_RELATIVE_INTERVAL` either way gives
+    ``(None, None, details)``. *seed* otherwise only picks which vessels when
+    there are more sections than the cap. *workers* processes fit the
+    sections; the answer is the same however many.
+
+    *fits*, :func:`ring_calibration_fits` made beforehand with these same
+    arguments, stands in for fitting the sections again: the contrast gate
+    is all that is left (how the settings optimiser calibrates each of its
+    trials' gates on one set of fits).
     """
-    rng = np.random.default_rng(seed)
-    candidates = [
-        (u, v, key)
-        for u, v, key, data in G.edges(keys=True, data=True)
-        if data.get("voxels") and len(data["voxels"]) >= 2
-        and _guide_diameter(data, guide_attribute, 0.0) >= PSF_CALIBRATION_MIN_GUIDE_UM
-    ]
-    order = rng.permutation(len(candidates))[:PSF_CALIBRATION_MAX_SECTIONS]
-    fits: list[RingFit] = []
-    for index in order:
-        data = G.edges[candidates[index]]
-        poly = np.asarray(data["voxels"], dtype=float)
-        s, total_len = _arc_length_parameterize(poly)
-        if total_len <= 0:
-            continue
-        fit, _why = fit_ring_section(
-            volume, poly, s, total_len, 0.5 * total_len, voxel_size_zyx,
-            guide_um=_guide_diameter(data, guide_attribute, 0.0), psf_sigma_zyx=psf_sigma_zyx,
-            average_um=average_um,
+    psf_given = None if psf_sigma_zyx is None else tuple(float(v) for v in psf_sigma_zyx)
+    record = fits
+    if record is None:
+        record = ring_calibration_fits(
+            G, volume, voxel_size_zyx, psf_sigma_zyx=psf_given, guide_attribute=guide_attribute,
+            average_um=average_um, seed=seed, edges=edges, workers=workers,
+            memmap_directory=memmap_directory,
         )
-        if fit is None or _gate(fit, min_contrast=min_contrast, min_diameter_um=0.0) != "ok":
-            continue
-        if psf_sigma_zyx is None and not all(
-            _SIGMA_BOUNDS_UM[0] * 1.01 < v < _SIGMA_BOUNDS_UM[1] * 0.99
-            for v in (fit.sigma_across_um, fit.sigma_other_um)
-        ):
-            continue
-        if not _WALL_BOUNDS_UM[0] * 1.01 < fit.wall_um < _WALL_BOUNDS_UM[1] * 0.99:
-            continue
-        fits.append(fit)
+    elif record.psf_sigma_zyx != psf_given:
+        raise ValueError(
+            f"The rings were fitted with the blur {record.psf_sigma_zyx}, not {psf_given}."
+        )
+    fits: list[RingFit] = []
+    groups: list[int] = []
+    for group, edge_readings in enumerate(record.readings):
+        for fit, _why in edge_readings:
+            if fit is None or _gate(fit, min_contrast=min_contrast, min_diameter_um=0.0) != "ok":
+                continue
+            if psf_sigma_zyx is None and not all(
+                _SIGMA_BOUNDS_UM[0] * 1.01 < v < _SIGMA_BOUNDS_UM[1] * 0.99
+                for v in (fit.sigma_across_um, fit.sigma_other_um)
+            ):
+                continue
+            if not _WALL_BOUNDS_UM[0] * 1.01 < fit.wall_um < _WALL_BOUNDS_UM[1] * 0.99:
+                continue
+            fits.append(fit)
+            groups.append(group)
     axial = sum(1 for f in fits if f.other_axis_z >= _AXIAL_TILT)
     details: dict[str, Any] = {
-        "sections_tried": int(len(order)), "sections_fitted": len(fits), "axial_sections": axial,
+        "sections_tried": record.sections_tried,
+        "edges_tried": record.edges_tried,
+        "sections_fitted": len(fits),
+        "edges_fitted": len(set(groups)),
+        "axial_sections": axial,
     }
     needs_axial = psf_sigma_zyx is None
-    if len(fits) < PSF_CALIBRATION_MIN_FITS or (needs_axial and axial < PSF_CALIBRATION_MIN_AXIAL_FITS):
+    if details["edges_fitted"] < PSF_CALIBRATION_MIN_FITS or (
+        needs_axial and axial < PSF_CALIBRATION_MIN_AXIAL_FITS
+    ):
         details["reason"] = (
-            f"{len(fits)} wide-vessel rings showed their wall ({axial} tilted towards z); "
-            f"at least {PSF_CALIBRATION_MIN_FITS}"
-            + (f" ({PSF_CALIBRATION_MIN_AXIAL_FITS} tilted)" if needs_axial else "")
+            f"{len(fits)} rings of {details['edges_fitted']} wide vessels showed their wall "
+            f"({axial} tilted towards z); at least {PSF_CALIBRATION_MIN_FITS} vessels"
+            + (f" ({PSF_CALIBRATION_MIN_AXIAL_FITS} tilted rings)" if needs_axial else "")
             + " are needed"
         )
+        logger.warning("Endothelial rings not calibrated: %s.", details["reason"])
         return None, None, details
+    walls = np.array([f.wall_um for f in fits])
+    wall = float(np.median(walls))
+    details["wall_um"] = wall
     if psf_sigma_zyx is None:
-        sigma_xy, sigma_z = psf_from_section_blurs(
-            [f.sigma_across_um for f in fits],
-            [f.sigma_other_um for f in fits],
-            [f.other_axis_z for f in fits],
+        across = np.array([f.sigma_across_um for f in fits])
+        other = np.array([f.sigma_other_um for f in fits])
+        tilt = np.array([f.other_axis_z for f in fits])
+        sigma_xy, sigma_z = psf_from_section_blurs(across, other, tilt)
+        xy_interval, z_interval, wall_interval = bootstrap_interval(
+            lambda pick: (*psf_from_section_blurs(across[pick], other[pick], tilt[pick]),
+                          np.median(walls[pick])),
+            groups, seed=seed,
+        )
+        details.update(
+            sigma_xy_um=sigma_xy, sigma_z_um=sigma_z,
+            sigma_xy_interval_um=xy_interval, sigma_z_interval_um=z_interval,
         )
         psf_sigma_zyx = (sigma_z, sigma_xy, sigma_xy)
-        details.update(sigma_xy_um=sigma_xy, sigma_z_um=sigma_z)
-    wall = float(np.median([f.wall_um for f in fits]))
-    details["wall_um"] = wall
+        blur = (
+            f"sigma_xy {sigma_xy:.2f} um (95% {xy_interval[0]:.2f}-{xy_interval[1]:.2f}), "
+            f"sigma_z {sigma_z:.2f} um (95% {z_interval[0]:.2f}-{z_interval[1]:.2f}), "
+        )
+        widest = max(relative_half_width(xy_interval, sigma_xy), relative_half_width(z_interval, sigma_z))
+    else:
+        (wall_interval,) = bootstrap_interval(lambda pick: np.median(walls[pick]), groups, seed=seed)
+        blur, widest = "", 0.0
+    details["wall_interval_um"] = wall_interval
+    described = (
+        f"{blur}wall {wall:.2f} um (95% {wall_interval[0]:.2f}-{wall_interval[1]:.2f}) from "
+        f"{len(fits)} rings of {details['edges_fitted']} wide vessels ({details['sections_tried']} tried)"
+    )
+    if widest > PSF_CALIBRATION_MAX_RELATIVE_INTERVAL:
+        details["reason"] = (
+            f"the wide vessels' rings do not agree on the blur: {described}, an interval of "
+            f"+-{widest:.0%}, past +-{PSF_CALIBRATION_MAX_RELATIVE_INTERVAL:.0%}"
+        )
+        logger.warning("Endothelial rings not calibrated: %s.", details["reason"])
+        return None, None, details
+    logger.info("Endothelial rings: %s.", described)
     return tuple(float(v) for v in psf_sigma_zyx), wall, details
+
+
+def _calibration_rings(volume: np.ndarray, payload: dict) -> list[tuple[RingFit | None, str]]:
+    """One edge's calibration sections, each fitted with its wall free (and
+    its blur, unless the payload fixes it). Self-contained, so it runs the
+    same in a worker process (see
+    :func:`~haemolynx.haemodynamics.sections.run_edge_tasks`)."""
+    poly = payload["poly"]
+    s, total_len = _arc_length_parameterize(poly)
+    return [
+        fit_ring_section(
+            volume, poly, s, total_len, float(at), payload["spacing"], guide_um=payload["guide"],
+            psf_sigma_zyx=payload["psf"], average_um=payload["average"],
+        )
+        for at in payload["targets"]
+    ]
 
 
 _EDGE_ATTRIBUTES = (
@@ -492,10 +654,12 @@ def measure_edge_diameters_from_endothelium(
     wall_um: float | None = None,
     workers: int = 1,
     memmap_directory=None,
+    calibration_edges: Iterable[tuple[Any, Any, Any]] | None = None,
+    calibration: tuple[Any, Any, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Measure *edges* (default every edge) from their endothelial rings.
 
-    *workers* processes share the edges (see
+    *workers* processes share the edges, and the calibration's sections (see
     :func:`~haemolynx.haemodynamics.sections.run_edge_tasks`); the results
     are the same however many there are.
 
@@ -505,8 +669,12 @@ def measure_edge_diameters_from_endothelium(
     (``"measured"`` or ``"failed:<commonest reason>"``) on each edge it
     reads, and the PSF and wall in ``G.graph["endothelial_psf_sigma_zyx"]``
     and ``G.graph["endothelial_wall_um"]``. Either left ``None`` is estimated
-    from the wide vessels' rings (:func:`calibrate_from_rings`); when that
-    cannot, nothing is measured and the summary says why.
+    from the wide vessels' rings (:func:`calibrate_from_rings`, among
+    *calibration_edges* when given); when that cannot, nothing is measured
+    and the summary says why. *calibration*, what :func:`calibrate_from_rings`
+    returned for this image and these settings, stands in for calibrating
+    again: the settings optimiser measures many samples, and vessels drawn
+    into a copy of the image, on the image's own one.
 
     A reading is kept when its ring's contrast is at least
     *min_ring_contrast*, its centre lies within FWHM's centring limit of the
@@ -522,10 +690,11 @@ def measure_edge_diameters_from_endothelium(
     psf_source = "set" if psf_sigma_zyx is not None else "estimated"
     wall_source = "set" if wall_um is not None else "estimated"
     if psf_sigma_zyx is None or wall_um is None:
-        psf_found, wall_found, calibration = calibrate_from_rings(
+        psf_found, wall_found, calibration = calibration or calibrate_from_rings(
             G, endothelial_volume, spacing, psf_sigma_zyx=psf_sigma_zyx,
             guide_attribute=guide_attribute, average_um=average_along_vessel_um,
-            min_contrast=min_ring_contrast,
+            min_contrast=min_ring_contrast, edges=calibration_edges, workers=int(workers),
+            memmap_directory=memmap_directory,
         )
         summary["calibration"] = calibration
         if psf_found is None:

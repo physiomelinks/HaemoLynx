@@ -620,6 +620,9 @@ def test_large_auto_greys_inlet_and_outlet_role_tabs(panel):
     rows = rows_of(widget)
     tabs = bc.state.tabs
 
+    # A venule mask too: an arteriole mask alone is one global mask, which
+    # chooses no inlets or outlets.
+    rows["large_venule_mask_path"].value = "large_venule_mask.tif"
     rows["automated_vessel_assignment"].value = True
     rows["use_large_vessel_masks"].value = True
     rows["use_small_vessel_masks_for_boundary_assignment"].value = False
@@ -646,9 +649,9 @@ def test_small_auto_greys_arteriole_and_venule_role_tabs(panel):
     enabled = _role_tab_enabled(bc)
     assert enabled["arteriole_boundary"] is False
     assert enabled["venule_boundary"] is False
-    # Automated (large) also greys inlet/outlet when the root toggle is on.
-    assert enabled["inlet"] is False
-    assert enabled["outlet"] is False
+    # Only the large masks choose inlets and outlets, and they are off.
+    assert enabled["inlet"] is True
+    assert enabled["outlet"] is True
     assert tabs.isTabVisible(2) is True
     assert tabs.isTabVisible(3) is True
     assert tabs.count() == len(ROLES)
@@ -685,11 +688,42 @@ def test_large_vessel_network_mode_toggles_the_new_role_tabs(panel):
     assert enabled["large_vessel_inlet"] is False
     assert enabled["large_vessel_outlet"] is False
 
+    rows["automated_vessel_assignment"].value = True
+    rows["use_large_vessel_masks"].value = True
+    rows["large_venule_mask_path"].value = "large_venule_mask.tif"
+    rows["cut_network_at_large_vessel_volumes"].value = False
     rows["assign_large_vessel_branch_orders"].value = True
 
     enabled = _role_tab_enabled(bc)
     assert enabled["large_vessel_inlet"] is True
     assert enabled["large_vessel_outlet"] is True
+
+
+def test_unticking_the_large_masks_hands_the_inlets_back_to_their_tabs(panel):
+    """Regression: unticking "Use large vessel masks" hid every large-vessel
+    row but kept their values, so the Inlet and Outlet tabs stayed greyed
+    (the masks no longer loaded "chose" them) and the large-vessel tabs
+    stayed open."""
+    widget, viewer, bc = panel
+    rows = rows_of(widget)
+    rows["automated_vessel_assignment"].value = True
+    rows["use_large_vessel_masks"].value = True
+    rows["large_venule_mask_path"].value = "large_venule_mask.tif"
+    rows["inlets_outlets_from_vessel_masks"].value = True
+    rows["cut_network_at_large_vessel_volumes"].value = False
+    rows["assign_large_vessel_branch_orders"].value = True
+    enabled = _role_tab_enabled(bc)
+    assert not enabled["inlet"] and not enabled["outlet"]
+    assert enabled["large_vessel_inlet"] and enabled["large_vessel_outlet"]
+    assert not rows["inlets_outlets_from_vessel_masks"].native.isHidden()
+
+    rows["use_large_vessel_masks"].value = False
+
+    enabled = _role_tab_enabled(bc)
+    assert enabled["inlet"] and enabled["outlet"]
+    assert not enabled["large_vessel_inlet"] and not enabled["large_vessel_outlet"]
+    # The switch reads the large masks, so it goes with them.
+    assert rows["inlets_outlets_from_vessel_masks"].native.isHidden()
 
 
 def test_choosing_a_sub_tab_chooses_the_role(panel):
@@ -889,7 +923,8 @@ def test_a_method_only_shows_the_controls_it_can_use(panel):
     rows_of(widget)["venule_boundary_selection_method"].value = "edge_percent"
 
     assert bc.state.actions["inlet"] == {"pick", "move", "assign"}
-    assert bc.state.actions["outlet"] == {"draw", "depth", "move", "assign", "clear"}
+    # A volume role inserts a box rather than drawing one.
+    assert bc.state.actions["outlet"] == {"insert_box", "box_choice", "box_size", "box_colour", "box_step", "box_move", "box_scan", "box_nodes", "use_node", "remove_box"}
     assert bc.state.actions["venule_boundary"] == set(), "nothing to point at"
 
 
@@ -1509,3 +1544,647 @@ def test_a_box_drawn_in_3d_can_be_trimmed_with_the_depth_slider(panel):
     (lo, hi), = widget._haemolynx_values()["outlet_node_volumes"]
     assert hi[0] - lo[0] == pytest.approx(20.0)
     assert lo[1:] == pytest.approx([20.0, 30.0]), "across the screen it stays put"
+
+
+# --- node IDs, picked by clicking the graph -----------------------------------
+
+
+#: A Y on the z = 20 um plane: terminal 0, junction 1, terminals 2 and 3.
+Y_NODES = {0: (20.0, 40.0, 100.0), 1: (20.0, 80.0, 100.0),
+           2: (20.0, 120.0, 60.0), 3: (20.0, 120.0, 140.0)}
+
+
+def with_graph(viewer, bc):
+    """The nodes and vessels layers a '3. Graph' run leaves, from the real converter."""
+    import networkx as nx
+    from types import SimpleNamespace
+
+    from haemolynx.gui._widget import _apply_layers
+    from haemolynx.gui.results import ResultLayers
+
+    graph = nx.MultiGraph()
+    for node, pos in Y_NODES.items():
+        graph.add_node(node, pos=np.asarray(pos))
+    for u, v in ((0, 1), (1, 2), (1, 3)):
+        graph.add_edge(u, v, key=0, length=1.0, voxels=[list(Y_NODES[u]), list(Y_NODES[v])])
+    results = ResultLayers()
+    _apply_layers(viewer, results.stage_finished("build_network", SimpleNamespace(
+        graph=graph,
+        volume=SimpleNamespace(image=None, skeleton=None, voxel_size_xyz=(1.0, 1.0, 1.0),
+                               voxel_size_zyx=(1.0, 1.0, 1.0)),
+        large_arteriole_mask=None, large_venule_mask=None,
+        small_arteriole_mask=None, small_venule_mask=None,
+    )))
+    # The real converter, not a stand-in: what the tab reads off it is `graph`.
+    bc.state.results = results
+    viewer.dims.ndisplay = 2
+    viewer.dims.set_point(0, 20.0)
+    return graph
+
+
+def click(viewer, position, *, drag_to_pixel=None):
+    """A left press and release through napari's own viewer dispatch."""
+    from napari.utils._test_utils import read_only_mouse_event
+    from napari.utils.interactions import (
+        mouse_move_callbacks, mouse_press_callbacks, mouse_release_callbacks,
+    )
+
+    common = {"button": 1, "dims_displayed": [1, 2]}
+    mouse_press_callbacks(viewer, read_only_mouse_event(
+        type="mouse_press", position=tuple(position), pos=np.array([100.0, 100.0]),
+        **common))
+    if drag_to_pixel is not None:
+        mouse_move_callbacks(viewer, read_only_mouse_event(
+            type="mouse_move", is_dragging=True, position=tuple(position),
+            pos=np.asarray(drag_to_pixel, dtype=float), **common))
+    mouse_release_callbacks(viewer, read_only_mouse_event(
+        type="mouse_release", position=tuple(position),
+        pos=np.asarray(drag_to_pixel if drag_to_pixel is not None else (100.0, 100.0)),
+        **common))
+
+
+def by_node_ids(widget, role="inlet"):
+    from haemolynx.gui.boundary_picking import method_setting
+
+    rows_of(widget)[method_setting(role)].value = "node_ids"
+
+
+def test_choosing_node_ids_offers_its_own_row_and_buttons(panel):
+    widget, viewer, bc = panel
+    by_node_ids(widget, "venule_boundary")
+
+    # The box tools are the volume method's alone.
+    assert bc.state.actions["venule_boundary"] == {"pick_nodes", "clear_nodes"}
+    assert rows_of(widget)["venule_boundary_node_ids"] in list(bc.holders["venule_boundary"])
+    assert bc.actions["venule_boundary"].pick_nodes in list(bc.holders["venule_boundary"])
+
+
+def test_picking_nodes_before_a_graph_exists_says_why(panel):
+    widget, viewer, bc = panel
+    by_node_ids(widget)
+
+    bc.pick_nodes()
+
+    assert "run at least '3. Graph'" in widget._haemolynx_report()
+    assert bc.state.node_pick is None
+
+
+def test_a_click_on_a_node_lists_it_and_marks_it(panel):
+    from haemolynx.gui.boundary_picking import BC_NODE_IDS
+    from haemolynx.gui.results import NODES
+
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+
+    bc.pick_nodes()
+    assert bc.state.node_pick == "inlet"
+    assert bc.actions["inlet"].pick_nodes.text == "Stop picking nodes"
+    assert viewer.layers[NODES].visible, "the nodes have to be seen to be clicked"
+    assert viewer.layers.selection.active is viewer.layers[NODES], (
+        "active, so the status bar names the node under the cursor"
+    )
+
+    click(viewer, Y_NODES[2])
+
+    assert widget._haemolynx_values()["inlet_node_ids"] == [2]
+    assert "Added node 2 to inlet" in widget._haemolynx_report()
+    marked = viewer.layers[BC_NODE_IDS]
+    assert np.allclose(marked.data, [Y_NODES[2]])
+    assert list(marked.features["role"]) == ["inlet"]
+
+
+def test_clicking_a_listed_node_again_takes_it_off(panel):
+    from haemolynx.gui.boundary_picking import BC_NODE_IDS
+
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+    bc.pick_nodes()
+
+    click(viewer, Y_NODES[0])
+    click(viewer, Y_NODES[3])
+    click(viewer, Y_NODES[0])
+
+    assert widget._haemolynx_values()["inlet_node_ids"] == [3]
+    click(viewer, Y_NODES[3])
+    assert widget._haemolynx_values()["inlet_node_ids"] == []
+    assert BC_NODE_IDS not in viewer.layers, "nothing listed, nothing marked"
+
+
+def test_a_junction_can_be_clicked_for_a_vessel_boundary(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget, "arteriole_boundary")
+    bc.role.value = "arteriole_boundary"
+
+    bc.pick_nodes()
+    click(viewer, Y_NODES[1])
+
+    assert widget._haemolynx_values()["arteriole_boundary_node_ids"] == [1]
+
+
+def test_a_drag_turns_the_view_and_picks_nothing(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+    bc.pick_nodes()
+
+    click(viewer, Y_NODES[2], drag_to_pixel=(160.0, 100.0))
+
+    assert widget._haemolynx_values()["inlet_node_ids"] == []
+
+
+def test_a_click_on_empty_space_says_so(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+    bc.pick_nodes()
+
+    click(viewer, (20.0, 200.0, 10.0))
+
+    assert widget._haemolynx_values()["inlet_node_ids"] == []
+    assert "No node under that click" in widget._haemolynx_report()
+
+
+def test_pressing_the_button_again_gives_clicks_back_to_the_camera(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+
+    bc.pick_nodes()
+    assert bc.pick_node_click in viewer.mouse_drag_callbacks
+    bc.pick_nodes()
+
+    assert bc.state.node_pick is None
+    assert bc.pick_node_click not in viewer.mouse_drag_callbacks
+    assert bc.actions["inlet"].pick_nodes.text == "Pick nodes in the viewer"
+    click(viewer, Y_NODES[2])
+    assert widget._haemolynx_values()["inlet_node_ids"] == []
+
+
+def test_moving_the_method_off_node_ids_stops_picking(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+    bc.pick_nodes()
+
+    rows_of(widget)["inlet_node_selection_method"].value = "coordinates"
+
+    assert bc.state.node_pick is None
+    assert bc.pick_node_click not in viewer.mouse_drag_callbacks
+
+
+def test_clicks_follow_the_role_page_being_looked_at(panel):
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget, "inlet")
+    by_node_ids(widget, "outlet")
+    bc.pick_nodes()
+
+    bc.role.value = "outlet"
+    click(viewer, Y_NODES[3])
+
+    values = widget._haemolynx_values()
+    assert values["outlet_node_ids"] == [3]
+    assert values["inlet_node_ids"] == []
+    assert bc.actions["outlet"].pick_nodes.text == "Stop picking nodes"
+    assert bc.actions["inlet"].pick_nodes.text == "Pick nodes in the viewer"
+
+    rows_of(widget)["venule_boundary_selection_method"].value = "edge_percent"
+    bc.role.value = "venule_boundary"
+    assert bc.state.node_pick is None, "a page that does not pick nodes takes none"
+
+
+def test_clearing_a_roles_node_ids(panel):
+    widget, viewer, bc = panel
+    by_node_ids(widget)
+    rows_of(widget)["inlet_node_ids"].value = [0, 2]
+
+    bc.clear_nodes()
+
+    assert widget._haemolynx_values()["inlet_node_ids"] == []
+
+
+def test_typed_node_ids_are_marked_when_shown(panel):
+    """Picking is one way in; the row is the other, and the layer follows it."""
+    from haemolynx.gui.boundary_picking import BC_NODE_IDS
+
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget, "outlet")
+    rows_of(widget)["outlet_node_ids"].value = [3, 42]
+
+    bc.show()
+
+    assert np.allclose(viewer.layers[BC_NODE_IDS].data, [Y_NODES[3]])
+    report = widget._haemolynx_report()
+    assert "Not in the current graph: outlet [42]" in report
+
+
+def test_node_ids_the_method_will_not_read_are_called_out(panel):
+    widget, viewer, bc = panel
+    rows_of(widget)["outlet_node_selection_method"].value = "edge_percent"
+    rows_of(widget)["outlet_node_ids"].value = [3]
+
+    bc.show()
+
+    assert "1 outlet node ID(s) but outlet_node_selection_method is 'edge_percent'" in (
+        widget._haemolynx_report()
+    )
+
+
+def test_a_near_miss_in_3d_takes_the_node_it_was_aimed_at(panel):
+    """A dot a few microns across is a few pixels in a whole-volume 3D view;
+    a click 5 um off it at zoom 1 (8 px of slack) still takes it, and one
+    40 um away takes nothing."""
+    from napari.utils._test_utils import read_only_mouse_event
+    from napari.utils.interactions import mouse_press_callbacks, mouse_release_callbacks
+
+    widget, viewer, bc = panel
+    with_graph(viewer, bc)
+    by_node_ids(widget)
+    viewer.dims.ndisplay = 3
+    viewer.scene.camera.zoom = 1.0
+    bc.pick_nodes()
+
+    def click_3d(position):
+        common = {"button": 1, "dims_displayed": [0, 1, 2],
+                  "view_direction": [1.0, 0.0, 0.0], "pos": np.array([5.0, 5.0])}
+        mouse_press_callbacks(viewer, read_only_mouse_event(
+            type="mouse_press", position=tuple(position), **common))
+        mouse_release_callbacks(viewer, read_only_mouse_event(
+            type="mouse_release", position=tuple(position), **common))
+
+    z, y, x = Y_NODES[2]
+    click_3d((0.0, y + 5.0, x))
+    assert widget._haemolynx_values()["inlet_node_ids"] == [2]
+
+    click_3d((0.0, y + 40.0, x))
+    assert widget._haemolynx_values()["inlet_node_ids"] == [2]
+    assert "No node under that click" in widget._haemolynx_report()
+
+
+# --- the volume method: insert a box, move it, choose a node in it ------------
+
+
+def _box_panel(panel, method="volume"):
+    """The panel with a small graph, automation off and the inlet on *method*.
+
+    Open end 1 sits at (20, 50, 60); junction 2 just beside it; 3 far away.
+    """
+    import networkx as nx
+    from types import SimpleNamespace
+
+    widget, viewer, bc = panel
+    no_bands(widget)
+    rows_of(widget)["automated_vessel_assignment"].value = False
+    rows_of(widget)["inlet_node_selection_method"].value = method
+    graph = nx.MultiGraph()
+    for node, pos in {1: (20, 50, 60), 2: (22, 52, 62), 3: (40, 150, 150),
+                      4: (19, 47, 58)}.items():
+        graph.add_node(node, pos=np.asarray(pos, dtype=float))
+    graph.add_edges_from([(1, 2), (2, 3), (2, 4), (4, 3)])
+    bc.state.results = SimpleNamespace(graph=graph)
+    bc.role.value = "inlet"
+    viewer.dims.ndisplay = 2
+    viewer.dims.set_point(0, 20.0)
+    viewer.scene.camera.center = (20.0, 50.0, 60.0)
+    return widget, viewer, bc
+
+
+def _table_ids(bc, role="inlet"):
+    table = bc.actions[role].box_nodes.table
+    return [table.item(r, 0).text() for r in range(table.rowCount())]
+
+
+def test_insert_a_box_puts_a_10um_box_in_the_middle_of_the_view(panel):
+    from haemolynx.gui.boundary_picking import BC_BOX_NODES
+
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[15.0, 45.0, 55.0], [25.0, 55.0, 65.0]]
+    ]
+    assert _table_ids(bc) == [], "nothing is scanned until Scan is pressed"
+    bc.actions["inlet"].box_scan.changed()
+    # Every node in the box is listed, the open end first.
+    assert _table_ids(bc) == ["1", "2", "4"]
+    assert bc.actions["inlet"].box_nodes.table.item(0, 2).text() == "open end"
+    drawn = viewer.layers[BC_BOX_NODES]
+    assert len(drawn.data) == 3
+    assert drawn.size[0] > drawn.size[1], "the open end is drawn larger"
+    # The region and its box are drawn like any other volume.
+    assert regions_name("inlet") in viewer.layers and boxes_name("inlet") in viewer.layers
+
+
+def test_box_size_and_arrows_edit_the_box(panel):
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    action = bc.actions["inlet"]
+
+    action.box_size[2].value = 30.0          # x
+    bc.flush_boxes()                          # what the settle timer does
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[15.0, 45.0, 45.0], [25.0, 55.0, 75.0]]
+    ]
+    action.box_step.value = 100.0
+    action.box_move["right"].changed()
+    bc.flush_boxes()
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[15.0, 45.0, 145.0], [25.0, 55.0, 175.0]]
+    ]
+    bc.scan_box()
+    assert _table_ids(bc) == [], "moved off the vessel end"
+    action.box_move["left"].changed()
+    action.box_move["forward"].changed()      # through the slices: z
+    bc.flush_boxes()
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[115.0, 45.0, 45.0], [125.0, 55.0, 75.0]]
+    ]
+
+
+def test_choosing_a_node_from_the_box_makes_it_the_inlet(panel):
+    from haemolynx.gui.boundary_picking import BC_NODE_IDS
+
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.scan_box()
+    bc.actions["inlet"].box_nodes.table.selectRow(0)
+    bc.actions["inlet"].use_node.changed()
+
+    assert rows_of(widget)["inlet_node_ids"].value == [1]
+    assert rows_of(widget)["inlet_node_selection_method"].value == "node_ids"
+    assert BC_NODE_IDS in viewer.layers
+    # The box tools are the volume method's alone, so they go with it.
+    assert "insert_box" not in bc.state.actions["inlet"]
+    assert "now one of inlet's nodes" in widget._haemolynx_report()
+    # Under node_ids the box is how the node was found, not a pick left unread.
+    bc.show()
+    assert "Not used" not in widget._haemolynx_report()
+
+
+def test_use_node_without_a_selection_says_so(panel):
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.use_node()
+    assert rows_of(widget)["inlet_node_ids"].value == []
+    assert rows_of(widget)["inlet_node_selection_method"].value == "volume"
+
+
+def test_several_boxes_and_remove(panel):
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    viewer.scene.camera.center = (20.0, 150.0, 150.0)
+    bc.insert_box()
+    action = bc.actions["inlet"]
+    assert list(action.box_choice.choices) == ["Box 1", "Box 2"]
+    assert action.box_choice.value == "Box 2"
+    bc.scan_box()
+    assert _table_ids(bc) == []                      # nothing near (150, 150)
+
+    action.box_choice.value = "Box 1"
+    bc.scan_box()
+    assert _table_ids(bc) == ["1", "2", "4"]
+    action.remove_box.changed()
+    assert len(rows_of(widget)["inlet_node_volumes"].value) == 1
+    assert rows_of(widget)["inlet_node_volumes"].value[0][0][1] == 145.0
+
+
+def test_without_a_graph_the_box_list_says_to_run_graph_first(panel):
+    widget, viewer, bc = _box_panel(panel)
+    bc.state.results = None
+    bc.insert_box()
+    bc.scan_box()
+    assert _table_ids(bc) == []
+    assert "3. Graph" in bc.actions["inlet"].box_nodes.note.value
+
+
+def test_box_nodes_go_when_the_role_leaves_the_box_method(panel):
+    from haemolynx.gui.boundary_picking import BC_BOX_NODES
+
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.scan_box()
+    assert BC_BOX_NODES in viewer.layers
+    rows_of(widget)["inlet_node_selection_method"].value = "coordinates"
+    assert BC_BOX_NODES not in viewer.layers
+
+
+def test_show_draws_no_inlet_outlet_band_while_the_masks_choose(panel):
+    """The bands an unused edge_percent method describes are not what a run
+    picks while the large-vessel masks choose the inlets and outlets; drawing
+    them made the masks' choice look wrong. The run's own picks are shown."""
+    from haemolynx.gui._widget import _apply_layers
+    from haemolynx.gui.results import BOUNDARY_NODES, LayerSpec, StageLayers
+
+    widget, viewer, bc = panel
+    rows = rows_of(widget)
+    rows["inlet_node_selection_method"].value = "edge_percent"
+    rows["outlet_node_selection_method"].value = "edge_percent"
+    rows["automated_vessel_assignment"].value = True
+    rows["use_large_vessel_masks"].value = True
+    rows["large_venule_mask_path"].value = "large_venule_mask.tif"
+    rows["inlets_outlets_from_vessel_masks"].value = True
+    _apply_layers(viewer, StageLayers(
+        stage="assign_boundaries", title="Boundaries", note="",
+        layers=(LayerSpec(
+            kind="points", name=BOUNDARY_NODES,
+            data=np.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]),
+            features={"role": np.asarray(["inlet", "inlet", "outlet"], dtype=object)},
+            options={"visible": False},
+        ),),
+    ))
+
+    bc.show()
+
+    assert boxes_name("inlet") not in viewer.layers
+    assert boxes_name("outlet") not in viewer.layers
+    report = widget._haemolynx_report()
+    assert "inlet band" not in report
+    assert "2 inlet(s) and 1 outlet(s)" in report
+    assert viewer.layers[BOUNDARY_NODES].visible
+
+    # Choosing them by hand again draws the band that will be used.
+    rows["inlets_outlets_from_vessel_masks"].value = False
+    bc.show()
+    assert boxes_name("inlet") in viewer.layers
+    assert "chosen by the large-vessel masks" not in widget._haemolynx_report()
+
+
+def test_box_lists_nodes_of_the_network_boundaries_runs_on(panel):
+    """After a run the network on screen is the final one -- cut at the large
+    vessels, pruned. A boundary node is chosen for the next Boundaries run, so
+    the box lists the '3. Graph' network, where a large vessel's end still is."""
+    import networkx as nx
+    from types import SimpleNamespace
+
+    widget, viewer, bc = _box_panel(panel)
+    built = nx.MultiGraph()
+    built.add_node(77, pos=np.asarray((20.0, 50.0, 60.0)))   # cut away later
+    built.add_node(78, pos=np.asarray((40.0, 150.0, 150.0)))
+    built.add_edge(77, 78)
+    checkpoints = widget._haemolynx_checkpoints
+    checkpoints.get = lambda stage: SimpleNamespace(graph=built) if stage == "build_network" else None
+
+    bc.insert_box()
+    bc.scan_box()
+
+    assert _table_ids(bc) == ["77"]
+    bc.actions["inlet"].box_nodes.table.selectRow(0)
+    bc.use_node()
+    assert rows_of(widget)["inlet_node_ids"].value == [77]
+
+
+def test_clicking_the_arrows_moves_the_box_at_once_and_writes_it_once_settled(panel):
+    """Each press only moves the role's own rectangle and 3D box; the setting,
+    the node list and the box's nodes follow once the presses stop -- writing
+    the row per press redrew every boundary layer twice, which lagged."""
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.show()
+    before = rows_of(widget)["inlet_node_volumes"].value
+    action = bc.actions["inlet"]
+    action.box_step.value = 100.0
+    for _ in range(3):
+        action.box_move["right"].changed()
+
+    rectangle = np.asarray(viewer.layers[regions_name("inlet")].data[0])
+    assert rectangle[:, 2].min() == pytest.approx(355.0), "drawn where it now is"
+    assert rows_of(widget)["inlet_node_volumes"].value == before, "not written yet"
+
+    bc.flush_boxes()
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[15.0, 45.0, 355.0], [25.0, 55.0, 365.0]]
+    ]
+    assert _table_ids(bc) == [], "settling never scans"
+
+
+def test_moving_off_the_nodes_empties_the_box_nodes_layer_in_place(panel):
+    """Removing a layer rebuilds napari's scene graph and forces a garbage
+    collection -- the half-second pause after each move. The layer is kept
+    and emptied instead."""
+    from haemolynx.gui.boundary_picking import BC_BOX_NODES
+
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.scan_box()
+    drawn = viewer.layers[BC_BOX_NODES]
+    assert len(drawn.data) == 3
+
+    bc.actions["inlet"].box_step.value = 100.0
+    bc.move_box("right")
+    # Moved since the scan: the old nodes are cleared, the same layer kept.
+    assert viewer.layers[BC_BOX_NODES] is drawn and len(drawn.data) == 0
+    assert "Scan" in bc.actions["inlet"].box_nodes.note.value
+    bc.move_box("left")
+    assert len(drawn.data) == 0, "not scanned again until asked"
+    bc.scan_box()
+    assert viewer.layers[BC_BOX_NODES] is drawn and len(drawn.data) == 3
+    assert drawn.size[0] > drawn.size[1], "the open end still drawn larger"
+
+
+def test_clicking_a_listed_node_marks_it_and_centres_the_view_on_it(panel):
+    from haemolynx.gui.boundary_picking import BC_BOX_NODES, CHOSEN_BOX_NODE_COLOUR
+
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.scan_box()
+    viewer.scene.camera.center = (0.0, 0.0, 0.0)
+    table = bc.actions["inlet"].box_nodes.table
+    table.selectRow(1)                                   # node 2, a junction
+
+    drawn = viewer.layers[BC_BOX_NODES]
+    assert tuple(np.round(drawn.face_color[1], 3)) == CHOSEN_BOX_NODE_COLOUR
+    assert drawn.size[1] == max(drawn.size)
+    centre = np.asarray(viewer.scene.camera.center)[-2:]
+    assert np.allclose(centre, [52.0, 62.0])             # node 2's (y, x)
+    assert viewer.dims.point[0] == pytest.approx(22.0, abs=1.0)   # its slice
+    assert "Node 2" in widget._haemolynx_report()
+
+
+def _drawn_on_the_slice_shown(viewer, layer, box) -> bool:
+    """Whether *layer*'s one rectangle is drawn on the slice shown: in 2D,
+    ``get_value`` hit-tests only the shapes on the current slice. (The private
+    list of those shapes was renamed in napari 0.9.)"""
+    centre = np.mean(np.asarray(box, dtype=float), axis=0)
+    position = (viewer.dims.point[0], centre[1], centre[2])
+    return len(layer.data) == 1 and layer.get_value(position, world=True) == (0, None)
+
+
+def test_in_2d_back_and_forward_take_the_view_with_the_box(panel):
+    """A 2D box is drawn on the slice through its centre, so moving it through
+    the slices left the slice being looked at, and it vanished. The view now
+    goes with it."""
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.show()
+    flat = viewer.layers[regions_name("inlet")]
+    bc.actions["inlet"].box_step.value = 10.0
+
+    bc.actions["inlet"].box_move["forward"].changed()
+    bc.flush_boxes()
+
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[25.0, 45.0, 55.0], [35.0, 55.0, 65.0]]
+    ]
+    assert viewer.dims.point[0] == pytest.approx(30.0, abs=1.0)
+    box = rows_of(widget)["inlet_node_volumes"].value[0]
+    assert _drawn_on_the_slice_shown(viewer, flat, box), "the rectangle is on the slice shown"
+
+    bc.actions["inlet"].box_move["back"].changed()
+    bc.actions["inlet"].box_move["back"].changed()
+    bc.flush_boxes()
+    assert viewer.dims.point[0] == pytest.approx(10.0, abs=1.0)
+    box = rows_of(widget)["inlet_node_volumes"].value[0]
+    assert _drawn_on_the_slice_shown(viewer, flat, box)
+
+
+def test_a_roles_boxes_can_be_given_a_colour_of_their_own(panel):
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.show()
+    before = rows_of(widget)["inlet_node_volumes"].value
+
+    bc.set_box_colour("inlet", (0.1, 0.2, 0.9))
+
+    solid = viewer.layers[boxes_name("inlet")]
+    assert np.allclose(np.asarray(solid.vertex_colors)[:, :3], (0.1, 0.2, 0.9))
+    flat = viewer.layers[regions_name("inlet")]
+    assert np.allclose(flat.edge_color[:, :3], (0.1, 0.2, 0.9))
+    assert "rgb(26, 51, 230)" in bc.actions["inlet"].box_colour.native.styleSheet()
+    assert rows_of(widget)["inlet_node_volumes"].value == before, "display only"
+
+    # It holds through a redraw and a move, and other roles keep theirs.
+    bc.actions["inlet"].box_move["right"].changed()
+    bc.flush_boxes()
+    bc.redraw()
+    assert np.allclose(viewer.layers[regions_name("inlet")].edge_color[:, :3], (0.1, 0.2, 0.9))
+    assert np.allclose(np.asarray(viewer.layers[boxes_name("inlet")].vertex_colors)[:, :3],
+                       (0.1, 0.2, 0.9))
+    assert "outlet" not in bc.state.box_colour
+
+
+def test_in_3d_a_press_moves_only_the_3d_box_until_the_presses_stop(panel):
+    """Each layer change makes napari recompute the whole scene, so a press in
+    3D touches only the translucent box; the flat rectangle follows once."""
+    widget, viewer, bc = _box_panel(panel)
+    bc.insert_box()
+    bc.show()
+    viewer.dims.ndisplay = 3
+    viewer.scene.camera.angles = (0, 0, 0)           # looking down -z, -y up the screen
+    solid = viewer.layers[boxes_name("inlet")]
+    flat = viewer.layers[regions_name("inlet")]
+    flat_before = np.asarray(flat.data[0]).copy()
+    bc.actions["inlet"].box_step.value = 7.0
+
+    bc.actions["inlet"].box_move["back"].changed()     # towards you: +z
+
+    assert np.asarray(solid.data[0])[:, 0].min() == pytest.approx(22.0)
+    assert np.allclose(np.asarray(flat.data[0]), flat_before), "rectangle not yet"
+    bc.flush_boxes()
+    assert np.asarray(flat.data[0])[0, 0] == pytest.approx(27.0)   # its z centre
+    assert rows_of(widget)["inlet_node_volumes"].value == [
+        [[22.0, 45.0, 55.0], [32.0, 55.0, 65.0]]
+    ]

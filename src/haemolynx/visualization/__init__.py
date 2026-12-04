@@ -28,10 +28,10 @@ from .pipeline_artifacts import (
     selected_vessel_masks_for_html,
     write_final_graph_3d_html,
 )
+from .secomb_io import SecombExport, SecombNetwork, read_secomb_network, write_secomb_network
 from .dilation_curves import plot_dilation_curves
 from .connectivity_map import (
-    connectivity_map_figure,
-    connectivity_map_layout,
+    connectivity_map_html,
     read_connectivity_csv,
     write_connectivity_map,
 )
@@ -43,8 +43,7 @@ from .perturbation_plots import (
 )
 
 __all__ = [
-    "connectivity_map_figure",
-    "connectivity_map_layout",
+    "connectivity_map_html",
     "read_connectivity_csv",
     "write_connectivity_map",
     "overlay_z_projection",
@@ -68,6 +67,10 @@ __all__ = [
     "surface_mesh_to_vtk",
     "visualize_vtk_network",
     "save_graph_snapshot",
+    "SecombExport",
+    "SecombNetwork",
+    "read_secomb_network",
+    "write_secomb_network",
     "plot_dilation_curves",
     "plot_sweep_curves",
     "export_sweep_perturbation_plots",

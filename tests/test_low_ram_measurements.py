@@ -15,7 +15,7 @@ import pytest
 import tifffile
 from scipy.ndimage import gaussian_filter
 
-from haemolynx.haemodynamics.automated import build_graph_branch_label_volume
+from haemolynx.haemodynamics.fwhm_diameter import build_graph_branch_label_volume
 from haemolynx.statistics import three_dim_distances as dist3d
 
 
@@ -47,7 +47,7 @@ def _write(path: Path, array: np.ndarray) -> Path:
     return path
 
 
-# --- haemodynamics.automated.build_graph_branch_label_volume ----------------
+# --- haemodynamics.fwhm_diameter.build_graph_branch_label_volume ----------------
 
 
 def test_branch_label_volume_on_disk_matches_the_in_ram_one(tmp_path):
@@ -114,7 +114,7 @@ def test_object_distances_are_identical_in_low_ram_mode(tmp_path):
 
 
 def test_object_distances_with_a_vessel_mask_too_thin_to_erode(tmp_path):
-    """Every vessel voxel is boundary, so the erosion fallback is reached."""
+    """Every vessel voxel is surface: the erosion leaves nothing inside."""
     shape, voxel_zyx, cells, _vessels, _G = _cell_case(tmp_path, seed=4)
     vessels = np.zeros(shape, dtype=bool)
     vessels[5, 5, :] = True
@@ -165,14 +165,15 @@ def test_cell_mask_measurement_writes_the_same_csvs_in_low_ram_mode(tmp_path):
     assert low_ram == plain
 
 
-def test_cell_mask_measurement_from_graph_labels_is_the_same_in_low_ram_mode(tmp_path):
-    """No vessel mask: the vessel volume is the graph's own label volume, with
-    its shape read from a reference image."""
+def test_cell_mask_measurement_from_the_graph_is_the_same_in_low_ram_mode(tmp_path):
+    """No vessel mask: the vessels are the graph's tubes, each its own
+    diameter_um across."""
     shape, voxel_zyx, cells, _vessels, G = _cell_case(tmp_path, seed=6, voxel_zyx=(1.0, 1.0, 1.0))
+    for k, (_u, _v, data) in enumerate(G.edges(data=True)):
+        data["diameter_um"] = 1.0 + k % 4
     common = dict(
         graph=G,
         cell_mask_path=_write(tmp_path / "cells.tif", cells),
-        vessel_reference_image_path=_write(tmp_path / "reference.tif", cells),
         # The written TIFFs carry no metadata, which the loader reads as 1 µm.
         voxel_size_xyz=(1.0, 1.0, 1.0),
     )
@@ -184,24 +185,29 @@ def test_cell_mask_measurement_from_graph_labels_is_the_same_in_low_ram_mode(tmp
     assert low_ram == plain
 
 
-def test_reference_shape_comes_from_the_tiff_header_in_low_ram_mode(tmp_path, monkeypatch):
-    path = tmp_path / "reference.tif"
-    tifffile.imwrite(path, np.zeros((5, 6, 7), dtype=np.uint8))
-    flat = tmp_path / "flat.tif"
-    tifffile.imwrite(flat, np.zeros((6, 7), dtype=np.uint8))
+def test_cell_mask_measurement_against_the_runs_segmentation_is_the_same_in_low_ram_mode(
+    tmp_path,
+):
+    """The pipeline hands the run's segmentation over as an array: a uint8 one
+    is binarised, on disk in low-RAM mode, and released afterwards."""
+    shape, voxel_zyx, cells, vessels, G = _cell_case(tmp_path, seed=7, voxel_zyx=(1.0, 1.0, 1.0))
+    common = dict(
+        graph=G,
+        cell_mask_path=_write(tmp_path / "cells.tif", cells),
+        vessel_mask=vessels.astype(np.uint8) * 255,
+        voxel_size_xyz=(1.0, 1.0, 1.0),
+    )
 
-    def no_read(*args, **kwargs):
-        raise AssertionError("the whole reference image was read")
+    plain = _run(tmp_path, "plain", use_memmap=False, **common)
+    low_ram = _run(tmp_path, "low", use_memmap=True, **common)
 
-    monkeypatch.setattr(dist3d.tifffile, "imread", no_read)
-
-    assert dist3d._load_volume_shape_only(path, use_memmap=True) == (5, 6, 7)
-    assert dist3d._load_volume_shape_only(flat, use_memmap=True) == (1, 6, 7)
+    assert plain[0] > 5
+    assert low_ram == plain
 
 
 # --- haemodynamics: FWHM diameters and the EDT cross-check -------------------
 
-from haemolynx.haemodynamics import automated, edt_diameter  # noqa: E402
+from haemolynx.haemodynamics import fwhm_diameter, edt_diameter  # noqa: E402
 
 _FWHM_ARGS = dict(
     sample_spacing_along_edge_um=2.0,
@@ -263,10 +269,10 @@ def test_fwhm_diameters_are_identical_in_low_ram_mode(tmp_path):
     tifffile.imwrite(path, raw)
     G_plain, G_low = G.copy(), G.copy()
 
-    plain = automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    plain = fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         G_plain, raw_tiff_path=path, voxel_size_zyx=(1.0, 1.0, 1.0), **_FWHM_ARGS
     )
-    low_ram = automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    low_ram = fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         G_low,
         raw_tiff_path=path,
         voxel_size_zyx=(1.0, 1.0, 1.0),
@@ -286,8 +292,8 @@ def test_fwhm_raw_volume_on_disk_matches_the_in_ram_load_for_any_axis_order(tmp_
     path = tmp_path / "raw_xyz.tif"
     tifffile.imwrite(path, np.transpose(raw, (2, 1, 0)))
 
-    plain = automated.load_single_channel_tiff_volume(path, axis_order="xyz")
-    low_ram = automated.load_single_channel_tiff_volume(
+    plain = fwhm_diameter.load_single_channel_tiff_volume(path, axis_order="xyz")
+    low_ram = fwhm_diameter.load_single_channel_tiff_volume(
         path, axis_order="xyz", use_memmap=True, memmap_directory=tmp_path / "mm"
     )
 
@@ -354,8 +360,8 @@ def test_fwhm_in_low_ram_mode_keeps_its_volumes_on_disk(tmp_path, monkeypatch):
     path = tmp_path / "raw.tif"
     tifffile.imwrite(path, raw)
     seen = {}
-    real_labels = automated.build_graph_branch_label_volume
-    real_sample = automated._sample_transverse_profile
+    real_labels = fwhm_diameter.build_graph_branch_label_volume
+    real_sample = fwhm_diameter._sample_transverse_profile
 
     def spy_labels(*args, **kwargs):
         labels, keys = real_labels(*args, **kwargs)
@@ -366,20 +372,19 @@ def test_fwhm_in_low_ram_mode_keeps_its_volumes_on_disk(tmp_path, monkeypatch):
         seen.setdefault("raw", isinstance(raw_volume, np.memmap))
         return real_sample(raw_volume, *args, **kwargs)
 
-    monkeypatch.setattr(automated, "build_graph_branch_label_volume", spy_labels)
-    monkeypatch.setattr(automated, "_sample_transverse_profile", spy_sample)
+    monkeypatch.setattr(fwhm_diameter, "build_graph_branch_label_volume", spy_labels)
+    monkeypatch.setattr(fwhm_diameter, "_sample_transverse_profile", spy_sample)
 
-    automated.measure_edge_diameters_fwhm_from_raw_tiff(
+    fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff(
         G, raw_tiff_path=path, voxel_size_zyx=(1.0, 1.0, 1.0), use_memmap=True, **_FWHM_ARGS
     )
 
     assert seen == {"labels": True, "raw": True}
 
 
-# --- graph.edit: the graph editor's routing cost field ------------------------
+# --- graph.edit: the routing cost field Add vessel traces through ---------------
 
 from haemolynx.graph import edit as graph_edit  # noqa: E402
-from haemolynx.gui.graph_editor import GraphEditorState  # noqa: E402
 
 
 def _cost_mask(kind: str) -> np.ndarray:
@@ -440,17 +445,19 @@ def test_an_empty_mask_falls_back_to_the_whole_volume_field():
     )
 
 
-def test_graph_editor_routes_the_same_branch_in_low_ram_mode():
-    mask = _cost_mask("vessels")
-    states = []
-    for use_memmap in (False, True):
-        state = GraphEditorState(graph=nx.MultiGraph(), voxel_size_zyx=(2.0, 0.5, 0.5))
-        state.cost_field_from_mask(mask.astype(np.uint8) * 255, use_memmap=use_memmap)
-        states.append(state)
+def test_a_vessel_is_traced_along_the_same_path_in_low_ram_mode():
+    """The Post processing tab's Add vessel traces through the segmented image
+    as it is shown (labels 0/255, anisotropic voxels), windowed or whole."""
+    mask = _cost_mask("vessels").astype(np.uint8) * 255
+    fields = [
+        graph_edit.mask_cost_field(mask, use_memmap=use_memmap, voxel_size_zyx=(2.0, 0.5, 0.5))
+        for use_memmap in (False, True)
+    ]
 
-    assert isinstance(states[1].cost_field, graph_edit.WindowedMaskCostField)
+    assert isinstance(fields[1], graph_edit.WindowedMaskCostField)
     paths = [
-        graph_edit.astar_path(s.cost_field, (4.0, 10.0, 12.0), (30.0, 70.0, 88.0)) for s in states
+        graph_edit.astar_path(field, (4.0, 10.0, 12.0), (30.0, 70.0, 88.0), voxel_size_zyx=(2.0, 0.5, 0.5))
+        for field in fields
     ]
     assert np.array_equal(paths[0], paths[1])
 
@@ -461,7 +468,6 @@ from types import SimpleNamespace  # noqa: E402
 
 from haemolynx.gui import results as gui_results  # noqa: E402
 from haemolynx.gui import _widget as gui_widget  # noqa: E402
-from haemolynx.preprocessing.memmap_support import new_memmap_array  # noqa: E402
 
 
 def _on_disk(array: np.ndarray, tmp_path: Path) -> np.memmap:

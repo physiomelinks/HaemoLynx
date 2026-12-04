@@ -34,6 +34,7 @@ from .thick_vessels import (
     thick_vessel_region,
     lee_sheet_excess,
 )
+from .thick_vessel_region_cache import ThickVesselRegionCache, mask_digest, thick_vessel_region_key
 from .thick_vessel_braid_guard import (
     BraidedThickVesselComponent,
     component_long_axis,
@@ -41,9 +42,11 @@ from .thick_vessel_braid_guard import (
     format_braided_thick_vessel_report,
 )
 from .skeleton_consistency import (
+    diagnose_centreline_dropped_by_thick_gate,
     diagnose_skeleton_against_mask,
     diagnose_skeleton_mask_consistency,
     diagnose_vessels_missing_from_skeleton,
+    format_centreline_dropped_by_thick_gate_report,
     format_skeleton_mask_consistency_report,
     format_vessels_missing_from_skeleton_report,
 )
@@ -63,12 +66,32 @@ from .segmentation_quality import (
     format_segmentation_quality_report,
     score_segmented_mask,
 )
+from .raw_stain import StainReading, read_raw_stain, resolve_stain
 from .segmentation_raw_comparison import (
     RawImageForeground,
     SegmentationRawComparison,
     analyze_raw_image_foreground,
     compare_segmentation_to_raw_image,
     format_segmentation_raw_comparison_report,
+)
+from .bridge_mask_support import (
+    BridgeMaskSupport,
+    MaskSupport,
+    PackedMask,
+    bridge_is_supported,
+    bridge_mask_support,
+    path_shadows_existing_vessel,
+    shadowed_samples,
+)
+from .raw_evidence import (
+    RawCalibration,
+    RawEvidence,
+    RawEvidenceEndothelial,
+    RawEvidencePlasma,
+    calibrate_raw,
+    make_raw_evidence,
+    raw_evidence_from_settings,
+    raw_image_for_build,
 )
 from .memmap_support import (
     new_memmap_array,
@@ -110,6 +133,9 @@ __all__ = [
     "skeletonize_3d",  # deprecated alias
     "thick_vessel_object_mask",
     "thick_vessel_region",
+    "ThickVesselRegionCache",
+    "thick_vessel_region_key",
+    "mask_digest",
     "BraidedThickVesselComponent",
     "component_long_axis",
     "detect_braided_thick_vessel_components",
@@ -119,6 +145,8 @@ __all__ = [
     "format_skeleton_mask_consistency_report",
     "diagnose_vessels_missing_from_skeleton",
     "format_vessels_missing_from_skeleton_report",
+    "diagnose_centreline_dropped_by_thick_gate",
+    "format_centreline_dropped_by_thick_gate_report",
     "clean_segmented_mask_for_skeletonisation",
     "close_small_gaps",
     "fill_enclosed_cavities",
@@ -130,11 +158,29 @@ __all__ = [
     "SegmentationQualityScore",
     "format_segmentation_quality_report",
     "score_segmented_mask",
+    "StainReading",
+    "read_raw_stain",
+    "resolve_stain",
     "RawImageForeground",
     "SegmentationRawComparison",
     "analyze_raw_image_foreground",
     "compare_segmentation_to_raw_image",
     "format_segmentation_raw_comparison_report",
+    "BridgeMaskSupport",
+    "MaskSupport",
+    "PackedMask",
+    "bridge_is_supported",
+    "bridge_mask_support",
+    "path_shadows_existing_vessel",
+    "shadowed_samples",
+    "RawCalibration",
+    "RawEvidence",
+    "RawEvidenceEndothelial",
+    "RawEvidencePlasma",
+    "calibrate_raw",
+    "make_raw_evidence",
+    "raw_evidence_from_settings",
+    "raw_image_for_build",
     "new_memmap_array",
     "release_memmap_array",
     "release_superseded",

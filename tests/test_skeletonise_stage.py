@@ -5,6 +5,8 @@ routes fat plasma-labelled regions through the EDT-ridge tree instead.
 """
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +33,7 @@ def settings_for(tmp_path: Path, mask_path: Path, **overrides) -> dict:
     values.update(
         {
             "input_path": mask_path,
-            "vtk_output_prefix": tmp_path / "run" / "network",
+            "output_dir": tmp_path / "run",
             "plot_dir": tmp_path / "plots",
             "do_skeletonize": True,
             **overrides,
@@ -124,6 +126,10 @@ def test_a_second_run_reuses_the_raw_volume_instead_of_reloading_it(tmp_path):
 
     mask, _fat_roi = plasma_labelled_object(8.0)
     mask_path = _write_mask(tmp_path, mask)
+    # A source written in the last few seconds is never cached (see
+    # haemolynx.io.raw_volume_cache), so stand in for one written long ago.
+    old_ns = time.time_ns() - 60_000_000_000
+    os.utime(mask_path, ns=(old_ns, old_ns))
     cache_dir = tmp_path / "cache"
 
     settings = settings_for(
@@ -430,6 +436,42 @@ def test_skeletonise_loads_a_genuinely_2d_tiff_as_a_single_slice_volume_and_warn
     assert volume.skeleton.shape[1:] == mask_2d.shape
     assert int(volume.skeleton.sum()) > 0
     assert any("2D image" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("crop", [False, True])
+def test_an_auto_axis_order_reads_an_hdf5_stored_x_y_z_as_its_axistags_say(tmp_path, crop):
+    """image_axis_order="auto" on an ilastik-style HDF5 whose axistags say it
+    is stored (x, y, z) skeletonises the same volume as the canonical file
+    read as "zyx" -- read whole, and through the crop_on_import box, which
+    reads only the box of an HDF5 and is given in canonical voxels."""
+    import json
+
+    h5py = pytest.importorskip("h5py")
+    mask = np.zeros((9, 14, 30), dtype=bool)
+    mask[3:6, 5:8, 2:28] = True
+    mask[3:6, 2:12, 14:17] = True
+    canonical = _write_mask(tmp_path, mask)
+    stored = tmp_path / "stored_xyz.h5"
+    with h5py.File(stored, "w") as handle:
+        dataset = handle.create_dataset("data", data=np.transpose(mask, (2, 1, 0)).astype(np.uint8))
+        dataset.attrs["axistags"] = json.dumps(
+            {"axes": [{"key": key, "typeFlags": 2, "resolution": 0, "description": ""}
+                      for key in "xyz"]}
+        )
+    box = {"crop_on_import": True, "crop_size_xyz": [24, 10, 7]} if crop else {}
+
+    expected = skeletonise(
+        expected_settings := settings_for(tmp_path, canonical, **box),
+        segment(expected_settings),
+    )
+    settings = settings_for(tmp_path, stored, image_axis_order="auto", **box)
+    volume = skeletonise(settings, segment(settings))
+
+    assert volume.image.shape == expected.image.shape == ((7, 10, 24) if crop else mask.shape)
+    assert np.array_equal(np.asarray(volume.image, dtype=bool), np.asarray(expected.image, dtype=bool))
+    assert np.array_equal(volume.skeleton, expected.skeleton)
+    assert int(volume.skeleton.sum()) > 0
+    assert settings["image_axis_order"] == "auto"
 
 
 # --- segmentation cleanup (Input tab, before skeletonisation) ----------------
@@ -867,3 +909,769 @@ def test_graph_building_judges_stubs_by_the_mask_it_was_skeletonised_from(tmp_pa
     radius_at = captured["stub_radius_at"]
     assert radius_at(np.array([4.0, 10.0, 20.0])) > 0  # inside the vessel
     assert radius_at(np.array([0.0, 0.0, 0.0])) == 0  # background
+
+
+def test_graph_building_tells_duplicate_edges_apart_by_the_mask(tmp_path, monkeypatch):
+    """build_network hands graph building the binary mask the skeleton came
+    from, which is what decides whether two edges joining the same two nodes
+    are one vessel -- even with stub radii and centreline smoothing, the
+    mask's other readers, both off."""
+    import haemolynx.graph as graph_module
+    from haemolynx.pipeline.stages import build_network
+
+    captured = {}
+    real = graph_module.build_graph_from_skeleton
+
+    def spy(skeleton, **kwargs):
+        captured.update(kwargs)
+        return real(skeleton, **kwargs)
+
+    monkeypatch.setattr(graph_module, "build_graph_from_skeleton", spy)
+    mask = np.zeros((9, 20, 40), dtype=bool)
+    mask[3:6, 8:12, 2:38] = True
+    settings = settings_for(
+        tmp_path,
+        _write_mask(tmp_path, mask),
+        min_stub_length_radius_multiple=0.0,
+        smooth_centrelines=False,
+    )
+    volume = skeletonise(settings, segment(settings))
+    build_network(settings, volume, SCHEMA)
+
+    assert captured["stub_radius_at"] is None
+    np.testing.assert_array_equal(captured["segmentation_mask"], mask)
+
+
+# --- the thick-vessel region kept between runs (preprocessing/thick_vessel_region_cache.py) ---
+
+
+def _never_found(*_args, **_kwargs):
+    pytest.fail("the thick-vessel region should have come from the cache")
+
+
+def test_a_second_run_reads_the_thick_vessel_region_the_first_found(tmp_path, monkeypatch):
+    """The region is found once and kept beside the skeleton; a run with the
+    same mask and settings reads it back and skeletonises the same."""
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True
+    )
+    first = skeletonise(settings, segment(settings))
+    assert first.thick_vessel_mask is not None
+    assert (first.output_dir / "mask_thick_vessel_region.json").exists()
+    assert (first.output_dir / "mask_thick_vessel_region.npy").exists()
+
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    second = skeletonise(settings, segment(settings))
+    assert np.array_equal(second.skeleton, first.skeleton)
+    assert np.array_equal(second.thick_vessel_mask, first.thick_vessel_mask)
+
+
+def test_a_changed_setting_or_mask_finds_the_region_again(tmp_path, monkeypatch):
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True
+    )
+    skeletonise(settings, segment(settings))
+    real = module.thick_vessel_object_mask
+    radii = []
+
+    def spy(*args, **kwargs):
+        radii.append(kwargs["min_radius_um"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "thick_vessel_object_mask", spy)
+    settings["skeleton_thick_vessel_min_radius_um"] = 5.0
+    skeletonise(settings, segment(settings))
+    assert radii == [5.0]
+    skeletonise(settings, segment(settings))  # the new entry serves
+    assert radii == [5.0]
+    settings["skeleton_thick_vessel_min_radius_um"] = THICK_VESSEL_MIN_RADIUS_UM
+    skeletonise(settings, segment(settings))  # one entry per run output: the old one is gone
+    assert radii == [5.0, THICK_VESSEL_MIN_RADIUS_UM]
+
+    changed = mask.copy()
+    assert not changed[0, 0, 0]
+    changed[0, 0, 0] = True
+    _write_mask(tmp_path, changed)
+    skeletonise(settings, segment(settings))
+    assert len(radii) == 3
+
+
+def test_a_mask_with_no_thick_region_is_remembered_too(tmp_path, monkeypatch):
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path,
+        _write_mask(tmp_path, mask),
+        use_thick_vessel_skeletonisation=True,
+        skeleton_thick_vessel_min_radius_um=50.0,
+    )
+    first = skeletonise(settings, segment(settings))
+    assert first.thick_vessel_mask is None
+
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    second = skeletonise(settings, segment(settings))
+    assert second.thick_vessel_mask is None
+    assert np.array_equal(second.skeleton, first.skeleton)
+
+
+def test_a_run_loading_its_skeleton_gets_the_region_back_from_the_cache(tmp_path, monkeypatch):
+    """With do_skeletonize off the region used to be None whatever the
+    settings said, and graph building made no thick-vessel bridges."""
+    from haemolynx.preprocessing import thick_vessels as module
+    from haemolynx.preprocessing import thick_vessel_region
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True
+    )
+    first = skeletonise(settings, segment(settings))
+
+    real = module.thick_vessel_object_mask
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    settings["do_skeletonize"] = False
+    loaded = skeletonise(settings, segment(settings))
+    assert np.array_equal(loaded.skeleton, first.skeleton)
+    assert np.array_equal(loaded.thick_vessel_mask, first.thick_vessel_mask)
+
+    # No entry for these settings: found, as the settings say, and kept.
+    monkeypatch.setattr(module, "thick_vessel_object_mask", real)
+    settings["skeleton_thick_vessel_min_radius_um"] = 5.0
+    found = skeletonise(settings, segment(settings)).thick_vessel_mask
+    expected = thick_vessel_region(
+        mask, min_radius_um=5.0, voxel_size_zyx=first.voxel_size_zyx, fill_mask_holes=True
+    )
+    assert np.array_equal(found, expected)
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    assert np.array_equal(skeletonise(settings, segment(settings)).thick_vessel_mask, expected)
+
+
+def test_a_loaded_skeleton_with_no_region_kept_finds_it_again(tmp_path):
+    """A skeleton loaded on another machine, or after its region was cleared
+    (a batch clears it), gave graph building no thick vessels to bridge: the
+    graph was not the one the run that made the skeleton built."""
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True
+    )
+    made = skeletonise(settings, segment(settings))
+    assert made.thick_vessel_mask is not None
+    from haemolynx.pipeline.stages import thick_vessel_region_cache
+
+    assert thick_vessel_region_cache(settings).discard()
+
+    settings["do_skeletonize"] = False
+    loaded = skeletonise(settings, segment(settings))
+    assert np.array_equal(loaded.thick_vessel_mask, made.thick_vessel_mask)
+
+
+@pytest.mark.parametrize("low_ram", [False, True])
+def test_skeletonise_hands_on_the_thick_centreline_tree_it_drew(tmp_path, low_ram):
+    """Graph building reads the tree skeletonisation drew rather than
+    drawing it again (a volume of zeros and a Dijkstra over every fat
+    voxel): the volume carries its voxels, the ones the region gives. A
+    skeleton loaded instead of made carries none, so it is drawn there."""
+    from haemolynx.graph.thick_vessel_junctions import thick_vessel_centreline_voxels
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True,
+        use_memmap_loading=low_ram, memmap_directory=tmp_path if low_ram else None,
+    )
+    volume = skeletonise(settings, segment(settings))
+
+    assert volume.thick_vessel_mask is not None and volume.thick_vessel_mask.any()
+    tree = volume.thick_vessel_centreline
+    assert tree is not None and len(tree)
+    assert np.array_equal(tree, thick_vessel_centreline_voxels(volume.thick_vessel_mask, volume.voxel_size_zyx))
+
+    loaded = skeletonise(dict(settings, do_skeletonize=False), segment(settings))
+    assert loaded.thick_vessel_centreline is None
+
+
+# --- a loaded skeleton's mask is the one a made skeleton came from ------------------
+
+
+def _thick_object_with_a_speck() -> np.ndarray:
+    """The plasma-labelled thick vessel and its capillaries, and one voxel on
+    its own that segmentation cleanup's remove-small-volumes takes away."""
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    assert not mask[0, 0, 0]
+    mask[0, 0, 0] = True
+    return mask
+
+
+def _cleanup_settings(tmp_path: Path) -> dict:
+    return settings_for(
+        tmp_path,
+        _write_mask(tmp_path, _thick_object_with_a_speck()),
+        use_thick_vessel_skeletonisation=True,
+        segmentation_cleanup_remove_small_volumes=True,
+        segmentation_cleanup_remove_small_min_volume_um3=5.0,
+    )
+
+
+def _attribute_key(value):
+    if isinstance(value, np.ndarray):
+        return ("array", value.shape, np.round(value.astype(float), 6).tolist())
+    if isinstance(value, (list, tuple)):
+        return tuple(_attribute_key(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(sorted((key, _attribute_key(item)) for key, item in value.items()))
+    if isinstance(value, float):
+        return round(value, 6)
+    return repr(value)
+
+
+def _graph_key(G) -> tuple:
+    """Every node and edge with all its attributes, keyed by position, so two
+    builds of one network compare equal whatever ids they gave the nodes."""
+    pos = {node: tuple(np.round(data["pos"], 6).tolist()) for node, data in G.nodes(data=True)}
+    nodes = sorted((pos[node], _attribute_key(data)) for node, data in G.nodes(data=True))
+    edges = sorted(
+        (tuple(sorted((pos[u], pos[v]))), _attribute_key(data)) for u, v, data in G.edges(data=True)
+    )
+    return tuple(nodes), tuple(edges)
+
+
+def test_a_loaded_skeleton_is_built_on_the_cleaned_mask_a_made_one_was(tmp_path, monkeypatch):
+    """With segmentation cleanup on, a run loading its skeleton (do_skeletonize
+    off) used to hand graph building the segmented image uncleaned: the speck
+    cleanup took away was back in its mask, the thick-vessel region (kept
+    under a digest of the cleaned mask) was not found, and the graph had no
+    thick-vessel split -- six nodes where the made run had four."""
+    from haemolynx.pipeline.stages import build_network
+    from haemolynx.preprocessing import thick_vessels as module
+
+    settings = _cleanup_settings(tmp_path)
+    made = skeletonise(settings, segment(settings))
+    made_graph = build_network(settings, made, SCHEMA).graph
+    assert not np.asarray(made.image)[0, 0, 0]
+    assert made.thick_vessel_mask is not None
+
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    loaded_settings = dict(settings, do_skeletonize=False)
+    loaded = skeletonise(loaded_settings, segment(loaded_settings))
+    loaded_graph = build_network(loaded_settings, loaded, SCHEMA).graph
+
+    np.testing.assert_array_equal(loaded.skeleton, made.skeleton)
+    np.testing.assert_array_equal(
+        np.asarray(loaded.image, dtype=bool), np.asarray(made.image, dtype=bool)
+    )
+    np.testing.assert_array_equal(loaded.raw_segmented_image, made.raw_segmented_image)
+    assert bool(loaded.raw_segmented_image[0, 0, 0])  # the speck, before cleanup
+    np.testing.assert_array_equal(loaded.thick_vessel_mask, made.thick_vessel_mask)
+    assert _graph_key(loaded_graph) == _graph_key(made_graph)
+
+
+def test_a_loaded_skeleton_with_cleanup_off_keeps_the_image_as_read(tmp_path):
+    """Cleanup off: a loaded skeleton's image is the segmented image, with no
+    raw image beside it, as a made skeleton's is."""
+    settings = settings_for(tmp_path, _write_mask(tmp_path, _thick_object_with_a_speck()))
+    skeletonise(settings, segment(settings))
+
+    loaded = skeletonise(dict(settings, do_skeletonize=False), segment(settings))
+
+    assert bool(np.asarray(loaded.image)[0, 0, 0])
+    assert loaded.raw_segmented_image is None
+
+
+def test_a_run_resumed_past_skeletonising_without_its_outputs_reads_the_cleaned_mask(tmp_path):
+    """The panel's run-from-a-tab for a run loaded from a file has no stored
+    stage outputs: it turns do_skeletonize off and the skeleton is loaded.
+    Graph building must still read the mask the skeleton was made from."""
+    from haemolynx.pipeline.stages import PipelineResume, run_pipeline_stages
+
+    settings = _cleanup_settings(tmp_path)
+    made = {}
+    made_graph = run_pipeline_stages(
+        dict(settings), SCHEMA, stop_after="build_network",
+        on_stage_output=lambda name, output: made.setdefault(name, output),
+    )
+    resumed = {}
+    resumed_graph = run_pipeline_stages(
+        dict(settings, do_skeletonize=False), SCHEMA,
+        resume=PipelineResume(start_from="build_network"), stop_after="build_network",
+        on_stage_output=lambda name, output: resumed.setdefault(name, output),
+    )
+
+    np.testing.assert_array_equal(
+        np.asarray(resumed["skeletonise"].image, dtype=bool),
+        np.asarray(made["skeletonise"].image, dtype=bool),
+    )
+    np.testing.assert_array_equal(
+        resumed["skeletonise"].thick_vessel_mask, made["skeletonise"].thick_vessel_mask
+    )
+    assert _graph_key(resumed_graph) == _graph_key(made_graph)
+
+
+def _rod_mask() -> np.ndarray:
+    mask = np.zeros((20, 15, 15), dtype=bool)
+    mask[2:18, 4:11, 4:11] = True
+    return mask
+
+
+def test_the_skeleton_figures_are_drawn_only_with_plots_on(tmp_path):
+    """They were written on every run, whatever visualize_results said, into a
+    folder made first: a panel run (plots off) failed at Skeletonise when the
+    plot folder could not be made, and wrote two PNGs where it could."""
+    mask_path = _write_mask(tmp_path, _rod_mask())
+    blocker = tmp_path / "not_a_folder"
+    blocker.write_text("")
+    off = settings_for(tmp_path, mask_path, visualize_results=False, plot_dir=blocker / "plots")
+
+    volume = skeletonise(off, segment(off))
+
+    assert volume.skeleton.any()
+    assert not (blocker / "plots").exists()
+
+    plots = tmp_path / "plots_on"
+    on = settings_for(tmp_path, mask_path, visualize_results=True, plot_dir=plots)
+    skeletonise(on, segment(on))
+    assert (plots / "skeleton_projection.png").is_file()
+    assert (plots / "raw_skeleton.png").is_file()
+
+
+# --- a skeleton loaded instead of made (do_skeletonize off) -----------------
+
+TUBE_VOXEL_SIZE_XYZ = (0.4, 0.5, 2.0)
+
+
+def _write_anisotropic_tube(tmp_path: Path) -> Path:
+    """A tube along x in a stack whose ImageJ metadata gives its voxel size."""
+    mask = np.zeros((12, 40, 60), dtype=np.uint8)
+    mask[4:9, 17:24, 2:58] = 255
+    path = tmp_path / "tube.tif"
+    tifffile.imwrite(
+        str(path), mask, imagej=True,
+        resolution=(1.0 / TUBE_VOXEL_SIZE_XYZ[0], 1.0 / TUBE_VOXEL_SIZE_XYZ[1]),
+        metadata={"spacing": TUBE_VOXEL_SIZE_XYZ[2], "unit": "um"},
+    )
+    return path
+
+
+def test_a_loaded_skeleton_reads_the_voxel_size_of_its_image_without_the_record(tmp_path):
+    """The panel writes a skeleton alone for a run resumed from a later tab
+    (stage_checkpoints.ensure_skeleton_artefact); loading it read the voxel
+    size from the record beside it, and with none ran on 1 um voxels."""
+    path = _write_anisotropic_tube(tmp_path)
+    made_settings = settings_for(tmp_path, path)
+    made = skeletonise(made_settings, segment(made_settings))
+    assert made.voxel_size_xyz == pytest.approx(TUBE_VOXEL_SIZE_XYZ)
+    (tmp_path / "run" / "tube_voxel_size.json").unlink()
+
+    loaded_settings = settings_for(tmp_path, path, do_skeletonize=False)
+    loaded = skeletonise(loaded_settings, segment(loaded_settings))
+
+    assert loaded.voxel_size_xyz == pytest.approx(TUBE_VOXEL_SIZE_XYZ)
+    assert loaded.voxel_size_zyx == pytest.approx(made.voxel_size_zyx)
+    assert np.array_equal(loaded.skeleton, made.skeleton)
+
+
+def test_a_loaded_skeleton_resolves_its_voxel_size_as_a_fresh_run_would(tmp_path, caplog):
+    """The record keeps the voxel size the making run resolved: an override,
+    read back as the image's metadata, outlived the override itself."""
+    import logging
+
+    path = _write_anisotropic_tube(tmp_path)
+    made_settings = settings_for(
+        tmp_path, path, voxel_size_policy="override", voxel_size_override_xyz=(1.0, 1.0, 1.0)
+    )
+    made = skeletonise(made_settings, segment(made_settings))
+    assert made.voxel_size_xyz == pytest.approx((1.0, 1.0, 1.0))
+
+    loaded_settings = settings_for(tmp_path, path, do_skeletonize=False)
+    with caplog.at_level(logging.WARNING, logger="haemolynx.pipeline.stages"):
+        loaded = skeletonise(loaded_settings, segment(loaded_settings))
+
+    fresh_settings = settings_for(tmp_path / "fresh", path)
+    fresh = skeletonise(fresh_settings, segment(fresh_settings))
+    assert loaded.voxel_size_xyz == pytest.approx(fresh.voxel_size_xyz)
+    assert loaded.voxel_size_xyz == pytest.approx(TUBE_VOXEL_SIZE_XYZ)
+    assert any("was made at a voxel size" in r.getMessage() for r in caplog.records)
+
+
+def _cropped(tmp_path, path, start_xyz, end_xyz, **overrides) -> dict:
+    return settings_for(
+        tmp_path, path, crop_on_import=True, crop_method="coordinates",
+        crop_start_xyz=start_xyz, crop_end_xyz=end_xyz, **overrides,
+    )
+
+
+def test_a_loaded_skeleton_cut_from_another_box_of_its_size_is_refused(tmp_path):
+    """Only the shape was compared: a box moved, the same size, loaded the
+    skeleton of the old box onto the new one's image."""
+    path = _write_anisotropic_tube(tmp_path)
+    made_settings = _cropped(tmp_path, path, (0, 0, 0), (39, 39, 11))
+    made = skeletonise(made_settings, segment(made_settings))
+
+    own = _cropped(tmp_path, path, (0, 0, 0), (39, 39, 11), do_skeletonize=False)
+    assert np.array_equal(skeletonise(own, segment(own)).skeleton, made.skeleton)
+
+    moved = _cropped(tmp_path, path, (10, 0, 0), (49, 39, 11), do_skeletonize=False)
+    with pytest.raises(ValueError, match="crop_on_import"):
+        skeletonise(moved, segment(moved))
+
+
+def test_a_loaded_downsampled_skeleton_is_refused_for_a_box_of_its_size(tmp_path):
+    """The whole image reduced 2x in y and x is the shape of a box half its
+    width and height: the box's run loaded the whole image's skeleton."""
+    path = _write_anisotropic_tube(tmp_path)
+    made_settings = settings_for(tmp_path, path, segmented_image_downsample="2x")
+    made = skeletonise(made_settings, segment(made_settings))
+    assert made.skeleton.shape == (12, 20, 30)
+
+    box = _cropped(tmp_path, path, (0, 0, 0), (29, 19, 11), do_skeletonize=False)
+    with pytest.raises(ValueError, match="crop_on_import"):
+        skeletonise(box, segment(box))
+
+
+def test_preflight_looks_for_the_skeleton_the_stage_loads_with_ilastik_out_of_effect(tmp_path):
+    """With ilastik's switch on but no raw image to segment, ilastik does not
+    run and the stage loads {input stem}_skeleton.npy; preflight looked for
+    input_skeleton.npy and refused the run."""
+    from haemolynx.pipeline.checks import check_cached_artefacts
+
+    output_dir = tmp_path / "run"
+    output_dir.mkdir()
+    np.save(output_dir / "vessels_skeleton.npy", np.zeros((2, 2, 2), dtype=bool))
+    settings = {
+        "input_path": tmp_path / "vessels.tif",
+        "output_dir": output_dir,
+        "do_skeletonize": False,
+        "use_ilastik_segmentation": True,
+        "raw_image_path": None,
+    }
+    assert check_cached_artefacts(settings).ok, check_cached_artefacts(settings).errors
+
+    settings["raw_image_path"] = tmp_path / "raw.tif"  # ilastik segments: its output's name
+    report = check_cached_artefacts(settings)
+    assert any("raw_segmented_skeleton.npy" in message for message in report.errors)
+
+
+def test_a_record_older_than_its_skeleton_is_not_held_against_it(tmp_path):
+    """The panel writes a skeleton alone for a resumed run, beside the record
+    of whichever run made one there before: that record says nothing of it."""
+    path = _write_anisotropic_tube(tmp_path)
+    first = _cropped(tmp_path, path, (0, 0, 0), (39, 39, 11))
+    skeletonise(first, segment(first))
+    record = tmp_path / "run" / "tube_voxel_size.json"
+    old_ns = time.time_ns() - 60_000_000_000
+    os.utime(record, ns=(old_ns, old_ns))
+
+    moved_made = _cropped(tmp_path / "other", path, (10, 0, 0), (49, 39, 11))
+    moved = skeletonise(moved_made, segment(moved_made))
+    np.save(tmp_path / "run" / "tube_skeleton.npy", np.asarray(moved.skeleton))
+
+    resumed = _cropped(tmp_path, path, (10, 0, 0), (49, 39, 11), do_skeletonize=False)
+    loaded = skeletonise(resumed, segment(resumed))
+    assert np.array_equal(loaded.skeleton, moved.skeleton)
+    assert loaded.voxel_size_xyz == pytest.approx(TUBE_VOXEL_SIZE_XYZ)
+
+
+def test_the_braid_check_labels_by_slab_under_the_low_ram_option(tmp_path, monkeypatch):
+    import haemolynx.preprocessing as preprocessing_module
+
+    captured = []
+
+    def spy(*_args, **kwargs):
+        captured.append(kwargs.get("low_memory"))
+        return []
+
+    monkeypatch.setattr(preprocessing_module, "detect_braided_thick_vessel_components", spy)
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    mask_path = _write_mask(tmp_path, mask)
+    for low_ram in (False, True):
+        settings = settings_for(
+            tmp_path / str(low_ram), mask_path, use_thick_vessel_skeletonisation=True,
+            detect_thick_vessel_braiding=True, use_memmap_loading=low_ram,
+        )
+        skeletonise(settings, segment(settings))
+    assert captured == [False, True]
+
+
+def test_a_loaded_skeleton_says_which_thick_vessel_tree_drew_it(tmp_path, caplog):
+    """The large-stack tree is drawn under the low-RAM option only, and the
+    thick region's cache key does not cover it: a skeleton made in low-RAM
+    mode with it, loaded in RAM, was bridged to the exact tree unsaid."""
+    import json
+    import logging
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True,
+        use_memmap_loading=True, memmap_directory=tmp_path / "mm",
+        skeleton_thick_vessel_large_stack_tree=True,
+    )
+    skeletonise(settings, segment(settings))
+    record = json.loads((tmp_path / "run" / "mask_voxel_size.json").read_text())
+    assert record["large_stack_thick_tree"] is True
+
+    def warnings_loading(**changes) -> list[str]:
+        caplog.clear()
+        loading = dict(settings, do_skeletonize=False, **changes)
+        with caplog.at_level(logging.WARNING, logger="haemolynx.pipeline.stages"):
+            skeletonise(loading, segment(loading))
+        return [r.getMessage() for r in caplog.records if "drew its thick vessels" in r.getMessage()]
+
+    assert warnings_loading() == []
+    (warning,) = warnings_loading(use_memmap_loading=False)
+    assert "the large-stack tree" in warning and "the exact tree" in warning
+    assert warnings_loading(use_memmap_loading=False, use_thick_vessel_skeletonisation=False) == []
+
+    # Without thickness-gated skeletonisation no tree drew it, and none is recorded.
+    plain = dict(settings, use_thick_vessel_skeletonisation=False, output_dir=tmp_path / "plain")
+    skeletonise(plain, segment(plain))
+    assert "large_stack_thick_tree" not in json.loads(
+        (tmp_path / "plain" / "mask_voxel_size.json").read_text()
+    )
+
+
+# --- second review pass ---------------------------------------------------------
+
+
+def test_a_low_ram_skeleton_loaded_is_a_copy_and_the_next_run_saves_over_it(tmp_path):
+    """The saved skeleton was mapped in place under the low-RAM option, and
+    the panel keeps a run's layers: on Windows the next run making a skeleton
+    did all the work, then could not save it over the mapped file."""
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    mask_path = _write_mask(tmp_path, mask)
+    settings = settings_for(tmp_path, mask_path, use_memmap_loading=True, memmap_directory=tmp_path / "mm")
+    made = skeletonise(settings, segment(settings))
+    skeleton_path = tmp_path / "run" / "mask_skeleton.npy"
+
+    loaded = skeletonise({**settings, "do_skeletonize": False}, segment(settings))
+    assert isinstance(loaded.skeleton, np.memmap)
+    assert Path(loaded.skeleton.filename).resolve() != skeleton_path.resolve()
+    assert np.array_equal(loaded.skeleton, np.asarray(made.skeleton))
+
+    again = skeletonise(settings, segment(settings))  # `loaded` still held
+    assert np.array_equal(np.load(skeleton_path), np.asarray(again.skeleton))
+
+
+def test_a_skeleton_that_will_not_load_is_reported_as_one_to_make_again(tmp_path):
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    mask_path = _write_mask(tmp_path, mask)
+    settings = settings_for(tmp_path, mask_path)
+    skeletonise(settings, segment(settings))
+    skeleton_path = tmp_path / "run" / "mask_skeleton.npy"
+    skeleton_path.write_bytes(skeleton_path.read_bytes()[:200])  # a save cut short
+
+    for low_ram in (False, True):
+        loaded = {**settings, "do_skeletonize": False, "use_memmap_loading": low_ram}
+        with pytest.raises(ValueError, match="cannot be read.*do_skeletonize"):
+            skeletonise(loaded, segment(loaded))
+
+
+def test_a_skeleton_save_stopped_part_way_leaves_the_last_one(tmp_path, monkeypatch):
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    mask_path = _write_mask(tmp_path, mask)
+    settings = settings_for(tmp_path, mask_path)
+    first = skeletonise(settings, segment(settings))
+    skeleton_path = tmp_path / "run" / "mask_skeleton.npy"
+    real_save = np.save
+
+    def stopped(file, array, *args, **kwargs):
+        file.write(b"\x93NUMPY half")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(np, "save", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        skeletonise(settings, segment(settings))
+    monkeypatch.setattr(np, "save", real_save)
+    assert np.array_equal(np.load(skeleton_path), np.asarray(first.skeleton))
+
+
+def test_a_loaded_skeleton_takes_the_region_a_resumed_run_carries(tmp_path, monkeypatch):
+    """A loaded .haemorun carries its thick region (PipelineResume.thick_vessel_mask);
+    with none kept beside the skeleton it was found again, minutes of work."""
+    from haemolynx.pipeline.stages import thick_vessel_region_cache
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True)
+    made = skeletonise(settings, segment(settings))
+    assert thick_vessel_region_cache(settings).discard()
+
+    real = module.thick_vessel_object_mask
+    monkeypatch.setattr(module, "thick_vessel_object_mask", _never_found)
+    loaded_settings = {**settings, "do_skeletonize": False}
+    loaded = skeletonise(
+        loaded_settings, segment(loaded_settings), thick_region=np.asarray(made.thick_vessel_mask)
+    )
+    assert np.array_equal(loaded.thick_vessel_mask, made.thick_vessel_mask)
+    # A carried region of another image's shape is not used: found again.
+    monkeypatch.setattr(module, "thick_vessel_object_mask", real)
+    other = skeletonise(loaded_settings, segment(loaded_settings), thick_region=np.ones((2, 2, 2), bool))
+    assert np.array_equal(other.thick_vessel_mask, made.thick_vessel_mask)
+
+
+def test_a_loaded_skeleton_made_from_another_mask_or_region_is_warned_about(tmp_path, caplog):
+    """The record kept the grid and the voxel size only: a skeleton made
+    before the segmentation clean-up or the thick-vessel settings changed was
+    loaded without a word, and graph building read another mask."""
+    import logging
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True)
+    skeletonise(settings, segment(settings))
+
+    def warnings_loading(**changes):
+        loaded = {**settings, "do_skeletonize": False, **changes}
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="haemolynx.pipeline.stages"):
+            skeletonise(loaded, segment(loaded))
+        return [r.getMessage() for r in caplog.records if "was made" in r.getMessage()]
+
+    assert warnings_loading() == []
+    assert any("another segmented mask" in m for m in warnings_loading(
+        segmentation_cleanup=True, segmentation_cleanup_close_gaps=True,
+    ))
+    assert any("other thick-vessel settings" in m for m in warnings_loading(
+        skeleton_thick_vessel_min_radius_um=5.0,
+    ))
+    assert any("other thick-vessel settings" in m for m in warnings_loading(
+        use_thick_vessel_skeletonisation=False,
+    ))
+
+
+def test_skeletonise_reports_its_steps_and_stops_at_one(tmp_path, monkeypatch):
+    """A cancelled panel run is stopped from its progress callback, which
+    Skeletonise never called: a cancel waited for the whole stage."""
+    from haemolynx.pipeline import stages as stages_module
+    from haemolynx.pipeline.stages import SKELETONISE_STEPS
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(tmp_path, _write_mask(tmp_path, mask))
+
+    class Steps:
+        def __init__(self, stop_at=None):
+            self.labels, self.stop_at = [], stop_at
+
+        def step(self, label, total=None, next_step=None):
+            self.labels.append((label, total))
+            if label == self.stop_at:
+                raise KeyboardInterrupt
+
+    heard = Steps()
+    skeletonise(settings, segment(settings), progress=heard)
+    assert heard.labels == [(label, len(SKELETONISE_STEPS)) for label in SKELETONISE_STEPS]
+    loaded = Steps()
+    skeletonise({**settings, "do_skeletonize": False}, segment(settings), progress=loaded)
+    assert loaded.labels == [("Skeleton loaded", 1)]
+
+    def never(*_args, **_kwargs):
+        pytest.fail("skeletonised after the run was stopped")
+
+    monkeypatch.setattr(stages_module, "_skeletonize_loaded_mask", never)
+    with pytest.raises(KeyboardInterrupt):
+        skeletonise(settings, segment(settings), progress=Steps(stop_at=SKELETONISE_STEPS[0]))
+
+
+@pytest.mark.parametrize("thick", [False, True])
+def test_the_low_ram_stage_is_the_in_ram_one_with_one_plane_slabs(tmp_path, monkeypatch, thick):
+    """The stage-level low-RAM tests used volumes far below a slab, so every
+    slab join ran as one slab. With a slab of one plane each is crossed."""
+    from haemolynx.preprocessing import memmap_support
+    from haemolynx.preprocessing import skeleton as skeleton_module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    mask_path = _write_mask(tmp_path, mask)
+    in_ram = settings_for(tmp_path / "ram", mask_path, use_thick_vessel_skeletonisation=thick)
+    expected = skeletonise(in_ram, segment(in_ram))
+
+    plane = mask.shape[1] * mask.shape[2]
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", plane)
+    monkeypatch.setattr(skeleton_module, "LOW_MEMORY_BLOCK_VOXELS", plane)
+    low = settings_for(
+        tmp_path / "low", mask_path, use_thick_vessel_skeletonisation=thick,
+        use_memmap_loading=True, memmap_directory=tmp_path / "mm",
+    )
+    got = skeletonise(low, segment(low))
+    assert memmap_support.slab_step(mask.shape) == 1
+    assert np.array_equal(np.asarray(got.skeleton), np.asarray(expected.skeleton))
+    if thick:
+        assert np.array_equal(np.asarray(got.thick_vessel_mask), np.asarray(expected.thick_vessel_mask))
+    else:
+        assert got.thick_vessel_mask is None and expected.thick_vessel_mask is None
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "setting, value, argument, expected",
+    [
+        ("skeleton_thick_vessel_min_radius_um", 5.5, "min_radius_um", 5.5),
+        ("skeleton_fill_mask_holes_before_thickness", False, "fill_mask_holes", False),
+        ("skeleton_thick_vessel_wall_absorption_um", 2.5, "wall_absorption_um", 2.5),
+        ("skeleton_thick_vessel_flake_filter_um", 3.5, "flake_filter_um", 3.5),
+        ("skeleton_thick_vessel_max_bridge_radius_multiple", 2.5, "max_bridge_radius_multiple", 2.5),
+        ("skeleton_thick_vessel_max_bridge_distance_um", 12.5, "max_bridge_distance_um", 12.5),
+        ("skeleton_thick_vessel_bridge_radius_smoothing_um", 4.5, "bridge_radius_smoothing_um", 4.5),
+        ("skeleton_thick_vessel_large_stack_tree", True, "large_stack_tree", True),
+        ("skeletonize_tile_large_components", True, "tile_large_components", True),
+        ("skeletonize_tile_max_voxels", 12_345, "tile_max_voxels", 12_345),
+        ("skeletonize_tile_halo_um", 7.0, "tile_halo_voxels", 7),
+    ],
+)
+def test_each_thick_vessel_setting_reaches_the_gated_skeletonisation(
+    tmp_path, monkeypatch, setting, value, argument, expected
+):
+    """Only the voxel-count bridge cap had a test of its wiring: any other
+    thick-vessel or tiling setting dropped on its way, or set to a constant,
+    passed every test (the optimiser's trials read the same builders)."""
+    import haemolynx.preprocessing as preprocessing_module
+
+    captured = {}
+
+    def spy(binary, **kwargs):
+        captured.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(preprocessing_module, "skeletonize_thickness_gated", spy)
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    low_ram = setting in ("skeleton_thick_vessel_large_stack_tree", "skeletonize_tile_large_components",
+                          "skeletonize_tile_max_voxels", "skeletonize_tile_halo_um")
+    changes = {setting: value, "use_thick_vessel_skeletonisation": True}
+    if low_ram:
+        changes.update(use_memmap_loading=True, memmap_directory=tmp_path / "mm")
+    if setting.startswith("skeletonize_tile_") and setting != "skeletonize_tile_large_components":
+        changes["skeletonize_tile_large_components"] = True
+    settings = settings_for(tmp_path, _write_mask(tmp_path, mask), **changes)
+    with pytest.raises(_Stop):
+        skeletonise(settings, segment(settings))
+    assert captured[argument] == expected
+
+
+@pytest.mark.parametrize(
+    "setting, value, argument",
+    [
+        ("thick_vessel_braid_factor_limit", 3.5, "braid_factor_limit"),
+        ("thick_vessel_braid_min_occupied_slices", 7, "min_occupied_slices"),
+    ],
+)
+def test_each_braid_setting_reaches_the_braid_check(tmp_path, monkeypatch, setting, value, argument):
+    import haemolynx.preprocessing as preprocessing_module
+
+    captured = {}
+
+    def spy(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(preprocessing_module, "detect_braided_thick_vessel_components", spy)
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    settings = settings_for(
+        tmp_path, _write_mask(tmp_path, mask), use_thick_vessel_skeletonisation=True,
+        detect_thick_vessel_braiding=True, **{setting: value},
+    )
+    skeletonise(settings, segment(settings))
+    assert captured[argument] == value

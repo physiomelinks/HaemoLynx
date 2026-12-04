@@ -26,7 +26,6 @@ from haemolynx.haemodynamics.haematocrit_distribution import (
     pries_secomb_daughter_haematocrit,
 )
 from haemolynx.haemodynamics.poiseuille import PoiseuilleModel
-from haemolynx.haemodynamics.resistance import build_conductance_matrix_from_graph
 
 
 def _directed(G: nx.MultiGraph, frm, to, *, diameter_um: float, flow: float, key: int = 0) -> None:
@@ -666,51 +665,55 @@ def test_bifurcating_network_produces_a_pinned_median_haematocrit_signature():
 # --- end to end through the pipeline stages ---------------------------------
 
 
+def _solve_bifurcation(distribute: bool, graph: nx.MultiGraph | None = None, progress=None, **extra):
+    """`stages.build_haemodynamic_model` + `stages.solve` on the bifurcation
+    (or on *graph*, one an earlier solve left), with haematocrit_model
+    distributed_iterative or fixed."""
+    from haemolynx.pipeline import BoundaryNodes, HaemodynamicModel, default_schema, resolve_settings
+    from haemolynx.pipeline.stages import build_haemodynamic_model, solve
+
+    schema = default_schema()
+    G = _bifurcating_network() if graph is None else graph
+    G.graph["image_voxel_size_zyx"] = (1.0, 1.0, 1.0)
+    model = HaemodynamicModel(graph=G)
+    boundaries = BoundaryNodes(
+        inlet_nodes=[0], outlet_nodes=[2, 3], resistance_node_pair=(0, 2),
+    )
+    values = {setting.name: setting.default for setting in schema}
+    values.update(
+        {
+            "run_haemodynamics": True,
+            "viscosity_law": "pries",
+            "haematocrit": 0.45,
+            "all_diams_const": False,
+            "haematocrit_model": (
+                "distributed_iterative" if distribute else "fixed"
+            ),
+            "haematocrit_distribution_max_iterations": 30,
+            "haematocrit_distribution_tolerance": 1e-3,
+            "inlet_p_bc": 1000.0,
+            "outlet_p_bc": 0.0,
+            "inlet_nodes": [0],
+            "outlet_nodes": [2, 3],
+            "do_equiv_resistance_calculation": False,
+            "diameter_by_branch_order": {"B01": 15.0, "B02": 20.0, "B03": 8.0},
+        }
+    )
+    values.update(extra)
+    settings = resolve_settings(values, schema=schema, config_path=None)
+    model = build_haemodynamic_model(settings, model, schema)
+    return solve(settings, model, boundaries, schema, progress=progress)
+
+
 def test_solve_stage_with_the_toggle_on_converges_and_changes_resistances():
     """`stages.build_haemodynamic_model` + `stages.solve`, the real call
     chain a pipeline run makes, with haematocrit_model set to
     distributed_iterative -- proving the wiring (not just the module in
     isolation) works."""
-    from haemolynx.pipeline import BoundaryNodes, HaemodynamicModel, default_schema, resolve_settings
-    from haemolynx.pipeline.stages import build_haemodynamic_model, solve
-
-    schema = default_schema()
-
-    def _run(distribute: bool):
-        G = _bifurcating_network()
-        G.graph["image_voxel_size_zyx"] = (1.0, 1.0, 1.0)
-        model = HaemodynamicModel(graph=G)
-        boundaries = BoundaryNodes(
-            inlet_nodes=[0], outlet_nodes=[2, 3], resistance_node_pair=(0, 2),
-        )
-        values = {setting.name: setting.default for setting in schema}
-        values.update(
-            {
-                "run_haemodynamics": True,
-                "viscosity_law": "pries",
-                "haematocrit": 0.45,
-                "all_diams_const": False,
-                "haematocrit_model": (
-                    "distributed_iterative" if distribute else "fixed"
-                ),
-                "haematocrit_distribution_max_iterations": 30,
-                "haematocrit_distribution_tolerance": 1e-3,
-                "inlet_p_bc": 1000.0,
-                "outlet_p_bc": 0.0,
-                "inlet_nodes": [0],
-                "outlet_nodes": [2, 3],
-                "do_equiv_resistance_calculation": False,
-                "diameter_by_branch_order": {"B01": 15.0, "B02": 20.0, "B03": 8.0},
-            }
-        )
-        settings = resolve_settings(values, schema=schema, config_path=None)
-        model = build_haemodynamic_model(settings, model, schema)
-        return solve(settings, model, boundaries, schema)
-
-    off = _run(False)
+    off = _solve_bifurcation(False)
     assert "haematocrit_distribution" not in off.statistics
 
-    on = _run(True)
+    on = _solve_bifurcation(True)
     diag = on.statistics["haematocrit_distribution"]
     assert diag["converged"] is True
     assert on.pressure is not None
@@ -721,6 +724,48 @@ def test_solve_stage_with_the_toggle_on_converges_and_changes_resistances():
     assert on.graph[1][3][0]["resistance"] != pytest.approx(
         off.graph[1][3][0]["resistance"]
     )
+
+
+@pytest.mark.parametrize("distribute", [False, True], ids=["fixed", "distributed_iterative"])
+def test_a_network_solved_again_starts_from_no_distributed_haematocrit(distribute):
+    """Regression: build_haemodynamic_model read the discharge_haematocrit an
+    earlier distributed solve left on each vessel. A solved network solved
+    again (post processed, edited or loaded) with a fixed haematocrit kept it:
+    the narrow branch's resistance came out 20% low, and the stale value went
+    on to the VTK and the red-cell statistics. Distributed again, it started
+    from the last answer rather than from the inlet haematocrit, as a fresh
+    run does."""
+    fresh = _solve_bifurcation(distribute).graph
+    again = _solve_bifurcation(distribute, graph=_solve_bifurcation(True).graph).graph
+    for edge in fresh.edges(keys=True):
+        assert again.edges[edge]["resistance"] == fresh.edges[edge]["resistance"], edge
+        assert again.edges[edge].get("discharge_haematocrit") == fresh.edges[edge].get(
+            "discharge_haematocrit"
+        ), edge
+    if not distribute:
+        assert all("discharge_haematocrit" not in data for *_e, data in again.edges(data=True))
+
+
+@pytest.mark.parametrize("distribute", [False, True], ids=["fixed", "distributed_iterative"])
+def test_the_solve_stage_records_its_haematocrit_model_and_the_vtk_carries_it(tmp_path, distribute):
+    """PLAN_dale_review_fixes.md item 5, step 2: the graph a solve leaves says
+    which haematocrit model its flows came from, beside the law, basis and
+    haematocrit its resistances record -- the run's ``haematocrit`` alone does
+    not say whether it was every vessel's or only the inlet's -- and the VTK
+    vessels file carries it in its field data, with a per-vessel discharge
+    haematocrit only where the model distributed one."""
+    pv = pytest.importorskip("pyvista")
+    from haemolynx.visualization import graph_to_vtk
+
+    expected = "distributed_iterative" if distribute else "fixed"
+    G = _solve_bifurcation(distribute).graph
+    assert G.graph["haematocrit_model"] == expected
+    assert G.graph["haematocrit"] == 0.45
+
+    vessels = pv.read(graph_to_vtk(G, tmp_path / "run")["vessels_path"])
+    assert str(vessels.field_data["haematocrit_model"][0]) == expected
+    assert float(vessels.field_data["haematocrit"][0]) == 0.45
+    assert ("discharge_haematocrit" in vessels.cell_data) is distribute
 
 
 TRIFURCATION_DIAMETERS = {"B01": 15.0, "B02": 12.0, "B03": 8.0, "B04": 10.0}
@@ -843,9 +888,10 @@ def test_the_solve_stage_divides_a_trifurcation_by_the_chosen_junction_rule():
     assert h_3 != pytest.approx(h_4)
 
 
-def test_iterate_flow_and_haematocrit_reports_the_iteration_count_honestly():
-    """A single allowed iteration cannot claim convergence -- there is
-    nothing to compare it against."""
+def test_iterate_flow_and_haematocrit_runs_at_least_two_passes():
+    """A single pass has nothing to compare against, so it could never
+    converge, and it reported a change of 0. One allowed pass runs two, and
+    the change it reports is one it measured."""
     G = _bifurcating_network()
     model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
     _seed_uniform_resistances(G, model)
@@ -861,5 +907,288 @@ def test_iterate_flow_and_haematocrit_reports_the_iteration_count_honestly():
         max_iterations=1,
         tolerance=1e-4,
     )
-    assert result["iterations"] == 1
+    # The resistances never change, so the second pass distributes the same.
+    assert (result["iterations"], result["converged"], result["max_delta"]) == (2, True, 0.0)
+
+
+def test_one_haematocrit_iteration_is_read_as_two():
+    """Old configs and runs saying 1 still load: they run the two passes the
+    setting now asks for at least."""
+    from haemolynx.pipeline import default_schema
+
+    setting = default_schema()["haematocrit_distribution_max_iterations"]
+    assert setting.minimum == 2
+    assert (setting.coerce(1), setting.coerce(5)) == (2, 5)
+
+
+def _recompute_for(G, model: PoiseuilleModel):
+    """Every edge's resistance from its own discharge haematocrit."""
+    from haemolynx.haemodynamics.poiseuille import set_edge_resistance
+
+    def _recompute():
+        for _u, _v, _key, data in G.edges(keys=True, data=True):
+            resistance = model.resistance_of_uniform_segment(
+                data["length"], data["diameter_um"],
+                haematocrit=data.get("discharge_haematocrit", 0.45),
+            )
+            set_edge_resistance(data, resistance)
+
+    return _recompute
+
+
+def _iterate(G, model, **kwargs):
+    arguments = dict(
+        recompute_resistances=_recompute_for(G, model),
+        inlet_haematocrit=0.45,
+        inlet_p_bc=1000.0,
+        outlet_p_bc=0.0,
+        inlet_nodes=[0],
+        outlet_nodes=[2, 3],
+        max_iterations=2,
+        tolerance=1e-9,
+    )
+    arguments.update(kwargs)
+    return iterate_flow_and_haematocrit(G, **arguments)
+
+
+@pytest.mark.parametrize("solver", ["dense", "sparse"])
+def test_the_returned_flows_obey_the_resistances_left_on_the_graph(solver):
+    """Regression: the loop recomputed resistances after its last solve and
+    returned that solve's flows, so a vessel's flow was not its pressure drop
+    over its reported resistance -- by a whole haematocrit update when the
+    loop stopped at its cap unconverged, as two passes at this tolerance do.
+    A final solve from the last resistances closes the gap."""
+    G = _bifurcating_network()
+    model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
+    _seed_uniform_resistances(G, model)
+
+    result = _iterate(G, model, solver=solver)
+
     assert result["converged"] is False
+    for u, v, key, data in G.edges(keys=True, data=True):
+        assert data["flow_signed"] == pytest.approx(
+            data["conductance"] * data["pressure_drop"], rel=1e-12
+        ), (u, v, key)
+    from haemolynx.haemodynamics.resistance import flow_conservation_residuals
+
+    residual = flow_conservation_residuals(G, boundary_nodes=[0, 2, 3])[1]
+    assert abs(residual) < 1e-12 * G.edges[0, 1, 0]["flow_abs"]
+    index = {node: i for i, node in enumerate(result["node_list"])}
+    for node in G.nodes:
+        assert G.nodes[node]["pressure"] == result["pressure"][index[node]]
+
+
+@pytest.mark.parametrize("final_solve, extra", [(True, 1), (False, 0)])
+def test_the_final_solve_is_one_more_solve_and_can_be_left_to_the_caller(
+    monkeypatch, final_solve, extra
+):
+    import haemolynx.haemodynamics.haematocrit_distribution as module
+
+    calls = []
+    real = module.solve_flow_from_conductance_matrix
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "solve_flow_from_conductance_matrix", counting)
+    G = _bifurcating_network()
+    model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
+    _seed_uniform_resistances(G, model)
+
+    result = _iterate(G, model, max_iterations=3, final_solve=final_solve)
+
+    assert result["iterations"] == 3
+    assert len(calls) == 3 + extra
+
+
+def test_the_sparse_solver_reaches_the_dense_fixed_point():
+    model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
+    results = {}
+    for solver in ("dense", "sparse"):
+        G = _bifurcating_network()
+        _seed_uniform_resistances(G, model)
+        result = _iterate(G, model, solver=solver, max_iterations=30, tolerance=1e-6)
+        assert result["converged"] is True
+        results[solver] = (G, result)
+    (dense_G, dense), (sparse_G, sparse) = results["dense"], results["sparse"]
+    assert sparse["iterations"] == dense["iterations"]
+    np.testing.assert_allclose(sparse["pressure"], dense["pressure"], rtol=1e-10)
+    for u, v, key, data in dense_G.edges(keys=True, data=True):
+        assert sparse_G.edges[u, v, key]["discharge_haematocrit"] == pytest.approx(
+            data["discharge_haematocrit"], rel=1e-9
+        )
+
+
+def _bifurcation_with_a_blind_stub() -> nx.MultiGraph:
+    """The bifurcation with a blind stub 1-4 (an interior dead end) off its
+    junction: one inflow, two outflows and a vessel carrying nothing."""
+    G = _bifurcating_network()
+    G.add_node(4, pos=(10.0, 0.0, 10.0))
+    G.add_edge(1, 4, key=0, length=10.0, diameter_um=6.0, branch_order="B03")
+    return G
+
+
+def test_a_blind_stub_does_not_turn_a_bifurcation_into_a_mixed_junction(monkeypatch):
+    """Regression: inside the loop's passes a blind stub's flow was the
+    pressure solve's rounding (up to about 1e-20 m^3/s on Stack A, either way),
+    so its junction had three outflows and was mixed, with no phase
+    separation. Every pass now sets the flows behind dead ends to exactly 0,
+    and the junction divides as the bifurcation it is."""
+    from haemolynx import graph as graph_module
+    from haemolynx.haemodynamics import haematocrit_distribution as module
+
+    real = module.set_edge_flows
+
+    def with_rounding(G, *args, **kwargs):
+        result = real(G, *args, **kwargs)
+        if G.has_edge(1, 4):
+            G.edges[1, 4, 0]["flow_signed"] = 1e-20  # the solve's rounding, out along the stub
+        return result
+
+    monkeypatch.setattr(module, "set_edge_flows", with_rounding)
+    model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
+    settled = {}
+    for name, G in (("stub", _bifurcation_with_a_blind_stub()), ("none", _bifurcating_network())):
+        _seed_uniform_resistances(G, model)
+        graph_module.mark_flow_solved_edges(G, [0], [2, 3])
+        result = _iterate(G, model, max_iterations=30, tolerance=1e-4)
+        assert result["non_bifurcation_junctions"] == 0, name
+        settled[name] = G
+    assert settled["stub"].edges[1, 4, 0]["flow_signed"] == 0.0
+    for edge in ((1, 2, 0), (1, 3, 0)):
+        assert settled["stub"].edges[edge]["discharge_haematocrit"] == pytest.approx(
+            settled["none"].edges[edge]["discharge_haematocrit"], abs=1e-3
+        ), edge
+    assert settled["stub"].edges[1, 3, 0]["discharge_haematocrit"] < 0.45
+
+
+def test_the_solve_stage_marks_blind_ends_before_the_haematocrit_loop(monkeypatch):
+    """The stage marks the flow states before the loop, so its passes zero
+    the stub's flow too: the stage's own call, not a hand-marked graph."""
+    from haemolynx.haemodynamics import haematocrit_distribution as module
+
+    real = module.set_edge_flows
+    seen = []
+
+    def with_rounding(G, *args, **kwargs):
+        result = real(G, *args, **kwargs)
+        if G.has_edge(1, 4):
+            G.edges[1, 4, 0]["flow_signed"] = 1e-20
+        return result
+
+    def distribute(G, **kwargs):
+        seen.append(G.edges[1, 4, 0]["flow_signed"])
+        return real_distribute(G, **kwargs)
+
+    real_distribute = module.distribute_discharge_haematocrit
+    monkeypatch.setattr(module, "set_edge_flows", with_rounding)
+    monkeypatch.setattr(module, "distribute_discharge_haematocrit", distribute)
+    solution = _solve_bifurcation(True, graph=_bifurcation_with_a_blind_stub())
+    assert seen and set(seen) == {0.0}
+    assert solution.statistics["haematocrit_distribution"]["non_bifurcation_junctions"] == 0
+
+
+def test_the_haematocrit_loop_logs_its_repeated_passes_at_debug(caplog):
+    """Regression: every pass logged the whole resistance block (formula, law,
+    one line per table entry, summary) and the flow solve's own notes at
+    INFO, so 20 passes flooded the run log. They are said once at INFO --
+    by the model built before the loop and its first solve -- and every pass
+    after at DEBUG."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="haemolynx"):
+        solution = _solve_bifurcation(True)
+    passes = solution.statistics["haematocrit_distribution"]["iterations"]
+    assert passes > 2
+
+    def said(text, level):
+        return sum(1 for r in caplog.records if r.levelno == level and text in r.getMessage())
+
+    for text in ("=== Poiseuille Resistance Calculation", "[flow-solve]"):
+        assert said(text, logging.INFO) == 1, text
+    assert said("=== Poiseuille Resistance Calculation", logging.DEBUG) == passes
+    # Each pass after the first, and the final solve.
+    assert said("[flow-solve]", logging.DEBUG) == passes
+    assert said("[haematocrit-distribution] iteration", logging.INFO) == passes - 1
+
+
+
+class _Reporter:
+    """A stage's progress reporter: records each step, and raises as a
+    watching panel's callback does once its run is asked to stop."""
+
+    def __init__(self, stop_at: str | None = None):
+        self.steps, self.stop_at = [], stop_at
+
+    def step(self, label, total=None, next_step=None):
+        self.steps.append(label)
+        if label == self.stop_at:
+            raise KeyboardInterrupt(label)
+
+
+def test_the_solve_reports_each_haematocrit_pass_and_can_be_stopped_between_them():
+    """The haematocrit loop, and the two-point resistance after it, ran
+    inside one stage with nothing reported: the panel showed no progress, and
+    could stop a run only once the whole stage had finished. Each pass is
+    reported, and a stop asked for during one ends the loop there."""
+    reporter = _Reporter()
+    solution = _solve_bifurcation(True, progress=reporter)
+    passes = solution.statistics["haematocrit_distribution"]["iterations"]
+    assert reporter.steps == [f"Haematocrit pass {n}" for n in range(1, passes + 1)]
+
+    stopping = _Reporter(stop_at="Haematocrit pass 2")
+    with pytest.raises(KeyboardInterrupt):
+        _solve_bifurcation(True, progress=stopping)
+    assert stopping.steps == ["Haematocrit pass 1", "Haematocrit pass 2"]
+
+
+def test_a_run_hands_the_solve_its_stage_reporter(monkeypatch):
+    """run_pipeline_stages gives the solve the reporter of its own stage, so
+    the steps above reach the progress callback as the solve's."""
+    from types import SimpleNamespace
+
+    from haemolynx.pipeline import run_pipeline_stages, stages
+    from haemolynx.pipeline.progress import STAGES, STEP
+
+    for stage in STAGES:
+        if stage.call and stage.call != "solve":
+            monkeypatch.setattr(stages, stage.call, lambda *a, **k: SimpleNamespace(
+                graph=None, large_arteriole_mask=None, large_venule_mask=None))
+
+    def solve(settings, model, boundaries, schema, progress=None):
+        progress.step("Haematocrit pass 1")
+        return SimpleNamespace(graph=None)
+
+    monkeypatch.setattr(stages, "solve", solve)
+    events = []
+    run_pipeline_stages({}, schema=None, progress=events.append)
+    assert [(e.stage, e.step) for e in events if e.kind == STEP] == [("solve", "Haematocrit pass 1")]
+
+
+
+def test_custom_edges_and_bridges_keep_their_resistances_through_the_haematocrit_loop():
+    """Every resistance pass of the loop must end with the final overrides,
+    as the build before it does: a custom edge at its fixed width (with the
+    haematocrit the loop gave it) and a thick-vessel bridge at the negligible
+    value. Without them the loop reverted the custom edge to its own width,
+    and no test noticed."""
+    from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
+    from haemolynx.haemodynamics.apply import ZERO_RESISTANCE_FRACTION
+
+    G = _bifurcating_network()
+    del G.edges[0, 1, 0]["branch_order"]
+    G.edges[0, 1, 0][IS_ZERO_RESISTANCE] = True  # the inlet's vessel, as a bridge
+    # A custom edge is always 6 um wide (DIAMETER_DEFAULTS); its own is 8.
+    solution = _solve_bifurcation(True, graph=G, custom_edges=[(1, 3)])
+    assert solution.statistics["haematocrit_distribution"]["iterations"] > 1
+    model = PoiseuilleModel(40.0, 100.0, viscosity_law="pries", haematocrit=0.45)
+    custom = G.edges[1, 3, 0]
+    assert custom["resistance"] == pytest.approx(
+        model.resistance_of_uniform_segment(
+            custom["length"], 6.0, haematocrit=custom["discharge_haematocrit"]
+        ),
+        rel=1e-12,
+    )
+    vessels = [d["resistance"] for *_e, d in G.edges(data=True) if not d.get(IS_ZERO_RESISTANCE)]
+    assert G.edges[0, 1, 0]["resistance"] == pytest.approx(min(vessels) * ZERO_RESISTANCE_FRACTION, rel=1e-12)

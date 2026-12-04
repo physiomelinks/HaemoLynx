@@ -12,7 +12,7 @@ import pytest
 
 from haemolynx.gui._widget import FORCED_HIDDEN_SETTINGS
 from haemolynx.gui.boundary_picking import ROLES, role_settings, shared_settings
-from haemolynx.gui.form import SHARED_ILASTIK_SETTING_SET
+from haemolynx.gui.form import HOSTED_CLASSIFIER_SETTING_SET, SHARED_ILASTIK_SETTING_SET
 from haemolynx.gui.layout import (
     ADVANCED_GROUPS,
     ADVANCED_TITLES,
@@ -40,7 +40,9 @@ def _tab_names(tab) -> list[str]:
     names = [
         field.name
         for field in tab.fields
-        if field.name not in SHARED_ILASTIK_SETTING_SET and field.name not in FORCED_HIDDEN
+        if field.name not in SHARED_ILASTIK_SETTING_SET
+        and field.name not in HOSTED_CLASSIFIER_SETTING_SET
+        and field.name not in FORCED_HIDDEN
     ]
     if tab.stage.call == "assign_boundaries":
         placed = {n for role in ROLES for n in role_settings(role)} | set(shared_settings())
@@ -176,6 +178,25 @@ def test_viscosity_law_and_do_fwhm_measurement_stay_ordinary_rows():
     assert "viscosity_law" in haemodynamics.box("blood_model").rows
 
 
+def test_the_pries_override_is_behind_a_button_under_the_viscosity_law():
+    """The override sits on the Haemodynamics tab, behind its own Advanced
+    button directly under the law it overrides, and its dropdown names each
+    form by its paper."""
+    from haemolynx.gui.form import CHOICE_VALUE_LABELS
+
+    _tab, haemodynamics = LAYOUTS["build_haemodynamic_model"]
+    override = haemodynamics.disclosure_of("pries_viscosity_form")
+    assert override is not None
+    assert override.anchor == "viscosity_law"
+    assert override.title == "Advanced viscosity settings"
+    assert "pries_viscosity_form" in haemodynamics.box("blood_model").names
+    labels = CHOICE_VALUE_LABELS["pries_viscosity_form"]
+    assert set(labels) == set(SCHEMA["pries_viscosity_form"].choices)
+    assert labels["in_vivo_1994"] == "In vivo (Pries et al., 1994)"
+    assert labels["in_vivo_2005"] == "In vivo (Pries and Secomb, 2005)"
+    assert labels["in_vitro_1992"] == "In vitro (Pries et al., 1992)"
+
+
 def test_the_decoy_check_is_behind_a_button_under_do_fwhm_measurement():
     _tab, layout = LAYOUTS["assign_diameters"]
     decoy = layout.disclosure_of("fwhm_decoy_check")
@@ -197,7 +218,7 @@ def test_fwhm_buttons_nest_one_level_per_toggle():
     decoy = layout.disclosure_of("fwhm_decoy_check")
     raw = layout.disclosure_of("raw_section_min_lumen_contrast")
     assert (fwhm.anchor, decoy.anchor, raw.anchor) == (
-        "use_fwhm_edge_diameters",
+        "measure_diameters_from_raw_image",
         "do_fwhm_measurement",
         "use_raw_section_fallback",
     )
@@ -233,6 +254,88 @@ def test_tiling_goes_behind_the_skeletonise_button_although_it_needs_low_ram():
     tiling = layout.disclosure_of("skeletonize_tile_large_components")
     assert tiling.anchor == "do_skeletonize"
     assert {"skeletonize_tile_max_voxels", "skeletonize_tile_halo_um"} <= set(tiling.names)
+
+
+def _row_shows(name: str, values) -> bool:
+    """Whether the panel shows *name*'s row for *values*, hidden or greyed
+    as it decides it (``row_shows``)."""
+    from haemolynx.gui.form import field_for, gate_defaults_for, path_gates_for, unmet_chain
+
+    field = field_for(
+        SCHEMA[name], values.get(name),
+        path_gates=path_gates_for(SCHEMA, name), gate_defaults=gate_defaults_for(SCHEMA, name),
+    )
+    return field.is_visible(values, unmet_chain(SCHEMA, name, values))
+
+
+def _row_usable(name: str, values) -> bool:
+    """Shown and not greyed: every gate above it holds (``chain_met``)."""
+    from haemolynx.gui.form import chain_met
+
+    return _row_shows(name, values) and chain_met(SCHEMA, name, values)
+
+
+#: Rows a stage after skeletonising reads (PLAN_bridging.md F8): the bridge
+#: gate's three, the graph-building rules that need it, and the thick-vessel
+#: split's, with the region read back beside a loaded skeleton.
+_READ_WITH_A_LOADED_SKELETON = (
+    "bridge_require_mask_support", "bridge_max_background_gap_um", "bridge_min_mask_fraction",
+    "facing_dead_end_max_gap_um", "remove_short_loops_under_um", "extend_dead_ends_to_faces",
+    "trace_on_dead_ends", "join_dead_ends_to_vessel_sides",
+    "use_thick_vessel_skeletonisation", "skeleton_thick_vessel_min_radius_um",
+    "thick_vessel_fill_centreline_gaps", "thick_vessel_extend_centreline_ends",
+    "thick_bridge_centreline_tolerance_um",
+)
+
+
+def test_with_do_skeletonize_off_the_rows_later_stages_read_are_laid_out_and_shown():
+    """PLAN_bridging.md Phase 3: a run loading its saved skeleton hid every
+    bridging row (and the thick-vessel split's) while graph building went on
+    reading them. Each is still laid out and usable (shown, not greyed) with
+    do_skeletonize off, and the button it sits behind shows; the thin-arm
+    join, read only while skeletonising, is not."""
+    values = SCHEMA.defaults()
+    values.update(do_skeletonize=False, use_thick_vessel_skeletonisation=True)
+    placed = {name for _tab, layout in LAYOUTS.values() for name in layout.names}
+
+    for name in _READ_WITH_A_LOADED_SKELETON:
+        assert name in placed, name
+        assert _row_usable(name, values), name
+        for _tab, layout in LAYOUTS.values():
+            disclosure = layout.disclosure_of(name) if name in layout.names else None
+            if disclosure is not None:
+                assert any(_row_shows(n, values) for n in disclosure.names), (name, disclosure.title)
+    assert not _row_usable("skeleton_thick_vessel_max_bridge_radius_multiple", values)
+    assert _row_usable("skeleton_thick_vessel_max_bridge_radius_multiple", {**values, "do_skeletonize": True})
+
+
+def test_the_short_loop_rows_stay_behind_the_graph_building_button():
+    """Read by post processing too, they no longer need do_graph_building,
+    and would have dropped under the tab's Checks button."""
+    _tab, layout = LAYOUTS["build_network"]
+    for name in ("remove_short_loops_under_um", "short_loop_keep_hole_over_um"):
+        assert layout.disclosure_of(name).anchor == "do_graph_building"
+    values = {**SCHEMA.defaults(), "do_graph_building": False}
+    assert _row_usable("remove_short_loops_under_um", values)
+    assert _row_usable("min_stub_length", values)
+    assert not _row_usable("cluster_collapse_distance", values)
+
+
+def test_the_thick_vessel_split_rows_sit_behind_the_graph_building_button():
+    """Regression: needing a Skeletonise row and nothing on the Graph tab, the
+    thick-vessel split's three rows fell under the tab's Checks button,
+    though they change the graph. They sit with graph building's own, under
+    a heading of their own, and stay usable with a loaded graph."""
+    _tab, layout = LAYOUTS["build_network"]
+    split = ("thick_vessel_fill_centreline_gaps", "thick_vessel_extend_centreline_ends",
+             "thick_bridge_centreline_tolerance_um")
+    for name in split:
+        disclosure = layout.disclosure_of(name)
+        assert disclosure.anchor == "do_graph_building", name
+        assert dict(disclosure.groups)["Thick vessels"] == split
+    assert not set(split) & set(layout.disclosure_of("detect_cartwheel_hub_artifacts").names)
+    values = {**SCHEMA.defaults(), "do_graph_building": False, "use_thick_vessel_skeletonisation": True}
+    assert all(_row_usable(name, values) for name in split)
 
 
 def test_thick_vessel_mask_restriction_moved_to_skeletonise():
@@ -295,13 +398,75 @@ def test_the_haemodynamics_tab_leads_with_its_master_toggle():
     assert splitting.title == "Advanced junction splitting"
 
 
-def test_the_export_tab_leads_with_where_the_outputs_go():
+def test_where_the_outputs_go_is_its_own_box_on_the_input_tab():
+    """Every output goes into that folder, not only the VTK files, so it sits
+    with the inputs rather than on Export."""
+    _tab, layout = LAYOUTS["segment"]
+    keys = [box.key for box in layout.boxes]
+    output = layout.boxes[keys.index("output")]
+    assert output.title == "Output" and output.rows == ("output_dir",)
+    assert keys.index("output") == keys.index("raw_input") + 1
+    assert "output_dir" not in LAYOUTS["export_results"][1].names
+
+
+def test_the_two_ways_to_segment_share_a_run_segmentation_box_above_the_pause():
+    """ilastik's project, then the panel's own classifier, in a box of their
+    own; the pause before post processing below it, apart."""
+    _tab, layout = LAYOUTS["segment"]
+    keys = [box.key for box in layout.boxes]
+    segmentation = layout.box("run_segmentation")
+    assert segmentation.title == "Run segmentation"
+    assert segmentation.rows == (
+        "use_ilastik_segmentation",
+        "ilastik_classifier_path",
+        "ilastik_vessel_label",
+        "use_pixel_classifier_segmentation",
+        "pixel_classifier_path",
+    )
+    assert layout.box("input").rows[0] == "mid_run_postprocessing"
+    assert keys.index("input") == keys.index("run_segmentation") + 1
+
+
+def test_the_low_ram_option_leads_the_input_tab():
+    _tab, layout = LAYOUTS["segment"]
+    assert layout.boxes[0].key == "memory" and layout.boxes[0].rows == ("use_memmap_loading",)
+
+
+def test_the_classifiers_advanced_rows_hang_under_its_switch():
+    """Shown only while the panel's classifier is chosen; the pericyte and
+    block classifiers are not on the Input tab at all (hosted where read)."""
+    _tab, layout = LAYOUTS["segment"]
+    downsample = layout.disclosure_of("pixel_classifier_downsample")
+    assert downsample.anchor == "use_pixel_classifier_segmentation"
+    assert downsample.names == ("pixel_classifier_downsample",)
+    assert downsample in layout.box("run_segmentation").disclosures
+    for name in HOSTED_CLASSIFIER_SETTING_SET:
+        assert name not in layout.names, name
+
+
+def test_the_export_tab_leads_with_the_vtk_export():
     _tab, layout = LAYOUTS["export_results"]
-    assert layout.boxes[0].rows[0] == "vtk_output_prefix"
-    assert layout.disclosure_of("visualize_vtk").anchor == "vtk_export"
-    plots = layout.disclosure_of("show_plots_in_ide")
+    assert layout.boxes[0].rows[0] == "vtk_export"
+    plots = layout.disclosure_of("visualize_results")
     assert plots.anchor is None
     assert {"visualize_results", "base_plot_dir", "verbose_logging"} <= set(plots.names)
+
+
+def test_the_export_tab_offers_no_setting_that_opens_a_window():
+    """A panel run is on a worker thread: a plot or VTK window there is built
+    outside the GUI thread, and "Hold IDE plots open" held the run for ever."""
+    from haemolynx.gui._widget import OPENS_A_WINDOW
+
+    assert set(OPENS_A_WINDOW) == {
+        "interactive_plots", "show_plots_in_ide", "ide_plot_mode", "hold_ide_plots_open", "visualize_vtk",
+    }
+    for name, value in OPENS_A_WINDOW.items():
+        assert FORCED_HIDDEN_SETTINGS[name] == value == SCHEMA[name].default, name
+    _tab, layout = LAYOUTS["export_results"]
+    shown = {name for box in layout.boxes for name in box.rows} | {
+        name for disclosure in layout.disclosures for name in disclosure.names
+    }
+    assert not shown & set(OPENS_A_WINDOW)
 
 
 def test_boundaries_box_each_mask_kind_by_its_own_toggle():
@@ -312,8 +477,16 @@ def test_boundaries_box_each_mask_kind_by_its_own_toggle():
         "vessel_masks",
         "large_vessel_masks",
         "small_vessel_masks",
+        "vessel_size_classes",
         "boundary_nodes",
     ]
+    # The masks' alternative, a size convention, in a box of its own.
+    assert layout.box("vessel_size_classes").names == (
+        "classify_vessels_by_size",
+        "vessel_size_mid_min_diameter_um",
+        "vessel_size_wide_min_diameter_um",
+    )
+    assert layout.box("vessel_size_classes").disclosures == ()
     if "boundary_other" in keys:
         assert keys.index("boundary_other") < keys.index("boundary_nodes")
     large = layout.box("large_vessel_masks")
@@ -353,6 +526,38 @@ def test_an_unplaced_boundaries_setting_gets_its_own_button_not_the_node_ids():
     other = layout.disclosure_of("open_end_distance")
     assert other.title == "Advanced boundary settings"
     assert "open_end_distance" not in layout.box("boundary_nodes").names
+
+
+def test_the_input_tab_boxes_the_segmented_file_and_the_raw_file_apart():
+    _tab, layout = LAYOUTS["segment"]
+    assert [(b.key, b.title) for b in layout.boxes[:7]] == [
+        ("memory", "Memory"),
+        ("segmented_input", "Segmented file input"),
+        ("raw_input", "Raw file input"),
+        ("output", "Output"),
+        ("run_segmentation", "Run segmentation"),
+        ("input", None),
+        ("voxel_size", "Voxel size and axes"),
+    ]
+    assert layout.box("segmented_input").rows == (
+        "network_source",
+        "synthetic_template_path",
+        "synthetic_template_source",
+        "input_path",
+        "segmentation_source",
+        "segmented_image_downsample",
+    )
+    assert layout.box("raw_input").rows == (
+        "raw_image_path",
+        "raw_image_channel",
+        "raw_image_stain",
+        "raw_image_downsample",
+    )
+    # The synthetic network's Advanced button stays under the Input choice,
+    # not a loose box-level button among the ilastik rows.
+    synthetic = layout.disclosure_of("synthetic_seed")
+    assert synthetic.anchor == "network_source"
+    assert synthetic in layout.box("segmented_input").disclosures
 
 
 def test_the_input_tab_puts_the_voxel_size_policy_above_its_override():
@@ -506,3 +711,40 @@ def test_box_names_include_the_rows_behind_its_buttons():
     )
     assert box.names == ("a", "b", "c")
     assert box.rows == ("a",)
+
+
+def test_the_red_cell_volume_sits_beside_the_haematocrit_as_an_ordinary_row():
+    """The mean cell volume the red-cell flux is counted by is a blood
+    property like the haematocrit, so it is the row under it in the blood
+    model box, not behind an Advanced button."""
+    assert not SCHEMA["red_cell_volume_fl"].advanced
+    _tab, haemodynamics = LAYOUTS["build_haemodynamic_model"]
+    names = list(haemodynamics.box("blood_model").names)
+    assert names.index("red_cell_volume_fl") == names.index("haematocrit") + 1
+    assert "red_cell_volume_fl" in haemodynamics.box("blood_model").rows
+
+
+def test_the_skeletonise_checks_grey_under_low_ram_and_stay_behind_checks():
+    """The skeleton/mask checks are skipped under the low-RAM option, and
+    tiling is read only while a skeleton is made: their rows were live
+    whatever those said. Greyed now, and still where they were on the tab."""
+    from haemolynx.gui.form import unmet_chain
+
+    _tab, layout = LAYOUTS["skeletonise"]
+    behind = {d.key: set(d.names) for box in layout.boxes for d in box.disclosures}
+    checks = {"skeleton_mask_consistency_warn_below", "missing_vessel_min_voxels",
+              "skeleton_missing_vessel_warn_below"}
+    tiling = {"skeletonize_tile_large_components", "skeletonize_tile_max_voxels",
+              "skeletonize_tile_halo_um"}
+    assert checks <= behind["skeletonise:box:pipeline_stages"]
+    assert tiling <= behind["skeletonise:do_skeletonize"]
+
+    values = SCHEMA.defaults()
+    assert not any(unmet_chain(SCHEMA, name, values) for name in checks)
+    low_ram = {**values, "use_memmap_loading": True}
+    assert all(unmet_chain(SCHEMA, name, low_ram) for name in checks)
+
+    tiled = {**low_ram, "skeletonize_tile_large_components": True}
+    assert not any(unmet_chain(SCHEMA, name, tiled) for name in tiling)
+    loaded = {**tiled, "do_skeletonize": False}
+    assert all("do_skeletonize" in unmet_chain(SCHEMA, name, loaded) for name in tiling)

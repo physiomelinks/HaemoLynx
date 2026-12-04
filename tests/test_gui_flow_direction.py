@@ -2,13 +2,24 @@
 always added after a solve with signed flows -- there is no toggle."""
 from __future__ import annotations
 
+import importlib.util
 from types import SimpleNamespace
 
 import networkx as nx
 import numpy as np
 import pytest
 
-from haemolynx.gui.results import FLOW_DIRECTION, VESSEL_LABELS, VESSELS, ResultLayers
+from haemolynx.gui.results import (
+    FLOW_ARROW_COLOUR,
+    FLOW_ARROW_DIAMETERS,
+    FLOW_ARROW_MIN_WIDTH_UM,
+    FLOW_DIRECTION,
+    VESSEL_LABELS,
+    VESSELS,
+    ResultLayers,
+    drawn_on_top,
+    perturbation_flow_direction_layer_name,
+)
 from haemolynx.gui.tabs import assign_to_stages
 from haemolynx.pipeline import default_schema
 from haemolynx.visualization.flow_direction import (
@@ -20,6 +31,14 @@ from haemolynx.visualization.flow_direction import (
     flow_direction_vectors,
     flow_heading_deg,
 )
+
+
+def _colormap_name(layer) -> str | None:
+    """The map on *layer* as the panel names it: the panel colours through a
+    grey-NaN copy of each map (see ``_widget._grey_nan_colormap``)."""
+    from haemolynx.gui._widget import _colormap_name as name_of
+
+    return name_of(layer)
 
 
 def _two_node_edge(*, flow_signed: float, voxels=None) -> nx.MultiGraph:
@@ -215,7 +234,7 @@ def test_flow_direction_components_finite_in_features():
     graph.add_edge(
         0, 1, key=0,
         voxels=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
-        flow_signed=1e-16, flow_abs=1e-16,
+        flow_signed=1e-6, flow_abs=1e-6,  # small, but above the arrow floor
     )
     graph.add_edge(
         1, 2, key=0,
@@ -248,8 +267,10 @@ def test_flow_direction_layer_always_renders_when_flows_exist():
     assert spec.name == FLOW_DIRECTION
     assert spec.kind == "vectors"
     assert len(spec.data) == 1
-    assert spec.colour_by == "flow_dir_rgb"
-    assert spec.colour_kind == "direct"
+    # One colour, over a network coloured by flow; the 3D direction map is
+    # still there to colour by.
+    assert spec.colour_by is None
+    assert spec.options["edge_color"] == FLOW_ARROW_COLOUR
     assert spec.contrast_limits is None
     assert spec.features["flow_abs"].tolist() == [1.25]
     assert "flow_dir_rgb" in spec.features
@@ -272,6 +293,89 @@ def test_flow_direction_layer_uses_flow_arrow_scale_setting():
     assert [s.name for s in group.layers] == [VESSELS, VESSEL_LABELS, FLOW_DIRECTION]
     spec = next(s for s in group.layers if s.name == FLOW_DIRECTION)
     assert spec.options["length"] == 2.5
+
+
+def _vessels_of_widths(widths, *, length: float = 100.0) -> nx.MultiGraph:
+    """One vessel per width, each *length* µm along +z and carrying flow."""
+    graph = nx.MultiGraph()
+    for index, width in enumerate(widths):
+        start = np.array([0.0, 20.0 * index, 0.0])
+        end = start + np.array([length, 0.0, 0.0])
+        graph.add_node(2 * index, pos=start)
+        graph.add_node(2 * index + 1, pos=end)
+        graph.add_edge(2 * index, 2 * index + 1, key=0, voxels=[start.tolist(), end.tolist()],
+                       length=length, flow_signed=1e-12, flow_abs=1e-12, diameter_um=width)
+    return graph
+
+
+def _arrow_lengths(vectors) -> np.ndarray:
+    return np.linalg.norm(np.asarray(vectors)[:, 1], axis=1)
+
+
+def test_an_arrow_is_as_long_as_its_vessel_is_wide_up_to_half_its_length():
+    """Every arrow was a fifth of the median vessel's length (18 µm here)
+    whatever its vessel's width; drawn over tubes, a capillary-sized arrow on
+    an artery was a speck. Each now runs FLOW_ARROW_DIAMETERS of its own
+    vessel's diameters where that is longer, but never past half the vessel."""
+    graph = _vessels_of_widths([4.0, 20.0, 80.0])
+    uniform, _features = flow_direction_vectors(graph)
+    np.testing.assert_allclose(_arrow_lengths(uniform), [18.0, 18.0, 18.0])
+
+    sized, _features = flow_direction_vectors(graph, arrow_diameter_scale=2.0)
+    # 4 um: 8 < 18, the uniform length; 20 um: 40; 80 um: 160, cut to 50.
+    np.testing.assert_allclose(_arrow_lengths(sized), [18.0, 40.0, 50.0])
+    # Same anchors and directions: only the lengths change.
+    np.testing.assert_allclose(np.asarray(sized)[:, 0], np.asarray(uniform)[:, 0])
+
+
+def test_a_vessel_with_no_width_keeps_the_uniform_arrow():
+    graph = _vessels_of_widths([20.0, 20.0])
+    for _u, _v, _key, data in graph.edges(keys=True, data=True):
+        data["diameter_um"] = None
+        break
+    sized, _features = flow_direction_vectors(graph, arrow_diameter_scale=2.0)
+    np.testing.assert_allclose(sorted(_arrow_lengths(sized)), [18.0, 40.0])
+
+
+def test_flow_arrows_follow_the_vessels_widths_and_go_over_the_tubes():
+    """The layer asks for arrows FLOW_ARROW_DIAMETERS of their vessels long,
+    heads half the median vessel's width wide (never under the width they had
+    before), drawn without a depth test -- the tubes hid every one -- and kept
+    over the tubes, a perturbation's arrows too."""
+    graph = _vessels_of_widths([4.0, 20.0, 80.0])
+    spec = next(
+        s for s in _built_with_flows(graph).stage_finished("export_results", SimpleNamespace()).layers
+        if s.name == FLOW_DIRECTION
+    )
+    np.testing.assert_allclose(_arrow_lengths(spec.data), [18.0, FLOW_ARROW_DIAMETERS * 20.0, 50.0])
+    assert spec.options["edge_width"] == pytest.approx(10.0), "half the median width, 20 um"
+    assert spec.options["blending"] == "translucent_no_depth"
+
+    capillaries = _vessels_of_widths([1.0, 1.0])
+    spec = next(
+        s for s in _built_with_flows(capillaries).stage_finished("export_results", SimpleNamespace()).layers
+        if s.name == FLOW_DIRECTION
+    )
+    assert spec.options["edge_width"] == FLOW_ARROW_MIN_WIDTH_UM
+
+    assert drawn_on_top(FLOW_DIRECTION)
+    assert drawn_on_top(perturbation_flow_direction_layer_name("art_dilate_20"))
+    assert not drawn_on_top(VESSELS)
+    assert not drawn_on_top("flow direction"), "a user's layer is not ours"
+
+
+def test_the_flow_arrows_start_hidden_and_then_keep_what_the_user_chose():
+    """Over every tube, a network's thousand arrows are a lot to open a run
+    with: hidden the first time, and afterwards each export keeps the
+    layer as the user left it (a spec shown keeps what is on screen)."""
+    results = _built_with_flows(_two_node_edge(flow_signed=1.0))
+
+    def arrows():
+        group = results.stage_finished("export_results", SimpleNamespace())
+        return next(s for s in group.layers if s.name == FLOW_DIRECTION)
+
+    assert arrows().visible is False
+    assert arrows().visible is True
 
 
 def test_flow_direction_layer_emits_nothing_without_flows():
@@ -377,6 +481,16 @@ def test_flow_direction_colouring_lives_on_export_tab():
     assert owner["flow_direction_colouring"] == "10. Export"
 
 
+def _builds_a_viewer(test):
+    """A test taking ``make_napari_viewer`` builds a real viewer: a gui test,
+    run by the napari-gui job and skipped where napari is not installed (every
+    other job; the fixture is napari's own)."""
+    needs_napari = pytest.mark.skipif(
+        importlib.util.find_spec("napari") is None, reason="needs napari"
+    )
+    return pytest.mark.gui(needs_napari(test))
+
+
 def _perpendicular_arrow_graph() -> nx.MultiGraph:
     """Two edges from the origin: one along +z, one along +y (physical z,y,x)."""
     graph = nx.MultiGraph()
@@ -441,6 +555,7 @@ def _heading_colours_for_graphs(make_napari_viewer, *graphs) -> list[np.ndarray]
     return colours
 
 
+@_builds_a_viewer
 def test_flow_heading_y_opposite_colours_differ(make_napari_viewer):
     pos, neg = _heading_colours_for_graphs(
         make_napari_viewer,
@@ -450,6 +565,7 @@ def test_flow_heading_y_opposite_colours_differ(make_napari_viewer):
     assert not np.allclose(pos, neg, atol=0.02)
 
 
+@_builds_a_viewer
 def test_flow_heading_x_opposite_colours_differ(make_napari_viewer):
     pos, neg = _heading_colours_for_graphs(
         make_napari_viewer,
@@ -459,6 +575,7 @@ def test_flow_heading_x_opposite_colours_differ(make_napari_viewer):
     assert not np.allclose(pos, neg, atol=0.02)
 
 
+@_builds_a_viewer
 def test_flow_heading_z_vertical_colours_differ(make_napari_viewer):
     pos, neg = _heading_colours_for_graphs(
         make_napari_viewer,
@@ -468,6 +585,7 @@ def test_flow_heading_z_vertical_colours_differ(make_napari_viewer):
     assert not np.allclose(pos, neg, atol=0.02)
 
 
+@_builds_a_viewer
 def test_flow_heading_deg_uses_fixed_clim(make_napari_viewer):
     from haemolynx.gui._widget import _apply_layers, _colour_layer
 
@@ -481,6 +599,7 @@ def test_flow_heading_deg_uses_fixed_clim(make_napari_viewer):
     assert layer.edge_contrast_limits == pytest.approx((0.0, 360.0))
 
 
+@_builds_a_viewer
 def test_flow_dir_z_colour_distinguishes_perpendicular_arrows(make_napari_viewer):
     """Axis-aligned +z and +y arrows must differ when coloured by flow_dir_z."""
     from haemolynx.gui._widget import _apply_layers, _colour_layer
@@ -502,6 +621,7 @@ def test_flow_dir_z_colour_distinguishes_perpendicular_arrows(make_napari_viewer
     assert layer.edge_contrast_limits == pytest.approx((-1.0, 1.0))
 
 
+@_builds_a_viewer
 def test_flow_direction_combo_colours_by_flow_dir_z(make_napari_viewer):
     """Colour-by combo re-applies diverging limits without re-running export."""
     from haemolynx.gui._widget import _apply_layers, _attach_colour_scale, _layer_controls
@@ -523,7 +643,7 @@ def test_flow_direction_combo_colours_by_flow_dir_z(make_napari_viewer):
 
 
 def _rgb_for_axis_graph(make_napari_viewer, along: str, flow_sign: int) -> np.ndarray:
-    from haemolynx.gui._widget import _apply_layers
+    from haemolynx.gui._widget import _apply_layers, _colour_layer
 
     graph = _axis_arrow_graph(along=along, flow_sign=flow_sign)
     results = _built_with_flows(graph)
@@ -531,31 +651,68 @@ def _rgb_for_axis_graph(make_napari_viewer, along: str, flow_sign: int) -> np.nd
     viewer = make_napari_viewer()
     _apply_layers(viewer, group)
     layer = viewer.layers[FLOW_DIRECTION]
+    _colour_layer(layer, "flow_dir_rgb", "direct")
     assert layer.edge_color_mode == "direct"
     return np.asarray(layer.edge_color, dtype=float)[0]
 
 
-def test_flow_direction_layer_defaults_to_3d_rgb(make_napari_viewer):
-    """Default colour-by is the 3D RGB map, not 2D heading or a 1D LUT."""
-    from haemolynx.gui._widget import _active_column, _apply_layers
+@_builds_a_viewer
+def test_flow_direction_layer_defaults_to_one_colour_with_rgb_a_pick_away(make_napari_viewer):
+    """Over a network coloured by flow the arrows are one colour, saying which
+    way and nothing else; the 3D RGB map (R=x, G=y, B=z) is a pick away."""
+    from haemolynx.gui._widget import _active_column, _apply_layers, _colour_layer
 
     graph = _two_node_edge(flow_signed=1.0)
     results = _built_with_flows(graph)
     group = results.stage_finished("export_results", SimpleNamespace())
     spec = next(s for s in group.layers if s.name == FLOW_DIRECTION)
-    assert spec.colour_by == "flow_dir_rgb"
-    assert spec.colour_kind == "direct"
+    assert spec.colour_by is None
 
     viewer = make_napari_viewer()
     _apply_layers(viewer, group)
     layer = viewer.layers[FLOW_DIRECTION]
+    assert _active_column(layer) is None
+    np.testing.assert_allclose(np.asarray(layer.edge_color, dtype=float)[0], (1.0, 1.0, 1.0, 1.0))
+
+    _colour_layer(layer, "flow_dir_rgb", "direct")
     assert _active_column(layer) == "flow_dir_rgb"
-    assert layer.edge_color_mode == "direct"
     colour = np.asarray(layer.edge_color, dtype=float)[0, :3]
     # +z → blue-ish (R=x, G=y, B=z).
     np.testing.assert_allclose(colour, (0.5, 0.5, 1.0), atol=0.05)
 
 
+@_builds_a_viewer
+def test_flow_arrows_are_drawn_over_the_vessel_tubes(make_napari_viewer):
+    """Each arrow lies along its vessel's centreline, inside the tube, which
+    hid every one of them while they were depth-tested: they go without the
+    depth test and after the tubes in the layer list, under the terminal
+    nodes."""
+    from haemolynx.gui._widget import _apply_layers
+    from haemolynx.gui.results import BOUNDARY_NODES, VESSEL_TUBES
+
+    graph = _two_node_edge(flow_signed=1.0)
+    for _u, _v, _key, data in graph.edges(keys=True, data=True):
+        data["diameter_um"] = 4.0
+    results = _built_with_flows(graph)
+    results.stage_finished(
+        "assign_boundaries",
+        SimpleNamespace(inlet_nodes=[0], outlet_nodes=[1], arteriole_boundary_nodes=[],
+                        venule_boundary_nodes=[], graph=graph),
+    )
+    viewer = make_napari_viewer()
+    _apply_layers(viewer, results.stage_finished("solve", SimpleNamespace(
+        graph=graph, node_list=[0, 1], pressure=np.array([10.0, 0.0]))))
+    _apply_layers(viewer, results.stage_finished("export_results", SimpleNamespace()))
+
+    names = [layer.name for layer in viewer.layers]
+    assert VESSEL_TUBES in names
+    assert names.index(FLOW_DIRECTION) > names.index(VESSEL_TUBES)
+    if BOUNDARY_NODES in names:
+        assert names.index(BOUNDARY_NODES) > names.index(FLOW_DIRECTION)
+    assert viewer.layers[FLOW_DIRECTION].blending == "translucent_no_depth"
+
+
+@_builds_a_viewer
 def test_flow_dir_rgb_axis_colours_and_complements(make_napari_viewer):
     expected = {
         ("x", 1): (1.0, 0.5, 0.5),
@@ -580,6 +737,7 @@ def test_flow_dir_rgb_axis_colours_and_complements(make_napari_viewer):
         )
 
 
+@_builds_a_viewer
 def test_flow_dir_rgb_combo_switch_to_flow_abs_uses_colormap(make_napari_viewer):
     from haemolynx.gui._widget import (
         _active_column,
@@ -596,7 +754,6 @@ def test_flow_dir_rgb_combo_switch_to_flow_abs_uses_colormap(make_napari_viewer)
     layer = viewer.layers[FLOW_DIRECTION]
     _attach_colour_scale(viewer, layer)
 
-    assert layer.edge_color_mode == "direct"
     controls = _layer_controls(viewer, layer)
     offered = [
         controls._haemolynx_feature.native.itemText(i)
@@ -605,11 +762,17 @@ def test_flow_dir_rgb_combo_switch_to_flow_abs_uses_colormap(make_napari_viewer)
     assert "flow_dir_rgb" in offered
     assert "flow_heading_deg" in offered
     assert "flow_abs" in offered
+    # One colour, no column: the combo names none, rather than its first item,
+    # a colouring not on screen that choosing then did nothing for.
+    assert controls._haemolynx_feature.native.currentText() == ""
 
+    controls._haemolynx_feature.native.setCurrentText("flow_dir_rgb")
+    assert _active_column(layer) == "flow_dir_rgb"
+    assert layer.edge_color_mode == "direct"
     controls._haemolynx_feature.native.setCurrentText("flow_abs")
     assert _active_column(layer) == "flow_abs"
     assert layer.edge_color_mode == "colormap"
-    assert layer.edge_colormap.name == "viridis"
+    assert _colormap_name(layer) == "viridis"
 
 
 # --- colour-map dropdown on layer controls ----------------------------------
@@ -640,6 +803,7 @@ def test_colormap_catalog_lists_a_wide_grouped_set():
     assert "hsv" in cyclic
 
 
+@_builds_a_viewer
 def test_column_defaults_use_the_real_colormap_property(make_napari_viewer):
     """``edge_color_colormap`` is a stray attr; Vectors store the LUT on edge_colormap."""
     from haemolynx.gui._widget import _apply_layers, _colour_layer
@@ -655,11 +819,11 @@ def test_column_defaults_use_the_real_colormap_property(make_napari_viewer):
     assert not hasattr(type(layer), "edge_color_colormap")
 
     _colour_layer(layer, "flow_dir_z", "continuous")
-    assert layer.edge_colormap.name == "coolwarm"
+    assert _colormap_name(layer) == "coolwarm"
     _colour_layer(layer, "flow_heading_deg", "continuous")
-    assert layer.edge_colormap.name == "hsv"
+    assert _colormap_name(layer) == "hsv"
     _colour_layer(layer, "flow_abs", "continuous")
-    assert layer.edge_colormap.name == "viridis"
+    assert _colormap_name(layer) == "viridis"
 
 
 def _colormap_combo(viewer, layer):
@@ -680,6 +844,7 @@ def _combo_maps(chooser) -> list[str]:
     ]
 
 
+@_builds_a_viewer
 def test_flow_direction_colormap_combo_hidden_for_direct_rgb(make_napari_viewer):
     from haemolynx.gui._widget import _apply_layers, _attach_colour_scale
 
@@ -698,6 +863,7 @@ def test_flow_direction_colormap_combo_hidden_for_direct_rgb(make_napari_viewer)
     assert chooser.native.isEnabled() is False
 
 
+@_builds_a_viewer
 def test_flow_direction_colormap_combo_applies_a_selected_map(make_napari_viewer):
     from haemolynx.gui._widget import (
         _apply_layers,
@@ -719,16 +885,17 @@ def test_flow_direction_colormap_combo_applies_a_selected_map(make_napari_viewer
     assert chooser.shown is True
     assert chooser.native.isEnabled()
     assert chooser.native.currentText() == "coolwarm"
-    assert layer.edge_colormap.name == "coolwarm"
+    assert _colormap_name(layer) == "coolwarm"
 
     before = np.array(layer.edge_color, copy=True)
     chooser.native.setCurrentText("plasma")
-    assert layer.edge_colormap.name == "plasma"
+    assert _colormap_name(layer) == "plasma"
     after = np.asarray(layer.edge_color)
     assert not np.allclose(before, after)
     assert layer.edge_contrast_limits == pytest.approx((-1.0, 1.0))
 
 
+@_builds_a_viewer
 def test_colour_by_change_resets_colormap_to_the_column_default(make_napari_viewer):
     from haemolynx.gui._widget import (
         _apply_layers,
@@ -747,13 +914,36 @@ def test_colour_by_change_resets_colormap_to_the_column_default(make_napari_view
     controls = _layer_controls(viewer, layer)
     controls._haemolynx_feature.native.setCurrentText("flow_abs")
     controls._haemolynx_colormap.native.setCurrentText("plasma")
-    assert layer.edge_colormap.name == "plasma"
+    assert _colormap_name(layer) == "plasma"
 
     controls._haemolynx_feature.native.setCurrentText("flow_heading_deg")
-    assert layer.edge_colormap.name == "hsv"
+    assert _colormap_name(layer) == "hsv"
     assert controls._haemolynx_colormap.native.currentText() == "hsv"
     assert layer.edge_contrast_limits == pytest.approx((0.0, 360.0))
 
     controls._haemolynx_feature.native.setCurrentText("flow_dir_rgb")
     assert layer.edge_color_mode == "direct"
     assert controls._haemolynx_colormap.shown is False
+
+
+def test_no_arrow_on_a_vessel_whose_flow_is_below_the_carrying_floor():
+    """A flow whose sign is rounding gets no arrow. The floor is the
+    statistics' own for carrying flow."""
+    from haemolynx.gui.results import _flow_direction_drawable_edge_index
+    from haemolynx.statistics.flux_heterogeneity import CARRYING_FLOOR_FRACTION
+    from haemolynx.visualization.flow_direction import flow_arrow_floor
+
+    graph = nx.MultiGraph()
+    for node, x in enumerate((0.0, 5.0, 10.0, 15.0)):
+        graph.add_node(node, pos=np.array([0.0, 0.0, x]))
+    for u, flow in ((0, 1e-9), (1, 1e-20), (2, -5e-19)):  # the floor: 1e-18
+        graph.add_edge(
+            u, u + 1, key=0, voxels=[graph.nodes[u]["pos"], graph.nodes[u + 1]["pos"]],
+            flow_signed=flow, flow_abs=abs(flow),
+        )
+
+    vectors, features = flow_direction_vectors(graph)
+
+    assert flow_arrow_floor(graph) == pytest.approx(CARRYING_FLOOR_FRACTION * 1e-9)
+    assert len(vectors) == 1 and features["flow_signed"].tolist() == [1e-9]
+    assert _flow_direction_drawable_edge_index(graph).tolist() == [0], "hover rows match the arrows"

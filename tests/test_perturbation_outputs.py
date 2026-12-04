@@ -243,6 +243,67 @@ def test_a_perturbation_writes_the_betweenness_and_community_reports_like_the_ru
         assert (name in written) == statistics_on
 
 
+def test_a_perturbation_keeps_its_statistics_report_where_the_statistics_tab_finds_it(tmp_path):
+    """Regression: a perturbation's statistics went to its CSV only, so the
+    Statistics tab could show nothing but the baseline's. Its report is kept
+    on its own graph, as the baseline's is, naming the perturbation, and the
+    viewer's results keep each perturbation's graph by name."""
+    from haemolynx.pipeline.stages import BRANCH_ORDER_SECTION, STATISTICS_REPORT
+
+    run = _run(tmp_path, [ARTERIOLE_DILATION], statistics=True)
+    (result,) = run.results
+    report = result.graph.graph[STATISTICS_REPORT]
+    assert report["network"] == ARTERIOLE_DILATION["name"]
+    assert report["csv"].endswith(f"{ARTERIOLE_DILATION['name']}_statistics.csv")
+    assert "basic" in report["sections"] and BRANCH_ORDER_SECTION in report["sections"]
+
+    results = ResultLayers()
+    results.stage_finished("run_perturbations", run)
+    assert results.perturbation_graphs == {ARTERIOLE_DILATION["name"]: result.graph}
+
+
+def test_a_perturbation_leaves_the_weighted_reports_out_with_betweenness_and_communities_off(
+    tmp_path,
+):
+    """Regression: a perturbation wrote them whenever statistics was on; the
+    run writes them only while betweenness or communities is."""
+    run = _run(
+        tmp_path, [ARTERIOLE_DILATION], statistics=True,
+        statistics_betweenness=False, statistics_community=False,
+    )
+    written = {path.name for path in run.results[0].outputs}
+    assert f"{ARTERIOLE_DILATION['name']}_statistics.csv" in written
+    assert not [name for name in written if "_betweenness_communities_" in name]
+
+
+def test_a_synthetic_networks_perturbation_divides_by_the_baselines_box(tmp_path):
+    """With no image (a synthetic run), the export sizes the box on the
+    template's voxel grid; a perturbation sized it in 1 um voxels and then
+    scaled by that grid's voxel size, so its vessel density was not the
+    baseline's whenever the voxels were not 1 um."""
+    import numpy as np
+
+    from haemolynx.pipeline import run_perturbations
+    from haemolynx.pipeline.stages import synthetic_box_shape
+
+    from test_perturbation_stage import SCHEMA, _boundaries, _model, _settings, _statistics
+
+    model = _model()
+    voxel = (2.0, 1.0, 2.0)
+    model.graph.graph["image_extent_um"] = (10.0, 10.0, 1600.0)
+    model.graph.graph["image_voxel_size_zyx"] = voxel
+    run = run_perturbations(
+        _settings(tmp_path, [ARTERIOLE_DILATION], statistics=True), model, _boundaries(), SCHEMA
+    )
+    result = run.results[0]
+    assert result.ok, result.error
+
+    rows = _statistics(result.output_dir / f"{ARTERIOLE_DILATION['name']}_statistics.csv")
+    (volume,) = [float(value) for (_section, metric), value in rows.items() if metric.startswith("Total Image Volume")]
+    expected = float(np.prod(np.multiply(synthetic_box_shape(model.graph), voxel)))
+    assert volume == pytest.approx(expected, rel=1e-12)
+
+
 def test_a_perturbation_reassigns_vascular_communities_on_its_own_network(tmp_path):
     run = _run(
         tmp_path,
@@ -260,13 +321,13 @@ def test_perturbation_statistics_scale_by_the_runs_voxel_size(tmp_path, monkeypa
     from haemolynx import statistics
 
     seen = []
-    real = statistics.compute_comprehensive_vessel_statistics
+    real = statistics.compute_vessel_statistics_by_measure
 
     def spy(*args, **kwargs):
         seen.append(tuple(kwargs["voxel_size"]))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(statistics, "compute_comprehensive_vessel_statistics", spy)
+    monkeypatch.setattr(statistics, "compute_vessel_statistics_by_measure", spy)
     from test_perturbation_stage import _model, _boundaries, _settings, SCHEMA
     from haemolynx.pipeline import run_perturbations
 
@@ -289,7 +350,7 @@ def test_perturbations_use_the_baseline_images_voxel_size_for_statistics_and_plo
     from test_perturbation_stage import SCHEMA, _boundaries, _model, _settings
 
     seen = {"statistics": [], "plots": []}
-    real_stats = statistics.compute_comprehensive_vessel_statistics
+    real_stats = statistics.compute_vessel_statistics_by_measure
     real_plot = perturbation_plots.visualize_geometry_with_edge_resistance
 
     def spy_stats(*args, **kwargs):
@@ -300,7 +361,7 @@ def test_perturbations_use_the_baseline_images_voxel_size_for_statistics_and_plo
         seen["plots"].append(tuple(kwargs["voxel_size"]))
         return real_plot(*args, **kwargs)
 
-    monkeypatch.setattr(statistics, "compute_comprehensive_vessel_statistics", spy_stats)
+    monkeypatch.setattr(statistics, "compute_vessel_statistics_by_measure", spy_stats)
     monkeypatch.setattr(perturbation_plots, "visualize_geometry_with_edge_resistance", spy_plot)
     model = _model()
     model.graph.graph["image_voxel_size_zyx"] = (9.0, 9.0, 9.0)  # the volume's must win
@@ -417,6 +478,66 @@ def test_moving_a_sweep_slider_updates_log_flow_and_directions(tmp_path, monkeyp
     assert np.allclose(np.asarray(layer.features["flow_dir_z"]), expected_dir, equal_nan=True)
 
 
+@pytest.mark.parametrize("column, expected", [
+    ("flow_abs", "flow"),
+    ("flow_abs_log10", "log10 of flow"),
+    ("diameter_um", "its own range"),
+])
+def test_the_slider_keeps_each_colourings_own_range(tmp_path, monkeypatch, column, expected):
+    """Regression: the slider handed every colouring the layer's flow limits
+    (m^3/s, ~1e-13). A network coloured by log10 flow (~-13) went dark the
+    moment the slider moved: every vessel below the bottom of the map."""
+    import numpy as np
+
+    from haemolynx.gui import _widget
+    from haemolynx.haemodynamics.resistance import flow_abs_log10_value
+
+    from test_perturbation_stage import PRESSURE_SWEEP
+
+    result = _run(tmp_path, [PRESSURE_SWEEP]).results[0]
+    spec = next(
+        s
+        for s in ResultLayers().stage_finished(
+            "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)
+        ).layers
+        if s.name == perturbation_layer_names(result.name)[0]
+    )
+    layer = SimpleNamespace(features=dict(spec.features), metadata={_widget.OURS: {}})
+    _widget._store_sweep_metadata(layer, spec)
+    layer.metadata[_widget.OURS]["colour_by"] = column
+    coloured: list[tuple] = []
+    monkeypatch.setattr(_widget, "_colour_layer", lambda *a, **k: coloured.append(a))
+
+    _widget._apply_sweep_index(layer, (1,))
+
+    ((_layer, chosen, _kind, _cycle, limits),) = coloured
+    assert chosen == column
+    grid = result.sweep_flows.global_flow_abs_limits()
+    if expected == "flow":
+        assert limits == pytest.approx(grid)
+    elif expected == "log10 of flow":
+        assert limits == pytest.approx(tuple(flow_abs_log10_value(v) for v in grid))
+        shown = np.asarray(layer.features["flow_abs_log10"], dtype=float)
+        assert limits[0] <= np.nanmin(shown) and np.nanmax(shown) <= limits[1]
+    else:
+        assert limits is None
+
+
+def test_a_range_the_user_set_wins_over_the_sweeps_own(tmp_path):
+    """A range typed or fitted on a sweep layer is the one every grid point keeps."""
+    from haemolynx.gui import _widget
+
+    from test_perturbation_stage import PRESSURE_SWEEP
+
+    sweep = _run(tmp_path, [PRESSURE_SWEEP]).results[0].sweep_flows
+    tag = {_widget.USER_CONTRAST_LIMITS: {"flow_abs_log10": (-14.0, -11.0)}}
+    assert _widget._sweep_contrast_limits(sweep, tag, "flow_abs_log10") == (-14.0, -11.0)
+    # Only for the column it was set on.
+    assert _widget._sweep_contrast_limits(sweep, tag, "flow_abs") == pytest.approx(
+        sweep.global_flow_abs_limits())
+    assert _widget._sweep_contrast_limits(sweep, tag, "diameter_um") is None
+
+
 def _sweep_layer_features(axis_names):
     """The vessels layer a sweep over *axis_names* gets, as its features."""
     from test_gui_results import a_perturbation_run, solved_graph
@@ -458,3 +579,156 @@ def test_a_pressure_only_sweep_layer_keeps_geometry_but_not_flow_magnitudes():
     assert "diameter_um" in features
     # Transit time is volume / flow: it moves with the inlet pressure.
     assert "transit_time_s" not in features
+
+
+# --- where each perturbation put its pericytes --------------------------------
+
+
+def test_exactly_the_perturbations_that_place_pericytes_get_a_pericytes_layer(tmp_path):
+    """One worked entry of every type, run together: a pericytes layer for
+    each type that places sites, and none for the rest."""
+    from haemolynx.gui.results import perturbation_pericyte_layer_name
+    from haemolynx.haemodynamics import PERICYTE_PERTURBATION_TYPES, places_pericytes
+    from test_perturbation_stage import ENTRY_FOR_TYPE
+
+    assert PERICYTE_PERTURBATION_TYPES == {
+        "pressure_and_pericyte_sweep",
+        "pericyte_dilation_sweep",
+        "pericyte_spacing_sweep",
+        "pericyte_length_sweep",
+        "pericyte_diameter_change",
+        "arteriole_and_pericyte_diameter_change",
+        "pericyte_measured_constriction",
+    }
+    run = _run(tmp_path, [ENTRY_FOR_TYPE[name] for name in PERTURBATION_TYPES])
+    assert not run.failures, [(result.name, result.error) for result in run.failures]
+    names = {
+        spec.name
+        for spec in ResultLayers().stage_finished("run_perturbations", run).layers
+    }
+
+    for result in run.solved:
+        has_layer = perturbation_pericyte_layer_name(result.name) in names
+        assert has_layer == places_pericytes(result.type), result.type
+
+
+def test_a_pericyte_change_draws_its_sites_on_the_vessels_it_narrows(tmp_path):
+    """Its own sites, hidden like the rest of its network: on the two
+    capillaries the entry halves, not on the arteriole or venule it leaves be."""
+    import numpy as np
+
+    from haemolynx.gui.results import perturbation_pericyte_layer_name
+    from test_perturbation_stage import EDGE_LENGTH_UM, PERICYTE_TONE
+
+    result = _run(tmp_path, [PERICYTE_TONE]).results[0]
+    group = ResultLayers().stage_finished(
+        "run_perturbations", PerturbationRun(results=[result], output_dir=tmp_path)
+    )
+    (pericytes,) = [
+        spec for spec in group.layers
+        if spec.name == perturbation_pericyte_layer_name(result.name)
+    ]
+
+    assert pericytes.kind == "points"
+    assert pericytes.visible is False
+    assert pericytes.layer_set == result.name
+    assert pericytes.sweep_points is None
+    assert set(pericytes.features["branch_order"]) == {"B01"}
+    # The fixture's vessels run end to end along the last axis; the two
+    # capillaries are its second and third, a constriction every 100 µm from
+    # 20 µm in.
+    expected = [
+        EDGE_LENGTH_UM * edge + centre
+        for edge in (1, 2)
+        for centre in (20.0, 120.0, 220.0, 320.0)
+    ]
+    np.testing.assert_allclose(np.asarray(pericytes.data)[:, 2], expected)
+    np.testing.assert_allclose(np.asarray(pericytes.data)[:, :2], 0.0)
+
+
+def test_a_pericyte_change_that_places_none_still_gets_its_empty_layer():
+    """Empty rather than absent, so a re-run never leaves the sites from a
+    previous run of the same perturbation on screen."""
+    from test_gui_results import a_perturbation_run, solved_graph
+    from haemolynx.gui.results import perturbation_pericyte_layer_name
+
+    result = PerturbationResult(
+        name="no_sites", type="pericyte_diameter_change", graph=solved_graph()
+    )
+    group = ResultLayers().stage_finished("run_perturbations", a_perturbation_run(result))
+    (pericytes,) = [
+        spec for spec in group.layers
+        if spec.name == perturbation_pericyte_layer_name("no_sites")
+    ]
+    assert len(pericytes.data) == 0
+    assert set(pericytes.features) == {"edge_index", "branch_order", "arc_length_um"}
+
+
+# --- the edges CSV says where a vessel's flow is no answer -----------------------
+
+
+def _network_with_unsolved_pieces():
+    """The stage tests' arteriole-capillary-venule line, plus a capillary
+    hanging off its middle (a blind end: its zero flow is the answer) and a
+    capillary on its own (no inlet or outlet reaches it: no answer at all)."""
+    import numpy as np
+
+    from test_perturbation_stage import DIAMETERS, _network
+    from haemolynx.haemodynamics import PoiseuilleModel
+    from haemolynx.pipeline import HaemodynamicModel
+
+    G = _network()
+    for node, pos in {5: (0.0, 50.0, 800.0), 6: (0.0, 500.0, 0.0), 7: (0.0, 500.0, 50.0)}.items():
+        G.add_node(node, pos=np.asarray(pos))
+    for u, v in ((2, 5), (6, 7)):
+        G.add_edge(u, v, key=0, length=50.0, branch_order="B01",
+                   voxels=[G.nodes[u]["pos"].tolist(), G.nodes[v]["pos"].tolist()])
+    G, _results = PoiseuilleModel(
+        constriction_length=40.0, constriction_spacing=100.0, viscosity_law="constant",
+    ).set_poiseuille_resistances(G, DIAMETERS)
+    return HaemodynamicModel(graph=G)
+
+
+def test_the_edges_csv_blanks_flows_where_no_inlet_and_outlet_reach_and_says_which_vessels_solved(tmp_path):
+    """PLAN_dale_review_fixes.md item 5, step 3: a vessel in a piece with no
+    inlet and outlet (flow_state no_boundary) has no flow and no pressure drop
+    in its perturbation's edges CSV -- blank, not the 0 the solve left there --
+    while a blind end keeps its exact zero, every row says whether its vessel
+    was solved, and a solved vessel's numbers are its own."""
+    import csv
+
+    from test_perturbation_stage import SCHEMA, _boundaries, _settings
+    from haemolynx.pipeline import run_perturbations
+    from haemolynx.pipeline.stages import solve
+
+    settings = _settings(tmp_path, [ARTERIOLE_DILATION], inlet_nodes=[0], outlet_nodes=[4])
+    model = _network_with_unsolved_pieces()
+    solve(settings, model, _boundaries(), SCHEMA)
+    run = run_perturbations(settings, model, _boundaries(), SCHEMA)
+
+    result = run.results[0]
+    assert result.error is None, result.error
+    G = result.graph
+    with (result.output_dir / f"{ARTERIOLE_DILATION['name']}_edges.csv").open(encoding="utf-8") as handle:
+        rows = {(int(row["u"]), int(row["v"])): row for row in csv.DictReader(handle)}
+    assert len(rows) == G.number_of_edges() == 6
+
+    island = rows[(6, 7)]
+    assert island["flow_state"] == "no_boundary" and island["flow_solved"] == "False"
+    assert island["pressure_drop_pa"] == "" and island["flow_signed_m3_s"] == ""
+    # The blanks are the CSV's: the graph holds what the solve left there,
+    # and the vessel keeps its resistance and geometry.
+    assert G.edges[6, 7, 0]["flow_signed"] == 0.0
+    assert float(island["resistance_pa_s_per_m3"]) == pytest.approx(G.edges[6, 7, 0]["resistance"])
+    assert float(island["length_um"]) == 50.0
+
+    blind = rows[(2, 5)]
+    assert blind["flow_state"] == "blind_end" and blind["flow_solved"] == "False"
+    assert float(blind["flow_signed_m3_s"]) == 0.0 and float(blind["pressure_drop_pa"]) == 0.0
+
+    for u in range(4):
+        row, data = rows[(u, u + 1)], G.edges[u, u + 1, 0]
+        assert row["flow_state"] == "solved" and row["flow_solved"] == "True"
+        assert data["flow_signed"] > 0
+        assert float(row["flow_signed_m3_s"]) == pytest.approx(data["flow_signed"], rel=1e-12)
+        assert float(row["pressure_drop_pa"]) == pytest.approx(data["pressure_drop"], rel=1e-12)

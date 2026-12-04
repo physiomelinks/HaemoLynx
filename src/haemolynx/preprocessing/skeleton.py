@@ -20,8 +20,16 @@ from scipy.ndimage import (
 )
 from skimage.morphology import remove_small_objects, skeletonize
 
+from .bridge_mask_support import (
+    check_mask_shape,
+    DEFAULT_MAX_BACKGROUND_GAP_UM,
+    DEFAULT_MIN_MASK_FRACTION,
+    MaskSupport,
+)
 from .memmap_support import (
     LOW_MEMORY_BLOCK_VOXELS,
+    at_faces_as_beyond,
+    argwhere_by_slab,
     bincount_by_slab,
     iter_blocks,
     map_blockwise,
@@ -70,6 +78,74 @@ def _labeled_components(
         yield labeled, n_components
 
 
+class _SlabComponents:
+    """The components of a 3-D *mask* as the low-RAM option reads them,
+    without a label volume: labelled a slab of planes at a time
+    (:func:`.slab_labels.label_by_slab`), numbered as ``label`` numbers
+    them, and only what a caller needs kept -- each component's voxel count
+    (:attr:`sizes`), or every foreground voxel in C order with its
+    component (*voxels*: :attr:`coords`, :attr:`labels`, as
+    ``np.argwhere(labeled)`` and ``labeled`` there). An int32 label volume
+    of the mask was 22 GB on disk for a 5.5 G-voxel stack, and writing it
+    took the page cache from the rest of the machine (free RAM fell to
+    0.2 GB on a Stack E run)."""
+
+    def __init__(self, mask: np.ndarray, structure: np.ndarray, *, voxels: bool = False):
+        from . import slab_labels
+
+        self.mask = mask
+        shape = tuple(int(s) for s in mask.shape)
+        self.shape = shape
+        if voxels:
+            components, keys, self.labels = slab_labels.voxels_by_component(
+                self._planes, shape, structure=structure
+            )
+            # np.argwhere's own layout (Fortran order): products of these
+            # coordinates round by it.
+            self.coords = np.transpose(np.unravel_index(keys, shape))
+            self.components = components
+            self.sizes = np.bincount(self.labels, minlength=components.count + 1)
+        else:
+            counts: list[np.ndarray] = []
+
+            def visit(_z0, _z1, labels, _offset):
+                counts.append(np.bincount(labels.ravel())[1:])
+
+            components = slab_labels.label_by_slab(self._planes, shape, structure=structure, visit=visit)
+            self.components = components
+            sizes = np.zeros(components.count + 1, dtype=np.int64)
+            if components.count:
+                np.add.at(sizes, components.number[1:], np.concatenate(counts).astype(np.int64))
+            self.sizes = sizes
+        self.count = int(components.count)
+
+    def _planes(self, z0: int, z1: int) -> np.ndarray:
+        return np.asarray(self.mask[z0:z1], dtype=bool)
+
+    def numbers(self, labels: np.ndarray, offset: int) -> np.ndarray:
+        """Each of a slab's *labels* as its component number (0 stays 0), int32
+        while the numbers fit."""
+        number = self.components.number[offset:offset + int(labels.max()) + 1].copy()
+        number[0] = 0
+        if self.count < np.iinfo(np.int32).max:
+            number = number.astype(np.int32)
+        return number[labels]
+
+    def write(self, out: np.ndarray, keep: np.ndarray) -> np.ndarray:
+        """``out[...] = mask & keep[label]``, a slab at a time (*keep* a
+        boolean per component number, index 0 the background)."""
+        for z0, z1, labels, offset in self.components.replay(self._planes):
+            local = keep[self.components.number[offset:offset + int(labels.max()) + 1]]
+            out[z0:z1] = self._planes(z0, z1) & local[labels]
+        return out
+
+
+def _slab_components(mask: np.ndarray, use_memmap: bool) -> bool:
+    """Whether *mask*'s components are read by :class:`_SlabComponents`:
+    under the low-RAM option, for a volume."""
+    return bool(use_memmap) and np.ndim(mask) == 3
+
+
 def _filter_components_by_total_fraction(
     skeleton: np.ndarray,
     min_component_fraction: float,
@@ -92,6 +168,24 @@ def _filter_components_by_total_fraction(
 
     conn = _resolve_component_connectivity(skeleton_bool.ndim, component_connectivity)
     structure = generate_binary_structure(skeleton_bool.ndim, conn)
+    if _slab_components(skeleton_bool, use_memmap):
+        components = _SlabComponents(skeleton_bool, structure)
+        if components.count == 0:
+            return skeleton_bool
+        min_component_size = int(np.ceil(min_component_fraction * total_voxels))
+        keep = components.sizes >= min_component_size
+        keep[0] = False  # the background
+        if not keep.any():
+            logger.warning(
+                "Component fraction %.4f removed all components (min size=%d). "
+                "Returning original skeleton.",
+                min_component_fraction,
+                min_component_size,
+            )
+            return skeleton_bool
+        return components.write(
+            new_memmap_array(skeleton_bool.shape, bool, directory=memmap_directory), keep
+        )
     with _labeled_components(
         skeleton_bool, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
     ) as (labeled, n_components):
@@ -168,17 +262,13 @@ def compute_skeleton_connectivity_stats(
 
     conn = _resolve_component_connectivity(skeleton_bool.ndim, component_connectivity)
     structure = generate_binary_structure(skeleton_bool.ndim, conn)
-    with _labeled_components(
-        skeleton_bool, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
-    ) as (labeled, n_components):
-        # Only foreground voxels carry a component label, so counting those is
-        # the same tally as counting the whole volume -- minus the background
-        # at index 0, which is zeroed here anyway. On a sparse skeleton that is
-        # thousands of voxels rather than hundreds of millions.
-        component_sizes = (
-            bincount_by_slab(labeled, where=skeleton_bool, minlength=n_components + 1)
-            if use_memmap
-            else np.bincount(labeled[skeleton_bool], minlength=n_components + 1)
+    if _slab_components(skeleton_bool, use_memmap):
+        components = _SlabComponents(skeleton_bool, structure)
+        n_components = components.count
+        component_sizes = components.sizes
+    else:
+        n_components, component_sizes = _component_sizes_by_label(
+            skeleton_bool, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
         )
     component_sizes[0] = 0
     sorted_sizes = np.sort(component_sizes[1:])[::-1]
@@ -192,6 +282,29 @@ def compute_skeleton_connectivity_stats(
         largest_fraction=largest_fraction,
         component_sizes=tuple(int(s) for s in sorted_sizes),
     )
+
+
+def _component_sizes_by_label(
+    skeleton_bool: np.ndarray,
+    structure: np.ndarray,
+    *,
+    use_memmap: bool,
+    memmap_directory: str | Path | None,
+) -> tuple[int, np.ndarray]:
+    """``(n_components, sizes)`` from a label array of *skeleton_bool*."""
+    with _labeled_components(
+        skeleton_bool, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
+    ) as (labeled, n_components):
+        # Only foreground voxels carry a component label, so counting those is
+        # the same tally as counting the whole volume -- minus the background
+        # at index 0, which is zeroed here anyway. On a sparse skeleton that is
+        # thousands of voxels rather than hundreds of millions.
+        component_sizes = (
+            bincount_by_slab(labeled, where=skeleton_bool, minlength=n_components + 1)
+            if use_memmap
+            else np.bincount(labeled[skeleton_bool], minlength=n_components + 1)
+        )
+    return int(n_components), component_sizes
 
 
 def log_skeleton_connectivity_stats(
@@ -279,16 +392,16 @@ def fill_binary_holes(
     Windows tries int16 first (half the commit); Linux keeps the int32 path
     that was timed there. Both return the same mask.
 
-    *use_memmap*, when True, writes the labelled background, the inverted
-    mask fed to it, and this function's own returned mask to disk-backed
-    buffers instead of fresh in-RAM ones -- this runs unconditionally on
-    every load (see :func:`haemolynx.io.load._skeletonize_loaded_volume`), so
-    it is the one full-volume, wider-than-boolean allocation a low-memory
-    run cannot just disable. The inversion and the final combine are done
-    one slice (axis 0) at a time via :func:`_combine_per_slice` rather than
-    as a single ``~mask`` / ``mask | ...`` expression over the whole volume
-    -- either one would otherwise allocate a fresh full-size plain array no
-    matter how *mask* itself is backed. *memmap_directory* is forwarded to
+    *use_memmap*, when True, returns a disk-backed mask, and a volume's
+    background is labelled a slab of planes at a time
+    (:func:`_fill_binary_holes_by_slab`) rather than into a label volume --
+    this runs unconditionally on every load (see
+    :func:`haemolynx.io.load._skeletonize_loaded_volume`). Any other shape
+    labels the inverted mask on disk, inverted and combined one slice (axis
+    0) at a time via :func:`_combine_per_slice` rather than as a single
+    ``~mask`` / ``mask | ...`` expression over the whole volume -- either
+    one would otherwise allocate a fresh full-size plain array no matter how
+    *mask* itself is backed. *memmap_directory* is forwarded to
     :func:`haemolynx.preprocessing.new_memmap_array`; both are ignored when
     *use_memmap* is False.
 
@@ -299,6 +412,8 @@ def fill_binary_holes(
     slice) still releases its backing file rather than leaking it.
     """
     mask = np.asanyarray(mask, dtype=bool)
+    if use_memmap and mask.ndim == 3:
+        return _fill_binary_holes_by_slab(mask, memmap_directory=memmap_directory)
     if use_memmap:
         with temporary_memmap_array(mask.shape, bool, directory=memmap_directory) as inverted:
             _combine_per_slice(inverted, lambda m: ~m, mask)
@@ -332,6 +447,86 @@ def fill_binary_holes(
     return result
 
 
+def _fill_binary_holes_by_slab(
+    mask: np.ndarray, *, memmap_directory: str | Path | None = None
+) -> np.ndarray:
+    """:func:`fill_binary_holes` of a volume for the low-RAM option, with no
+    label volume: the background labelled a slab of planes at a time
+    (:mod:`.slab_labels`, face connectivity as before) in worker processes,
+    each component that reaches one of the volume's six faces marked, and the
+    mask written out with every other background component filled -- only a
+    slab holding part of a hole labelled a second time, the rest copied. The
+    whole volume's int32 labels were 20.6 GB on disk for a 5.5 G-voxel stack,
+    and writing them took the memory the rest of the machine was using. Same
+    holes: which background reaches a face does not depend on how it is
+    numbered, nor on how many processes labelled it."""
+    from .blockwise_edt import parallel_plan
+    from .shared_volume_tasks import kept_workers, whole_file_spec
+    from .slab_labels import label_by_slab_in_workers, replay_in_workers
+
+    shape = tuple(int(s) for s in mask.shape)
+    block_voxels, workers = parallel_plan(shape)
+    params = dict(depth=shape[0])
+    with kept_workers():  # the same workers label and write
+        components, faces = label_by_slab_in_workers(
+            _background_planes, (mask,), shape, structure=generate_binary_structure(3, 1),
+            collect=_labels_on_faces, params=params, block_voxels=block_voxels, workers=workers,
+            memmap_directory=memmap_directory,
+        )
+        if components.count == 0:
+            return mask
+        hole = np.ones(components.count + 1, dtype=bool)
+        hole[0] = False  # the foreground
+        touching = [found + offset for offset, found in faces if len(found)]
+        if touching:
+            hole[components.number[np.concatenate(touching)]] = False
+        hole_at = hole[components.number]  # per slab label, once offset
+        result = new_memmap_array(shape, bool, directory=memmap_directory)
+        try:
+            replay_in_workers(
+                components, _background_planes, _write_filled, (mask, hole_at),
+                relabel=lambda offset, n: bool(hole_at[offset + 1:offset + n + 1].any()),
+                params=dict(params, out=whole_file_spec(result)), workers=workers,
+                memmap_directory=memmap_directory,
+            )
+            result.flush()
+        except BaseException:
+            release_memmap_array(result)
+            raise
+    return result
+
+
+# The slab hole fill's reads and writes, module-level so worker processes
+# can be sent them: volumes[0] is the mask, volumes[1] (on the replay) each
+# offset slab label's answer.
+
+
+def _background_planes(volumes, z0: int, z1: int, params) -> np.ndarray:
+    return ~np.asarray(volumes[0][z0:z1], dtype=bool)
+
+
+def _labels_on_faces(volumes, z0: int, z1: int, labels: np.ndarray, params) -> np.ndarray:
+    """The slab's own labels on the volume's faces: its four sides, and the
+    first and last plane of the volume when it holds them."""
+    faces = [labels[:, 0, :], labels[:, -1, :], labels[:, :, 0], labels[:, :, -1]]
+    if z0 == 0:
+        faces.append(labels[0])
+    if z1 == params["depth"]:
+        faces.append(labels[-1])
+    found = np.unique(np.concatenate([face.ravel() for face in faces]))
+    return found[found > 0].astype(np.int64)
+
+
+def _write_filled(volumes, z0: int, z1: int, labels, offset: int, n: int, params) -> None:
+    from .shared_volume_tasks import write_whole_file_part
+    from .slab_labels import offset_lookup
+
+    planes = np.asarray(volumes[0][z0:z1], dtype=bool)
+    if labels is not None:
+        planes = planes | offset_lookup(labels, offset, volumes[1])
+    write_whole_file_part(params["out"], slice(z0, z1), planes)
+
+
 def _label_inverted_background(
     inverted: np.ndarray,
     *,
@@ -341,25 +536,23 @@ def _label_inverted_background(
 ) -> tuple[np.ndarray, int]:
     """Label background components; compact dtype on Windows only.
 
-    *use_memmap*, when True, allocates the labelled array (and, on Windows,
-    its int32 fallback) as a disk-backed buffer -- the caller
-    (:func:`fill_binary_holes`) releases it once it has read what it needs.
+    *use_memmap*, when True, allocates the labelled array as a disk-backed
+    int32 buffer -- the caller (:func:`fill_binary_holes`) releases it once
+    it has read what it needs. Not int16 there: scipy labels into an int16
+    output through a temporary of its own, about 5 bytes a voxel of RAM
+    (1.4 GB for 300 M voxels, scipy 1.18), where into int32 it writes the
+    disk-backed array directly and holds nothing.
     *memmap_directory* is forwarded to :func:`new_memmap_array`.
     """
     if platform is None:
         platform = sys.platform
-    if platform == "win32":
-        compact = (
-            new_memmap_array(inverted.shape, np.int16, directory=memmap_directory)
-            if use_memmap
-            else np.empty(inverted.shape, dtype=np.int16)
-        )
+    if platform == "win32" and not use_memmap:
+        compact = np.empty(inverted.shape, dtype=np.int16)
         try:
             n_labels = int(label(inverted, output=compact))
             return compact, n_labels
         except (RuntimeError, TypeError, ValueError):
-            if use_memmap:
-                release_memmap_array(compact)
+            pass
     if use_memmap:
         labeled = new_memmap_array(inverted.shape, np.int32, directory=memmap_directory)
         n_labels = int(label(inverted, output=labeled))
@@ -413,6 +606,7 @@ def bridge_gaps(
     voxel_size_zyx: tuple[float, float, float] | None = None,
     use_memmap: bool = False,
     memmap_directory: str | Path | None = None,
+    within: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fill small gaps in a binary mask.
 
@@ -437,24 +631,72 @@ def bridge_gaps(
     feature-transform indices, an ``np.indices`` grid and float64 copies of
     both internally -- roughly 70 bytes per voxel of plain RAM whatever the
     output array is.
+
+    *within*, a boolean array of the same shape, is where the fill may add
+    voxels: one outside it is added nowhere (the segmentation, so a gap
+    through background stays a gap).
     """
     if max_gap <= 0:
         return binary_skeleton
     max_gap = int(max_gap)
     relative = _finest_axis_spacing(voxel_size_zyx, np.ndim(binary_skeleton))
     if use_memmap:
-        return _bridge_gaps_blockwise(binary_skeleton, max_gap, relative, memmap_directory)
-    if max_gap <= MAX_BALL_DILATION_RADIUS:
-        return binary_dilation(
+        grown = _bridge_gaps_blockwise(binary_skeleton, max_gap, relative, memmap_directory)
+    elif max_gap <= MAX_BALL_DILATION_RADIUS:
+        grown = binary_dilation(
             binary_skeleton, structure=_physical_footprint(max_gap, relative, norm=2)
         )
     # scipy's distance transform of an array with no background voxel is not
     # all-infinite but measured from a corner: nothing must dilate to nothing.
-    if not binary_skeleton.any():
+    elif not binary_skeleton.any():
         return binary_skeleton.copy()
-    inverted = ~binary_skeleton
-    distance = distance_transform_edt(inverted, sampling=relative)
-    return binary_skeleton | ((distance <= max_gap) & inverted)
+    else:
+        inverted = ~binary_skeleton
+        distance = distance_transform_edt(inverted, sampling=relative)
+        grown = binary_skeleton | ((distance <= max_gap) & inverted)
+    return _additions_within(grown, binary_skeleton, within)
+
+
+def _additions_within(grown: np.ndarray, original: np.ndarray, within: np.ndarray | None) -> np.ndarray:
+    """*grown* with every voxel it added outside *within* taken back out; in
+    place on a memmap, which is the step's own fresh output."""
+    if within is None:
+        return grown
+    if isinstance(grown, np.memmap):
+        _combine_per_slice(grown, lambda g, o, w: g & (o | w), grown, original, within)
+        return grown
+    return grown & (np.asarray(original, dtype=bool) | np.asarray(within, dtype=bool))
+
+
+def _restore_thinned_away(before: np.ndarray, after: np.ndarray, reach_voxels: float) -> int:
+    """Put back, into *after*, each 26-connected piece of the skeleton
+    *before* that no voxel of *after* lies within *reach_voxels* of. Growth
+    held to the mask can leave a piece as thin as its vessel, and Lee
+    thinning erases some such solids outright (a 4 x 4 voxel rod, for one);
+    a vessel is then better kept unjoined than lost. Returns how many."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    coords = argwhere_by_slab(before)
+    if len(coords) == 0:
+        return 0
+    kept = argwhere_by_slab(after)
+    if len(kept):
+        distance, _ = cKDTree(kept).query(coords, distance_upper_bound=float(reach_voxels) + 1e-6)
+        reached = np.isfinite(distance)
+    else:
+        reached = np.zeros(len(coords), dtype=bool)
+    if reached.all():
+        return 0
+    pairs = cKDTree(coords).query_pairs(r=np.sqrt(3.0) + 1e-6, output_type="ndarray")
+    n = len(coords)
+    links = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    n_pieces, labels = connected_components(links, directed=False)
+    lost = np.bincount(labels, weights=reached, minlength=n_pieces) == 0
+    restore = coords[lost[labels]]
+    after[tuple(restore.T)] = True
+    return int(np.count_nonzero(lost))
 
 
 def _bridge_gaps_blockwise(
@@ -494,6 +736,7 @@ def close_binary_mask(
     voxel_size_zyx: tuple[float, float, float] | None = None,
     use_memmap: bool = False,
     memmap_directory: str | Path | None = None,
+    within: np.ndarray | None = None,
 ) -> np.ndarray:
     """Morphologically close a binary mask to seal small gaps.
 
@@ -523,6 +766,9 @@ def close_binary_mask(
         closed value depends only on the input within ``2 * radius`` voxels
         of it (``radius`` for the dilation, ``radius`` more for the erosion
         that reads it), so that halo makes every block exact.
+    within:
+        Where the closing may add voxels, as :func:`bridge_gaps` takes it;
+        ``None`` places no limit.
     """
     from scipy.ndimage import binary_closing
 
@@ -532,16 +778,17 @@ def close_binary_mask(
     struct = _physical_footprint(
         radius, _finest_axis_spacing(voxel_size_zyx, binary.ndim), norm=1
     )
+    # Past an image face is the face, not background: closing must not eat
+    # the end of every vessel the image cut (at_faces_as_beyond).
+    close = at_faces_as_beyond(lambda block: binary_closing(block, structure=struct), 2 * radius)
     if use_memmap:
         binary_bool = np.asanyarray(binary, dtype=bool)
         result = new_memmap_array(binary_bool.shape, bool, directory=memmap_directory)
-        return map_blockwise(
-            binary_bool,
-            lambda block: binary_closing(block, structure=struct),
-            result,
-            halo=2 * radius,
-        )
-    return binary_closing(binary.astype(bool), structure=struct)
+        closed = map_blockwise(binary_bool, close, result, halo=2 * radius)
+        return _additions_within(closed, binary_bool, within)
+    return _additions_within(
+        close(binary.astype(bool)), binary, within
+    )
 
 
 def skeletonize_volume(img: np.ndarray) -> np.ndarray:
@@ -676,6 +923,17 @@ def skeletonize_by_component(
     mask = np.asanyarray(mask, dtype=bool)
     footprint = generate_binary_structure(mask.ndim, mask.ndim)
     result = new_memmap_array(mask.shape, bool, directory=memmap_directory)
+    if mask.ndim == 3:
+        _skeletonize_slab_components_into(
+            result,
+            mask,
+            footprint,
+            memmap_directory=memmap_directory,
+            tile_large_components=tile_large_components,
+            tile_max_voxels=tile_max_voxels,
+            tile_halo_voxels=tile_halo_voxels,
+        )
+        return result
     with temporary_memmap_array(mask.shape, np.int32, directory=memmap_directory) as labeled:
         n_labels = label(mask, footprint, output=labeled)
         if n_labels == 0:
@@ -683,6 +941,15 @@ def skeletonize_by_component(
         for component_id, bbox in enumerate(find_objects(labeled, max_label=n_labels), start=1):
             if bbox is None:
                 continue
+            # skimage thins an array with a length-1 axis in 2D, so a
+            # component one plane thick, cut to its tight box, came out unlike
+            # the same voxels thinned in the volume: such an axis gets its
+            # neighbouring planes back (every other box stays as it was, and
+            # with it the tiling below).
+            bbox = tuple(
+                slice(max(0, s.start - 1), min(int(n), s.stop + 1)) if s.stop - s.start == 1 else s
+                for s, n in zip(bbox, mask.shape)
+            )
             labeled_component = labeled[bbox]
             if labeled_component.size <= LOW_MEMORY_BLOCK_VOXELS:
                 # Small enough to compare in RAM: a temp file per component
@@ -717,6 +984,77 @@ def skeletonize_by_component(
     return result
 
 
+def _skeletonize_slab_components_into(
+    result: np.ndarray,
+    mask: np.ndarray,
+    footprint: np.ndarray,
+    *,
+    memmap_directory: str | Path | None,
+    tile_large_components: bool,
+    tile_max_voxels: int,
+    tile_halo_voxels: int,
+) -> None:
+    """:func:`skeletonize_by_component`'s components of a volume, with no
+    label volume: the components are labelled a slab of planes at a time
+    (:class:`_SlabComponents`), and the slabs labelled again in order; each
+    component's mask in its box is written as the slabs pass through the box
+    and thinned into *result* once its last plane is read. The same boxes and
+    component masks as from one label volume, each thinned on its own and
+    OR-ed in, so the same skeleton."""
+    components = _SlabComponents(mask, footprint)
+    if components.count == 0:
+        return
+    shape = mask.shape
+    boxes = []
+    for number in range(1, components.count + 1):
+        # The length-1 axis rule of skeletonize_by_component.
+        boxes.append(tuple(
+            slice(max(0, s.start - 1), min(int(n), s.stop + 1)) if s.stop - s.start == 1 else s
+            for s, n in zip(components.components.box(number), shape)
+        ))
+    starts = np.array([box[0].start for box in boxes], dtype=np.int64)
+    order = np.argsort(starts, kind="stable")
+    following = 0
+    open_masks: dict[int, tuple[tuple[slice, ...], np.ndarray]] = {}
+    try:
+        for z0, z1, labels, offset in components.components.replay(components._planes):
+            while following < len(order) and starts[order[following]] < z1:
+                number = int(order[following]) + 1
+                box = boxes[number - 1]
+                extent = tuple(s.stop - s.start for s in box)
+                if int(np.prod(extent, dtype=np.int64)) <= LOW_MEMORY_BLOCK_VOXELS:
+                    # Small enough for RAM: a temp file per component made a
+                    # noisy mask with thousands of specks crawl.
+                    component_mask = np.zeros(extent, dtype=bool)
+                else:
+                    component_mask = new_memmap_array(extent, bool, directory=memmap_directory)
+                open_masks[number] = (box, component_mask)
+                following += 1
+            numbers = components.numbers(labels, offset)
+            for number, (box, component_mask) in open_masks.items():
+                a, b = max(z0, box[0].start), min(z1, box[0].stop)
+                if a < b:
+                    component_mask[a - box[0].start:b - box[0].start] = (
+                        numbers[(slice(a - z0, b - z0),) + box[1:]] == number
+                    )
+            del numbers
+            for number in [n for n, (box, _m) in open_masks.items() if box[0].stop <= z1]:
+                box, component_mask = open_masks.pop(number)
+                _skeletonize_component_into(
+                    component_mask,
+                    result[box],
+                    tile_large_components=tile_large_components,
+                    tile_max_voxels=tile_max_voxels,
+                    tile_halo_voxels=tile_halo_voxels,
+                )
+                if isinstance(component_mask, np.memmap):
+                    release_memmap_array(component_mask)
+    finally:
+        for _box, component_mask in open_masks.values():
+            if isinstance(component_mask, np.memmap):
+                release_memmap_array(component_mask)
+
+
 def _draw_line_3d(array: np.ndarray, start: np.ndarray, end: np.ndarray) -> None:
     """Set voxels along the straight line from *start* to *end* to True."""
     n_steps = max(int(np.linalg.norm(end.astype(float) - start.astype(float))) + 1, 2)
@@ -735,17 +1073,38 @@ def _select_hub_centres(
     """Density peaks, densest first, keeping each only if it is at least
     *hub_min_spacing* from every hub already kept -- measured in voxels of
     the finest axis, each axis weighted by *relative_spacing* (see
-    :func:`_finest_axis_spacing`)."""
+    :func:`_finest_axis_spacing`).
+
+    Each kept hub is filed in a grid of cells a hair wider than
+    *hub_min_spacing*, so a peak is checked only against the hubs in its own
+    cell and the ones next to it: any hub nearer than the spacing is in one
+    of those. Checking every hub kept so far made this quadratic, and a
+    skeleton's local density takes few distinct values, so its maxima tie
+    across whole plateaus of peaks -- on a 2x grid of Stack A, bundle
+    refinement took 24 minutes of a 29-minute optimiser run. Distances are
+    the same arithmetic on the same integer coordinates as before, so the
+    hubs kept are exactly the same.
+    """
     weights = np.ones(peak_coords.shape[1]) if relative_spacing is None else relative_spacing
     order = np.argsort(peak_density)[::-1]
     selected_hubs: list[np.ndarray] = []
+    if not hub_min_spacing > 0:
+        return [peak_coords[idx] for idx in order]
+    cell = float(hub_min_spacing) * (1.0 + 1e-9)
+    cell_of = np.floor(peak_coords * np.asarray(weights, dtype=float) / cell).astype(np.int64)
+    neighbours = np.array(np.meshgrid(*([(-1, 0, 1)] * peak_coords.shape[1]), indexing="ij"))
+    neighbours = neighbours.reshape(peak_coords.shape[1], -1).T
+    kept_in_cell: dict[tuple[int, ...], list[np.ndarray]] = {}
     for idx in order:
         candidate = peak_coords[idx]
+        home = cell_of[idx]
         if all(
             np.linalg.norm((candidate - existing) * weights) >= hub_min_spacing
-            for existing in selected_hubs
+            for offset in neighbours
+            for existing in kept_in_cell.get(tuple((home + offset).tolist()), ())
         ):
             selected_hubs.append(candidate)
+            kept_in_cell.setdefault(tuple(home.tolist()), []).append(candidate)
     return selected_hubs
 
 
@@ -787,12 +1146,25 @@ def _draw_hub_links(
     octant got one link between them, and the other, its voxels inside the
     window already erased, was left cut off.
     """
+    for target in _hub_link_targets(center, boundary_points, max_connections_per_hub):
+        _draw_line_3d(result, center, target)
+
+
+def _hub_link_targets(
+    center: np.ndarray,
+    boundary_points: np.ndarray,
+    max_connections_per_hub: int,
+    accept_link=None,
+) -> list[np.ndarray]:
+    """The voxels :func:`_draw_hub_links` links *center* to, farthest branch
+    first; with *accept_link* ``(center, target) -> bool``, only the links it
+    accepts, still at most *max_connections_per_hub* of them."""
     from scipy.spatial import cKDTree
 
     points = np.asarray(boundary_points)
     points = points[np.any(points != np.asarray(center), axis=1)]
     if points.shape[0] == 0:
-        return
+        return []
     parent = list(range(points.shape[0]))
 
     def find(i: int) -> int:
@@ -813,6 +1185,8 @@ def _draw_hub_links(
             farthest[root] = (dist2, i)
 
     branches = sorted(farthest.values(), key=lambda item: (-item[0], item[1]))
+    if accept_link is not None:
+        branches = [item for item in branches if accept_link(center, points[item[1]])]
     if len(branches) > max_connections_per_hub:
         logger.debug(
             "Bundle hub at %s has %d branches; linking the %d farthest.",
@@ -820,8 +1194,7 @@ def _draw_hub_links(
             len(branches),
             max_connections_per_hub,
         )
-    for _, index in branches[:max_connections_per_hub]:
-        _draw_line_3d(result, center, points[index])
+    return [points[index] for _, index in branches[:max_connections_per_hub]]
 
 
 def _collapse_hubs(
@@ -831,9 +1204,15 @@ def _collapse_hubs(
     selected_hubs: list[np.ndarray],
     scan: tuple[int, ...],
     max_connections_per_hub: int,
+    accept_link=None,
 ) -> None:
     """Collapse each hub's dense window of *result* to one centre voxel,
     relinked to the skeleton just outside it, in place.
+
+    With *accept_link* ``(center, target) -> bool`` (voxel indices), a link
+    it refuses is not drawn, and a hub left fewer than two links is not
+    collapsed at all: erasing its window would cut off the branches it could
+    not relink.
 
     Each hub reads and writes only its own scan window plus one voxel -- the
     boundary shell's dilation reaches no further -- so this works in that
@@ -875,6 +1254,18 @@ def _collapse_hubs(
         result_box = result[box]
         boundary_points = np.argwhere(np.asarray(result_box) & shell) + box_lo
 
+        if accept_link is not None:
+            targets = _hub_link_targets(
+                center, boundary_points, max_connections_per_hub, accept_link
+            )
+            if len(targets) < 2:
+                continue
+            result_box[local_dense] = False
+            result[center_t] = True
+            for target in targets:
+                _draw_line_3d(result, center, target)
+            continue
+
         result_box[local_dense] = False
         result[center_t] = True
 
@@ -896,6 +1287,7 @@ def skeletonize_voxel_bundles_into_paths(
     tile_large_components: bool = False,
     tile_max_voxels: int = 200_000_000,
     tile_halo_voxels: int = 0,
+    mask_support: MaskSupport | None = None,
 ) -> np.ndarray:
     """Scan for dense local volumes and collapse each into a hub node.
 
@@ -935,6 +1327,11 @@ def skeletonize_voxel_bundles_into_paths(
         :func:`_skeletonize_voxel_bundles_into_paths_low_memory` -- the same
         steps without any whole-volume plain-RAM array. The tiling settings
         are forwarded to its two skeletonize calls.
+    mask_support:
+        A :class:`~haemolynx.preprocessing.bridge_mask_support.MaskSupport`
+        over the segmentation: a hub's link is drawn only where it accepts
+        the straight line, and a hub left fewer than two is not collapsed.
+        ``None`` links every branch, as before.
     """
     mask = np.asanyarray(binary_mask, dtype=bool) if use_memmap else binary_mask.astype(bool)
     if not mask.any():
@@ -946,6 +1343,7 @@ def skeletonize_voxel_bundles_into_paths(
     max_connections_per_hub = max(1, int(max_connections_per_hub))
     if hub_min_spacing is None:
         hub_min_spacing = max(1, int(min(s * r for s, r in zip(scan, relative)) / 2))
+    accept_link = _hub_link_gate(mask_support)
 
     if use_memmap:
         return _skeletonize_voxel_bundles_into_paths_low_memory(
@@ -959,6 +1357,7 @@ def skeletonize_voxel_bundles_into_paths(
             tile_large_components=tile_large_components,
             tile_max_voxels=tile_max_voxels,
             tile_halo_voxels=tile_halo_voxels,
+            accept_link=accept_link,
         )
 
     base_skeleton = skeletonize_volume(mask)
@@ -977,9 +1376,24 @@ def skeletonize_voxel_bundles_into_paths(
     )
 
     result = base_skeleton.astype(bool).copy()
-    _collapse_hubs(result, mask, dense_volume, selected_hubs, scan, max_connections_per_hub)
+    _collapse_hubs(
+        result, mask, dense_volume, selected_hubs, scan, max_connections_per_hub, accept_link
+    )
 
     return skeletonize_volume(result.astype(bool)).astype(bool)
+
+
+def _hub_link_gate(mask_support: MaskSupport | None):
+    """``(center, target) -> bool`` for :func:`_collapse_hubs`: whether
+    *mask_support* accepts the straight link between two voxels."""
+    if mask_support is None:
+        return None
+    spacing = np.asarray(mask_support.voxel_size_zyx, dtype=float)
+
+    def accept_link(center: np.ndarray, target: np.ndarray) -> bool:
+        return mask_support.accepts(np.vstack([center, target]).astype(float) * spacing)
+
+    return accept_link
 
 
 def _skeletonize_voxel_bundles_into_paths_low_memory(
@@ -994,6 +1408,7 @@ def _skeletonize_voxel_bundles_into_paths_low_memory(
     tile_large_components: bool,
     tile_max_voxels: int,
     tile_halo_voxels: int,
+    accept_link=None,
 ) -> np.ndarray:
     """:func:`skeletonize_voxel_bundles_into_paths` without a whole-volume
     array in RAM.
@@ -1059,7 +1474,8 @@ def _skeletonize_voxel_bundles_into_paths_low_memory(
 
         result = base_skeleton
         _collapse_hubs(
-            result, mask, dense_volume, selected_hubs, scan, max_connections_per_hub
+            result, mask, dense_volume, selected_hubs, scan, max_connections_per_hub,
+            accept_link,
         )
 
     final = skeletonize_all(result)
@@ -1100,10 +1516,12 @@ def _bridge_path_through_mask(
 
         relative = np.ones(3) if relative_spacing is None else np.asarray(relative_spacing, float)
 
-        lo = np.maximum(np.minimum(start, end) - _BRIDGE_MASK_WINDOW_PAD, 0)
-        hi = np.minimum(
-            np.maximum(start, end) + _BRIDGE_MASK_WINDOW_PAD + 1, np.array(mask.shape)
-        )
+        # The pad is physical, as graph.reconnect.route_through_mask's is: 3
+        # voxels of every axis alike let a bridge on a 0.5 x 0.5 x 2 um stack
+        # wander 6 um in z and 1.5 um in-plane.
+        pad = np.ceil(_BRIDGE_MASK_WINDOW_PAD / relative - 1e-9).astype(int)
+        lo = np.maximum(np.minimum(start, end) - pad, 0)
+        hi = np.minimum(np.maximum(start, end) + pad + 1, np.array(mask.shape))
         if np.any(hi <= lo):
             return None
         window = mask[lo[0] : hi[0], lo[1] : hi[1], lo[2] : hi[2]]
@@ -1197,6 +1615,159 @@ class _TipGeometry:
         return cls(weighted, cKDTree(weighted), _tip_directions(coords, neighbours, weights))
 
 
+#: Targets a tip's bridge is put to the mask test for before the tip is given
+#: up on: the nearest few voxels ahead, not every one within reach.
+_MAX_MASK_TESTED_TARGETS_PER_TIP = 8
+
+
+def _straight_voxel_path(start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """The voxels :func:`_draw_line_3d` sets between *start* and *end*."""
+    n_steps = max(int(np.linalg.norm(end.astype(float) - start.astype(float))) + 1, 2)
+    t = np.linspace(0.0, 1.0, n_steps)[:, None]
+    return np.round(start + t * (end - start)).astype(int)
+
+
+def _point_along(points: np.ndarray, distance: float) -> np.ndarray:
+    """The point *distance* along the polyline *points*, clamped to its end."""
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    cumulative = np.concatenate(([0.0], np.cumsum(steps)))
+    target = min(max(float(distance), 0.0), float(cumulative[-1]))
+    idx = min(max(int(np.searchsorted(cumulative, target, side="left")), 1), len(points) - 1)
+    span = float(cumulative[idx] - cumulative[idx - 1])
+    frac = (target - float(cumulative[idx - 1])) / span if span > 0.0 else 0.0
+    return points[idx - 1] + frac * (points[idx] - points[idx - 1])
+
+
+class _SkeletonBridgeGate:
+    """The mask test :func:`connect_skeleton_components` puts each bridge
+    to: its path (straight, or routed through the mask -- whichever
+    *routed_first* tries first, then the other) must pass *support*'s
+    background test, a routed one must still leave each tip within the
+    facing limit the chord was held to (:meth:`_turns_back`), and it must
+    not run beside the skeleton, or beside a bridge drawn before it, in the
+    same lumen. The path it accepted is the one drawn."""
+
+    def __init__(
+        self,
+        support: MaskSupport,
+        coords: np.ndarray,
+        *,
+        routed_first: bool,
+        tips: _TipGeometry | None = None,
+        weights: np.ndarray | None = None,
+        min_facing_cosine: float = -1.0,
+    ):
+        self.support = support
+        self.spacing = np.asarray(support.voxel_size_zyx, dtype=float)
+        self.relative = self.spacing / float(self.spacing.min())
+        self.points = coords * self.spacing
+        self.routed_first = routed_first
+        self.directions = {} if tips is None else tips.directions
+        self.weights = self.spacing if weights is None else np.asarray(weights, dtype=float)
+        self.min_facing_cosine = float(min_facing_cosine)
+        self._tree = None
+        self.paths: dict[tuple[int, int], np.ndarray] = {}
+        self.drawn: list[np.ndarray] = []
+        #: What became of each branch end the gate was asked about: "accepted",
+        #: "drawn", or why it was refused ("background", "turn", "duplicate").
+        #: A tip tries up to _MAX_MASK_TESTED_TARGETS_PER_TIP targets, so
+        #: counting refusals per target said several times more than were
+        #: refused.
+        self.outcome: dict[int, str] = {}
+
+    def _turns_back(self, path: np.ndarray, tip: int, end: int) -> bool:
+        """Whether the routed *path* leaves *tip*, or *end* when that is a
+        tip too, further off its heading than ``min_facing_cosine`` allows
+        (PLAN_bridging.md F2). The chord was judged by
+        :func:`_bridge_candidates`; a route round background can leave a tip
+        sideways or back the way it came where the chord does not. Read as
+        the chord was, in the same (z-weighted) space, at the point the
+        chord's length along the path; a path along the chord, up to the
+        rounding of a line drawn through voxels, is the chord."""
+        walk = path * self.weights
+        start, stop = walk[0], walk[-1]
+        chord = stop - start
+        reach = float(np.linalg.norm(chord))
+        if reach <= 0.0:
+            return False
+        t = np.clip(((walk - start) * chord).sum(axis=1) / (reach * reach), 0.0, 1.0)
+        off = np.linalg.norm(walk - (start + t[:, None] * chord), axis=1)
+        if float(off.max()) <= float(self.weights.max()):
+            return False
+        for node, along in ((tip, walk), (end, walk[::-1])):
+            heading = self.directions.get(int(node))
+            if heading is None:
+                continue
+            ahead = _point_along(along, reach) - along[0]
+            # Elementwise, as _bridge_candidates judges the chord.
+            dot = ahead[0] * heading[0] + ahead[1] * heading[1] + ahead[2] * heading[2]
+            if float(dot) < self.min_facing_cosine * float(np.linalg.norm(ahead)):
+                return True
+        return False
+
+    def _refuse(self, tip: int, reason: str) -> None:
+        if self.outcome.get(tip) not in ("accepted", "drawn"):
+            self.outcome[tip] = reason
+
+    def refused(self, reason: str) -> int:
+        """How many branch ends got no bridge, for *reason*."""
+        return sum(1 for value in self.outcome.values() if value == reason)
+
+    def accept(self, coords: np.ndarray, tip: int, end: int) -> bool:
+        start, stop = coords[tip], coords[end]
+        straight = _straight_voxel_path(start, stop)
+
+        def routed():
+            return _bridge_path_through_mask(self.support.mask, start, stop, self.relative)
+
+        order = (routed, lambda: straight) if self.routed_first else (lambda: straight, routed)
+        turned = False
+        for make in order:
+            path = make()
+            if path is None or not self.support.accepts(path * self.spacing):
+                continue
+            if path is not straight and self._turns_back(path, tip, end):
+                turned = True
+                continue
+            break
+        else:
+            self._refuse(tip, "turn" if turned else "background")
+            return False
+        if self._tree is None:
+            from scipy.spatial import cKDTree
+
+            self._tree = cKDTree(self.points)
+        if self.support.shadows(path * self.spacing, self._tree, self.points, judge_short_at_middle=True):
+            self._refuse(tip, "duplicate")
+            return False
+        self.paths[(tip, end)] = path
+        if self.outcome.get(tip) != "drawn":
+            self.outcome[tip] = "accepted"
+        return True
+
+    def path_to_draw(self, tip: int, end: int) -> np.ndarray | None:
+        """The accepted path, or ``None`` when it runs beside a bridge
+        already drawn in the same lumen."""
+        path = self.paths[(tip, end)]
+        physical = path * self.spacing
+        if self.drawn:
+            reach = 2.0 * float(np.max(self.support.radius(physical))) + 1.0
+            lo, hi = physical.min(axis=0) - reach, physical.max(axis=0) + reach
+            nearby = [
+                drawn for drawn in self.drawn
+                if np.all(drawn.max(axis=0) >= lo) and np.all(drawn.min(axis=0) <= hi)
+            ]
+            if nearby and self.support.shadows(
+                physical, None, np.vstack(nearby), judge_short_at_middle=True
+            ):
+                if self.outcome.get(tip) != "drawn":
+                    self.outcome[tip] = "duplicate"
+                return None
+        self.drawn.append(physical)
+        self.outcome[tip] = "drawn"
+        return path
+
+
 def _bridge_candidates(
     tips: _TipGeometry,
     labels: np.ndarray,
@@ -1205,6 +1776,7 @@ def _bridge_candidates(
     *,
     source: np.ndarray | None = None,
     target: np.ndarray | None = None,
+    accept=None,
 ) -> tuple[list[tuple[float, int, int]], int]:
     """The bridges :func:`connect_skeleton_components` may draw, shortest
     first, as ``(length, tip, target)`` indices into the skeleton's voxels,
@@ -1213,7 +1785,10 @@ def _bridge_candidates(
     Each tip goes to its nearest voxel of another component (*labels*) that is
     within *reach* and ahead of it, and that, if itself a tip, faces back.
     *source* and *target*, boolean over the voxels, restrict which tips may
-    start a bridge and which voxels it may end on.
+    start a bridge and which voxels it may end on. *accept* ``(tip, target)
+    -> bool``, when given, may refuse a target, and the tip then tries its
+    next nearest (up to :data:`_MAX_MASK_TESTED_TARGETS_PER_TIP` of them); a
+    tip whose every target was refused is not counted as declined.
     """
     weighted, directions = tips.weighted, tips.directions
     candidates: list[tuple[float, int, int]] = []
@@ -1232,16 +1807,24 @@ def _bridge_candidates(
         # Elementwise, not `vectors @ heading`: see thick_vessels._matvec_3x3.
         along = vectors[:, 0] * heading[0] + vectors[:, 1] * heading[1] + vectors[:, 2] * heading[2]
         facing = along >= float(min_facing_cosine) * distances
+        tested = 0
         for end in nearby[facing][np.argsort(distances[facing], kind="stable")]:
             back = directions.get(int(end))
             if back is not None:
                 gap = weighted[tip] - weighted[int(end)]
                 if float(np.dot(back, gap)) < float(min_facing_cosine) * float(np.linalg.norm(gap)):
                     continue
+            if accept is not None:
+                if tested >= _MAX_MASK_TESTED_TARGETS_PER_TIP:
+                    break
+                tested += 1
+                if not accept(tip, int(end)):
+                    continue
             candidates.append((float(np.linalg.norm(weighted[int(end)] - weighted[tip])), tip, int(end)))
             break
         else:
-            declined += 1
+            if not tested:
+                declined += 1
     candidates.sort(key=lambda row: (row[0], row[1], row[2]))
     return candidates, declined
 
@@ -1261,6 +1844,7 @@ def connect_skeleton_components(
     tile_large_components: bool = False,
     tile_max_voxels: int = 200_000_000,
     tile_halo_voxels: int = 0,
+    mask_support: MaskSupport | None = None,
 ) -> np.ndarray:
     """Bridge a branch end of one skeleton component to a nearby voxel of
     another, where the end points at it.
@@ -1306,8 +1890,16 @@ def connect_skeleton_components(
         When true and *segmentation_mask* is given, each accepted bridge is
         drawn by routing through the mask (preferring to stay inside real
         segmented signal) rather than an unconditional straight line --
-        see :func:`_bridge_path_through_mask`. This only changes the path's
-        shape, never whether two components get connected.
+        see :func:`_bridge_path_through_mask`. On its own this only changes
+        the path's shape, never whether two components get connected.
+    mask_support:
+        A :class:`~haemolynx.preprocessing.bridge_mask_support.MaskSupport`
+        over the segmentation (same shape as *skeleton*). A bridge is then
+        drawn only along a path it accepts -- the straight line, or the route
+        through the mask, tried first when *weight_by_segmentation* is set --
+        and only when that path does not run beside the skeleton, or another
+        bridge, in the same lumen. A tip refused its nearest target tries the
+        next. ``None`` draws every bridge within reach, as before.
     use_memmap, memmap_directory:
         Back the labelled array (see :func:`_labeled_components`), the
         working copy of *skeleton* that bridges are drawn into, and (via
@@ -1320,22 +1912,33 @@ def connect_skeleton_components(
         :func:`skeletonize_by_component` call, only reached when a bridge
         was actually drawn -- see its own docstring.
     """
+    check_mask_shape(None if mask_support is None else mask_support.mask, skeleton,
+                     "The mask the bridges are tested against")
+    if weight_by_segmentation:
+        check_mask_shape(segmentation_mask, skeleton)
     conn = _resolve_component_connectivity(skeleton.ndim, component_connectivity)
     structure = generate_binary_structure(skeleton.ndim, conn)
     weights, reach = _bridge_metric(
         skeleton.ndim, voxel_size_zyx, z_distance_weight, max_bridge_distance
     )
-    with _labeled_components(
+    with _skeleton_voxels_by_component(
         skeleton, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
-    ) as (labeled, n_components):
+    ) as (coords, labels, n_components):
         if n_components <= 1:
             return skeleton
 
-        coords = np.argwhere(labeled)
-        labels = np.asarray(labeled[tuple(coords.T)])
         tips = _TipGeometry.of(coords, weights)
         directions = tips.directions
-        candidates, declined = _bridge_candidates(tips, labels, reach, min_facing_cosine)
+        gate = None
+        if mask_support is not None:
+            gate = _SkeletonBridgeGate(
+                mask_support, coords, routed_first=bool(weight_by_segmentation),
+                tips=tips, weights=weights, min_facing_cosine=min_facing_cosine,
+            )
+        candidates, declined = _bridge_candidates(
+            tips, labels, reach, min_facing_cosine,
+            accept=None if gate is None else (lambda tip, end: gate.accept(coords, tip, end)),
+        )
 
         parent: dict[int, int] = {int(c): int(c) for c in np.unique(labels)}
 
@@ -1358,12 +1961,15 @@ def connect_skeleton_components(
                 continue
             start, end = coords[tip], coords[target]
             path = None
-            if weight_by_segmentation and segmentation_mask is not None:
-                if segmentation_mask.shape == skeleton.shape:
-                    path = _bridge_path_through_mask(
-                        segmentation_mask, start, end,
-                        _finest_axis_spacing(voxel_size_zyx, skeleton.ndim),
-                    )
+            if gate is not None:
+                path = gate.path_to_draw(tip, target)
+                if path is None:
+                    continue
+            elif weight_by_segmentation and segmentation_mask is not None:
+                path = _bridge_path_through_mask(
+                    segmentation_mask, start, end,
+                    _finest_axis_spacing(voxel_size_zyx, skeleton.ndim),
+                )
             if path is not None:
                 result[tuple(path.T)] = True
             else:
@@ -1379,8 +1985,18 @@ def connect_skeleton_components(
         reach,
         declined,
     )
-    # `labeled` is released above (or was never disk-backed) before the
-    # re-skeletonize step's own, potentially large, working buffers exist.
+    if gate is not None:
+        logger.info(
+            "Skeleton bridging: %d branch end(s) left unbridged by the mask test: %d whose "
+            "every target lay across background, %d whose only way through the mask turned "
+            "back on an end, %d whose bridge ran beside a vessel in the same lumen.",
+            gate.refused("background") + gate.refused("turn") + gate.refused("duplicate"),
+            gate.refused("background"),
+            gate.refused("turn"),
+            gate.refused("duplicate"),
+        )
+    # The components' labels are gone (never a volume under the low-RAM
+    # option) before the re-skeletonize step's own working buffers exist.
     if bridged:
         bridged_copy = result
         result = skeletonize_by_component(
@@ -1528,6 +2144,29 @@ def _skeleton_component_lengths(
     return np.bincount(labels, weights=weights, minlength=n_components + 1)
 
 
+@contextmanager
+def _skeleton_voxels_by_component(
+    mask: np.ndarray,
+    structure: np.ndarray,
+    *,
+    use_memmap: bool = False,
+    memmap_directory: str | Path | None = None,
+):
+    """Yield ``(coords, labels, n_components)``: ``np.argwhere`` of the
+    labelled *mask* and each of those voxels' component -- under the
+    low-RAM option from slabs (:class:`_SlabComponents`), with no label
+    volume."""
+    if _slab_components(mask, use_memmap):
+        components = _SlabComponents(np.asanyarray(mask, dtype=bool), structure, voxels=True)
+        yield components.coords, components.labels, components.count
+        return
+    with _labeled_components(
+        mask, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
+    ) as (labeled, n_components):
+        coords = np.argwhere(labeled)
+        yield coords, np.asarray(labeled[tuple(coords.T)]), n_components
+
+
 def _surviving_components(
     labeled: np.ndarray,
     n_components: int,
@@ -1597,6 +2236,18 @@ def drop_small_components(
     above actually does on whichever skimage version is installed.
     """
     relative = _finest_axis_spacing(voxel_size_zyx, np.ndim(mask))
+    if not np.allclose(relative, 1.0) and _slab_components(mask, use_memmap):
+        mask = np.asanyarray(mask, dtype=bool)
+        components = _SlabComponents(mask, generate_binary_structure(mask.ndim, connectivity), voxels=True)
+        if components.count == 0:
+            return mask
+        survives = _surviving_components(
+            None, components.count, min_size, relative,
+            coords=components.coords, labels=components.labels,
+        )
+        if survives[1:].all():
+            return mask
+        return components.write(new_memmap_array(mask.shape, bool, directory=memmap_directory), survives)
     if not np.allclose(relative, 1.0):
         mask = np.asanyarray(mask, dtype=bool)
         structure = generate_binary_structure(mask.ndim, connectivity)
@@ -1621,6 +2272,11 @@ def drop_small_components(
     mask = np.asanyarray(mask, dtype=bool)
     footprint = generate_binary_structure(mask.ndim, connectivity)
     result = new_memmap_array(mask.shape, bool, directory=memmap_directory)
+    if mask.ndim == 3:
+        components = _SlabComponents(mask, footprint)
+        survives = np.zeros(components.count + 1, dtype=bool)
+        survives[1:] = _small_object_survival_by_size(components.sizes[1:], min_size)
+        return components.write(result, survives)
     with temporary_memmap_array(mask.shape, np.int32, directory=memmap_directory) as labeled:
         label(mask, footprint, output=labeled)
         component_sizes = bincount_by_slab(labeled)
@@ -1653,6 +2309,16 @@ def _drop_small_components_bridging_cannot_join(
     """
     skeleton = np.asanyarray(skeleton, dtype=bool)
     structure = generate_binary_structure(skeleton.ndim, connectivity)
+    if _slab_components(skeleton, use_memmap):
+        components = _SlabComponents(skeleton, structure, voxels=True)
+        drop = _components_bridging_cannot_join(
+            components.coords, components.labels, components.count,
+            min_size=min_size, weights=weights, reach=reach, min_facing_cosine=min_facing_cosine,
+            voxel_size_zyx=voxel_size_zyx,
+        )
+        if drop is None:
+            return skeleton
+        return components.write(new_memmap_array(skeleton.shape, bool, directory=memmap_directory), ~drop)
     with _labeled_components(
         skeleton, structure, use_memmap=use_memmap, memmap_directory=memmap_directory
     ) as (labeled, n_components):
@@ -1660,35 +2326,61 @@ def _drop_small_components_bridging_cannot_join(
             return skeleton
         coords = np.argwhere(labeled)
         labels = np.asarray(labeled[tuple(coords.T)])
-        drop = ~_surviving_components(
-            labeled, n_components, min_size, _finest_axis_spacing(voxel_size_zyx, skeleton.ndim),
-            coords=coords, labels=labels,
+        drop = _components_bridging_cannot_join(
+            coords, labels, n_components,
+            min_size=min_size, weights=weights, reach=reach, min_facing_cosine=min_facing_cosine,
+            voxel_size_zyx=voxel_size_zyx,
         )
-        drop[0] = False
-        if not drop.any():
+        if drop is None:
             return skeleton
-        small = drop[labels]
-        if reach > 0.0 and not small.all():
-            tips = _TipGeometry.of(coords, weights)
-            joined = [
-                labels[tip]
-                for _, tip, _end in _bridge_candidates(
-                    tips, labels, reach, min_facing_cosine, source=small, target=~small
-                )[0]
-            ] + [
-                labels[end]
-                for _, _tip, end in _bridge_candidates(
-                    tips, labels, reach, min_facing_cosine, source=~small, target=small
-                )[0]
-            ]
-            drop[np.asarray(joined, dtype=np.intp)] = False
-            if not drop.any():
-                return skeleton
         if use_memmap:
             result = new_memmap_array(skeleton.shape, bool, directory=memmap_directory)
             _combine_per_slice(result, lambda m, lb: m & ~drop[lb], skeleton, labeled)
             return result
         return skeleton & ~drop[labeled]
+
+
+def _components_bridging_cannot_join(
+    coords: np.ndarray,
+    labels: np.ndarray,
+    n_components: int,
+    *,
+    min_size: int,
+    weights: np.ndarray,
+    reach: float,
+    min_facing_cosine: float,
+    voxel_size_zyx,
+) -> np.ndarray | None:
+    """``drop[component]`` for :func:`_drop_small_components_bridging_cannot_join`
+    from the skeleton's voxels (*coords*, C order) and their components; None
+    when nothing goes."""
+    if n_components == 0:
+        return None
+    drop = ~_surviving_components(
+        None, n_components, min_size, _finest_axis_spacing(voxel_size_zyx, coords.shape[1]),
+        coords=coords, labels=labels,
+    )
+    drop[0] = False
+    if not drop.any():
+        return None
+    small = drop[labels]
+    if reach > 0.0 and not small.all():
+        tips = _TipGeometry.of(coords, weights)
+        joined = [
+            labels[tip]
+            for _, tip, _end in _bridge_candidates(
+                tips, labels, reach, min_facing_cosine, source=small, target=~small
+            )[0]
+        ] + [
+            labels[end]
+            for _, _tip, end in _bridge_candidates(
+                tips, labels, reach, min_facing_cosine, source=~small, target=small
+            )[0]
+        ]
+        drop[np.asarray(joined, dtype=np.intp)] = False
+        if not drop.any():
+            return None
+    return drop
 
 
 def preprocess_skeleton_for_graph(
@@ -1714,6 +2406,9 @@ def preprocess_skeleton_for_graph(
     tile_large_components: bool = False,
     tile_max_voxels: int = 200_000_000,
     tile_halo_voxels: int = 0,
+    bridge_require_mask_support: bool = True,
+    bridge_max_background_gap_um: float = DEFAULT_MAX_BACKGROUND_GAP_UM,
+    bridge_min_mask_fraction: float = DEFAULT_MIN_MASK_FRACTION,
 ) -> np.ndarray:
     """Refine dense bundles, close and re-skeletonize, reconnect fragments,
     then remove what is still too small.
@@ -1788,20 +2483,52 @@ def preprocess_skeleton_for_graph(
         (reached only once a bridge is actually drawn) -- see either
         docstring. :func:`_filter_components_by_total_fraction` has no
         skeletonize call of its own, so these do not apply there.
+    bridge_require_mask_support, bridge_max_background_gap_um, bridge_min_mask_fraction:
+        With a *segmentation_mask* of the skeleton's shape and
+        *bridge_require_mask_support* on, everything this function joins is
+        held to the segmentation: closing and ``bridge_gaps`` add voxels only
+        within one voxel of it, and a bundle hub's link and a
+        :func:`connect_skeleton_components` bridge are drawn only along a
+        path crossing at most *bridge_max_background_gap_um* of background in
+        one run with at least *bridge_min_mask_fraction* of it in the mask
+        (a :class:`~haemolynx.preprocessing.bridge_mask_support.MaskSupport`).
+        Without a mask, or off, nothing changes.
     """
+    check_mask_shape(segmentation_mask, skeleton_image)
     conn = _resolve_component_connectivity(skeleton_image.ndim, component_connectivity)
+    mask_support = None
+    within = None
+    if bridge_require_mask_support and segmentation_mask is not None:
+        segmentation_bool = np.asanyarray(segmentation_mask, dtype=bool)
+        mask_support = MaskSupport(
+            segmentation_bool,
+            voxel_size_zyx if voxel_size_zyx is not None else (1.0,) * skeleton_image.ndim,
+            max_background_gap_um=bridge_max_background_gap_um,
+            min_mask_fraction=bridge_min_mask_fraction,
+            low_memory=use_memmap,
+        )
+        if closing_radius > 0 or bridge_gap_size > 0:
+            within = bridge_gaps(
+                segmentation_bool,
+                max_gap=1,
+                voxel_size_zyx=voxel_size_zyx,
+                use_memmap=use_memmap,
+                memmap_directory=memmap_directory,
+            )
     tiling = {
         "tile_large_components": tile_large_components,
         "tile_max_voxels": tile_max_voxels,
         "tile_halo_voxels": tile_halo_voxels,
     }
     cleaned = skeleton_image
+    before_growth = None
 
     def advance(new: np.ndarray) -> np.ndarray:
         # Under use_memmap every step below writes a fresh volume-sized file;
         # the one it replaces is this function's own and nobody else's, so
         # it is deleted now rather than left in the temp directory.
-        release_superseded(cleaned, new, keep=skeleton_image)
+        if cleaned is not before_growth:
+            release_superseded(cleaned, new, keep=skeleton_image)
         return new
 
     # Specks go before closing and bridge_gaps can grow them into fragments
@@ -1835,9 +2562,12 @@ def preprocess_skeleton_for_graph(
             voxel_size_zyx=voxel_size_zyx,
             use_memmap=use_memmap,
             memmap_directory=memmap_directory,
+            mask_support=mask_support,
             **tiling,
         )
     )
+    if within is not None:
+        before_growth = cleaned
 
     # Morphological closing seals narrow gaps without expanding boundaries.
     if closing_radius > 0:
@@ -1848,6 +2578,7 @@ def preprocess_skeleton_for_graph(
                 voxel_size_zyx=voxel_size_zyx,
                 use_memmap=use_memmap,
                 memmap_directory=memmap_directory,
+                within=within,
             )
         )
 
@@ -1860,8 +2591,11 @@ def preprocess_skeleton_for_graph(
                 voxel_size_zyx=voxel_size_zyx,
                 use_memmap=use_memmap,
                 memmap_directory=memmap_directory,
+                within=within,
             )
         )
+    if isinstance(within, np.memmap):
+        release_memmap_array(within)
 
     # Not skeletonize_volume: that is the plain, untiled, single-component
     # skimage.morphology.skeletonize call this whole module exists to avoid
@@ -1878,6 +2612,17 @@ def preprocess_skeleton_for_graph(
             **tiling,
         )
     )
+    if before_growth is not None:
+        restored = _restore_thinned_away(
+            before_growth, cleaned, reach_voxels=closing_radius + bridge_gap_size + 1
+        )
+        if restored:
+            logger.info(
+                f"Mask-held closing/gap filling: {restored} skeleton piece(s) thinned "
+                "away entirely were put back as they were."
+            )
+        release_superseded(before_growth, cleaned, keep=skeleton_image)
+        before_growth = None
 
     # Bridge remaining disconnected components BEFORE filtering by size --
     # both filters below -- so that small fragments get a chance to merge
@@ -1895,6 +2640,7 @@ def preprocess_skeleton_for_graph(
                 weight_by_segmentation=bridge_weight_by_segmentation,
                 use_memmap=use_memmap,
                 memmap_directory=memmap_directory,
+                mask_support=mask_support,
                 **tiling,
             )
         )

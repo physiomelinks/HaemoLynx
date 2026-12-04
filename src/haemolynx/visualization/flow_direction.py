@@ -13,15 +13,19 @@ then reversed when the signed flow is negative.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 import numpy as np
 
-from haemolynx.haemodynamics.resistance import flow_abs_log10_value
+from haemolynx.graph.prune import FLOW_SOLVED
+from haemolynx.haemodynamics.resistance import flow_abs_log10_value, flow_abs_log10_values
 from haemolynx.visualization.geometry import edge_polyline
 
 __all__ = [
+    "SweepFlowArrows",
     "edge_flow_direction_sign",
+    "flow_arrow_floor",
     "edge_flow_arrow_zyx",
     "edge_flow_direction_columns",
     "flow_direction_vectors",
@@ -29,6 +33,7 @@ __all__ = [
     "flow_direction_rgb",
     "flow_direction_rgba",
     "flow_heading_deg",
+    "sweep_flow_arrows",
 ]
 
 
@@ -38,17 +43,27 @@ def edge_flow_direction_sign(
     signed_flow_attr: str = "flow_signed",
     direction_attr: str = "edge_direction",
     positive_flow_means_u_to_v: bool = True,
+    min_abs_flow: float = 0.0,
 ) -> Optional[int]:
     """Infer edge direction sign (+1 for u->v, -1 for v->u, None unknown).
 
     Same priority as the Plotly flow-direction helper:
     1) numeric sign of ``signed_flow_attr`` (default ``flow_signed``)
     2) string labels on ``direction_attr`` (e.g. ``u_to_v`` / ``v_to_u``)
+
+    None for a vessel the solve left unsolved (``FLOW_SOLVED`` False): it
+    carries no flow, so it has no direction. None too for a numeric flow no
+    larger than *min_abs_flow* (:func:`flow_arrow_floor`): its sign is the
+    solve's rounding, not a direction.
     """
+    if edge_data.get(FLOW_SOLVED) is False:
+        return None
     flow_val = edge_data.get(signed_flow_attr)
     if flow_val is not None:
         try:
             flow_float = float(flow_val)
+            if np.isfinite(flow_float) and abs(flow_float) <= float(min_abs_flow):
+                return None
             if np.isfinite(flow_float) and flow_float != 0.0:
                 if flow_float > 0.0:
                     return 1 if positive_flow_means_u_to_v else -1
@@ -268,6 +283,18 @@ def edge_flow_direction_columns(
     }
 
 
+def flow_arrow_floor(graph: Any) -> float:
+    """The flow (m^3/s) a vessel must exceed to get an arrow: the statistics'
+    own floor for carrying flow
+    (:func:`haemolynx.statistics.flux_heterogeneity.carrying_floor`, 1e-9 of
+    the network's largest), below which a flow's sign is the solve's rounding.
+    On Stack A (2026-10-21) it hides none: the least flow, 1.7e-20 m^3/s at an
+    open end, is 1.6e-8 of the largest."""
+    from haemolynx.statistics.flux_heterogeneity import carrying_floor
+
+    return carrying_floor(graph)
+
+
 def flow_direction_vectors(
     graph: Any,
     *,
@@ -277,8 +304,17 @@ def flow_direction_vectors(
     arrow_length_scale: float = 0.18,
     arrow_offset_scale: float = 0.08,
     flow_abs_attr: str = "flow_abs",
+    arrow_diameter_scale: Optional[float] = None,
+    diameter_attr: str = "diameter_um",
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """One mid-edge arrow per directed edge, plus features for colouring.
+    """One mid-edge arrow per directed edge carrying flow above
+    :func:`flow_arrow_floor`, plus features for colouring.
+
+    Every arrow is ``arrow_length_scale`` of the median vessel's length.
+    Given *arrow_diameter_scale*, an arrow is lengthened to that many of its
+    own vessel's diameters (*diameter_attr*), as far as half the vessel's
+    length: drawn over a tube as wide as the vessel, a capillary-sized arrow
+    on an artery was a speck.
 
     Returns
     -------
@@ -292,6 +328,8 @@ def flow_direction_vectors(
         3D RGB direction map). Empty dict when there are no arrows.
     """
     directed: list[tuple[np.ndarray, int, float, float]] = []
+    diameters: list[float] = []
+    floor = flow_arrow_floor(graph)
     for u, v, _key, data in _iter_edges(graph):
         try:
             points = edge_polyline(graph, u, v, data)
@@ -302,6 +340,7 @@ def flow_direction_vectors(
             signed_flow_attr=signed_flow_attr,
             direction_attr=direction_attr,
             positive_flow_means_u_to_v=positive_flow_means_u_to_v,
+            min_abs_flow=floor,
         )
         if direction_sign is None:
             continue
@@ -322,6 +361,10 @@ def flow_direction_vectors(
             flow_abs = abs(signed_f) if np.isfinite(signed_f) else float("nan")
         directed.append((np.asarray(points, dtype=float), int(direction_sign),
                          signed_f, flow_abs))
+        try:
+            diameters.append(float(data.get(diameter_attr)))
+        except (TypeError, ValueError):
+            diameters.append(float("nan"))
 
     if not directed:
         return np.empty((0, 2, 3), dtype=float), {}
@@ -331,6 +374,12 @@ def flow_direction_vectors(
     base_len = float(np.median(valid)) if valid else 1.0
     arrow_length = max(0.25, base_len * float(arrow_length_scale))
     lateral_offset = max(0.10, base_len * float(arrow_offset_scale))
+    arrow_lengths = [arrow_length] * len(directed)
+    if arrow_diameter_scale is not None:
+        for index, (diameter, length) in enumerate(zip(diameters, lengths)):
+            if np.isfinite(diameter) and diameter > 0:
+                own = min(float(arrow_diameter_scale) * diameter, 0.5 * float(length))
+                arrow_lengths[index] = max(arrow_length, own)
 
     origins: list[np.ndarray] = []
     directions: list[np.ndarray] = []
@@ -341,11 +390,11 @@ def flow_direction_vectors(
     dir_y_col: list[float] = []
     dir_x_col: list[float] = []
     heading_col: list[float] = []
-    for points, direction_sign, signed_f, flow_abs in directed:
+    for (points, direction_sign, signed_f, flow_abs), length in zip(directed, arrow_lengths):
         result = edge_flow_arrow_zyx(
             points,
             direction_sign=direction_sign,
-            arrow_length=arrow_length,
+            arrow_length=length,
             lateral_offset=lateral_offset,
         )
         if result is None:
@@ -382,3 +431,116 @@ def flow_direction_vectors(
         "flow_dir_rgb": np.zeros(len(dir_z_col), dtype=float),
     }
     return vectors, features
+
+
+@dataclass(frozen=True, eq=False)
+class SweepFlowArrows:
+    """Each vessel's mid-edge arrow both ways round, for a sweep's arrows to
+    follow its slider: :meth:`at` picks, at one grid point, each vessel's by
+    the sign of its flow and drops those at or below the grid point's
+    :func:`flow_arrow_floor`, as :func:`flow_direction_vectors` draws a solved
+    network. Built once (:func:`sweep_flow_arrows`); a grid point costs a
+    selection, not a walk over the network."""
+
+    #: Each arrow's vessel, by its position in ``edges(keys=True)`` order.
+    edge_index: np.ndarray
+    #: ``(M, 2, 3)`` arrows (origin, displacement) for flow ``u -> v``, and
+    #: for ``v -> u``.
+    forward: np.ndarray
+    backward: np.ndarray
+    #: ``(M, 3)`` signed unit ``(z, y, x)`` directions and ``(M,)`` headings
+    #: of those arrows (:func:`flow_direction_components`, :func:`flow_heading_deg`).
+    forward_direction: np.ndarray
+    backward_direction: np.ndarray
+    forward_heading: np.ndarray
+    backward_heading: np.ndarray
+
+    def at(self, flow_signed: Any) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """The arrows and their features at one grid point, *flow_signed*
+        being its signed flow on every edge in ``edges(keys=True)`` order."""
+        flows = np.asarray(flow_signed, dtype=float)
+        if flows.size == 0 or len(self.edge_index) == 0:
+            return np.empty((0, 2, 3), dtype=float), {}
+        magnitudes = np.abs(flows)
+        finite = magnitudes[np.isfinite(magnitudes)]
+        from haemolynx.statistics.flux_heterogeneity import CARRYING_FLOOR_FRACTION
+
+        floor = CARRYING_FLOOR_FRACTION * float(finite.max()) if finite.size else 0.0
+        signed = flows[self.edge_index]
+        keep = np.isfinite(signed) & (np.abs(signed) > floor)
+        ahead = (signed > 0)[keep]
+        vectors = np.where(ahead[:, None, None], self.forward[keep], self.backward[keep])
+        directions = np.where(ahead[:, None], self.forward_direction[keep], self.backward_direction[keep])
+        flow_abs = np.abs(signed[keep])
+        features = {
+            "flow_abs": flow_abs,
+            "flow_abs_log10": flow_abs_log10_values(flow_abs),
+            "flow_signed": signed[keep],
+            "flow_dir_z": directions[:, 0],
+            "flow_dir_y": directions[:, 1],
+            "flow_dir_x": directions[:, 2],
+            "flow_heading_deg": np.where(ahead, self.forward_heading[keep], self.backward_heading[keep]),
+            "flow_dir_rgb": np.zeros(int(keep.sum()), dtype=float),
+        }
+        return vectors, features
+
+
+def sweep_flow_arrows(
+    graph: Any,
+    *,
+    arrow_length_scale: float = 0.18,
+    arrow_offset_scale: float = 0.08,
+) -> SweepFlowArrows:
+    """Both arrows of every vessel of *graph* a sweep can give flow: every
+    edge with a centreline that the baseline's solve did not leave unsolved
+    (``FLOW_SOLVED`` False), sized as :func:`flow_direction_vectors` sizes
+    them (the median vessel's length) so the slider moves none of them."""
+    candidates: list[tuple[int, np.ndarray]] = []
+    for index, (u, v, _key, data) in enumerate(_iter_edges(graph)):
+        if data.get(FLOW_SOLVED) is False:
+            continue
+        try:
+            points = np.asarray(edge_polyline(graph, u, v, data), dtype=float)
+        except ValueError:
+            continue
+        candidates.append((index, points))
+    lengths = [_polyline_length(points) for _index, points in candidates]
+    valid = [length for length in lengths if length > 0]
+    base_len = float(np.median(valid)) if valid else 1.0
+    arrow_length = max(0.25, base_len * float(arrow_length_scale))
+    lateral_offset = max(0.10, base_len * float(arrow_offset_scale))
+
+    kept: list[int] = []
+    arrows: dict[int, list] = {1: [], -1: []}
+    for index, points in candidates:
+        both = [
+            edge_flow_arrow_zyx(
+                points, direction_sign=sign, arrow_length=arrow_length, lateral_offset=lateral_offset
+            )
+            for sign in (1, -1)
+        ]
+        if any(arrow is None for arrow in both):
+            continue
+        kept.append(index)
+        for sign, (anchor, vector) in zip((1, -1), both):
+            arrows[sign].append((anchor, vector))
+
+    def stacked(sign: int):
+        if not arrows[sign]:
+            return (np.empty((0, 2, 3)), np.empty((0, 3)), np.empty(0))
+        vectors = np.stack([np.stack([a, b]) for a, b in arrows[sign]]).astype(float)
+        directions = np.asarray([flow_direction_components(b) for _a, b in arrows[sign]], dtype=float)
+        headings = np.asarray([flow_heading_deg(b) for _a, b in arrows[sign]], dtype=float)
+        return vectors, directions, headings
+
+    forward, forward_direction, forward_heading = stacked(1)
+    backward, backward_direction, backward_heading = stacked(-1)
+    return SweepFlowArrows(
+        edge_index=np.asarray(kept, dtype=int),
+        forward=forward,
+        backward=backward,
+        forward_direction=forward_direction,
+        backward_direction=backward_direction,
+        forward_heading=forward_heading,
+        backward_heading=backward_heading,
+    )

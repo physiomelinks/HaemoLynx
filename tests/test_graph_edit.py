@@ -1,9 +1,8 @@
 """Interactive graph edits: split, delete+collapse, and mask-preferred A*.
 
-These are the pure primitives behind the "Edit" window's Add branch and
-Delete edge features (see haemolynx.gui.graph_editor, not written yet at the
-time these tests were added) -- no Qt, no napari, just graph/array
-operations, so the editing rules are pinned independently of the UI.
+Pure primitives that graph building's steps and the Post processing tab's
+Add vessel routing use -- no Qt, no napari, just graph/array operations, so
+the rules are pinned independently of the UI.
 """
 from __future__ import annotations
 
@@ -56,6 +55,18 @@ def test_insert_node_on_edge_splits_at_the_closest_existing_vertex():
     assert G[0][new_node][0]["voxels"] == [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)]
     assert G[0][new_node][0]["length"] == pytest.approx(2.0)
     assert G[new_node][1][0]["length"] == pytest.approx(1.0)
+
+
+def test_insert_node_on_edge_takes_the_id_it_is_given():
+    """A caller adding many nodes counts its own ids: the default scans the
+    whole graph for a free one, once per split."""
+    G = _chain_graph()
+
+    assert insert_node_on_edge(G, 0, 1, 0, point_um=(2.1, 0.0, 0.0), node_id=42) == 42
+    assert G.nodes[42]["pos"] == (2.0, 0.0, 0.0)
+    assert G.has_edge(0, 42) and G.has_edge(42, 1)
+    assert insert_node_on_edge(G, 42, 1, 0, point_um=(3.0, 0.0, 0.0), node_id=43) == 1
+    assert not G.has_node(43)
 
 
 def test_insert_node_on_edge_near_an_end_reuses_the_existing_node():
@@ -352,3 +363,25 @@ def test_the_windowed_cost_field_matches_the_whole_one_on_anisotropic_voxels():
     window = (slice(4, 16), slice(30, 70), slice(10, 80))
     np.testing.assert_allclose(windowed[window], whole[window])
 
+
+
+@pytest.mark.parametrize("named", ["as stored", "the other way round"])
+def test_insert_node_on_edge_splits_a_path_stored_from_its_other_end(named):
+    """Regression (Stack A, 2026-10-13): an edge's points may run from either of
+    its nodes. Split as if they ran from the first node named, each piece got
+    the other piece's points, and the next degree-2 merge joined them with a
+    35 um straight jump across the gap."""
+    G = nx.MultiGraph()
+    G.add_node("A", pos=(0.0, 0.0, 0.0))
+    G.add_node("B", pos=(0.0, 0.0, 20.0))
+    # Points run B -> A.
+    G.add_edge("A", "B", voxels=[(0.0, 0.0, float(x)) for x in range(20, -1, -1)], length=20.0)
+    u, v = ("A", "B") if named == "as stored" else ("B", "A")
+
+    node = insert_node_on_edge(G, u, v, 0, (0.0, 0.0, 5.0))
+
+    assert G.nodes[node]["pos"] == pytest.approx((0.0, 0.0, 5.0))
+    for a, b, d in G.edges(data=True):
+        ends = {tuple(d["voxels"][0]), tuple(d["voxels"][-1])}
+        assert ends == {tuple(map(float, G.nodes[a]["pos"])), tuple(map(float, G.nodes[b]["pos"]))}
+    assert sorted(round(d["length"], 6) for *_e, d in G.edges(data=True)) == [5.0, 15.0]

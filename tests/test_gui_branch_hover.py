@@ -27,6 +27,7 @@ from haemolynx.gui.branch_hover import (
     tooltips_from_feature_table,
 )
 from test_gui_results import a_graph, built, network, spec_named
+from haemolynx.graph import tag_vessels_by_size
 from haemolynx.gui.results import (
     BRANCH_HOVER,
     FLOW_DIRECTION,
@@ -119,11 +120,138 @@ def test_available_metrics_full_solved_graph():
         branch_order="C0",
         resistance=2e14,
         flow_abs=3e-13,
+        flow_solved=True,
         diameter_um=5.0,
         diameter_source="measured",
         fwhm_status="measured",
+        drawn_mask_fraction=1.0,
+        drawn_background_run_um=0.0,
     )
+    tag_vessels_by_size(graph, 6.0, 15.0)
     assert available_branch_hover_metrics(graph) == BRANCH_HOVER_METRICS
+
+
+def test_a_size_class_is_offered_with_the_widths_it_holds_only_under_the_convention():
+    graph = a_graph(diameter_um=7.5)
+    assert "size_class" not in available_branch_hover_metrics(graph)
+    # A class left on a vessel with no convention recorded says nothing.
+    for _u, _v, data in graph.edges(data=True):
+        data["vessel_size_class"] = "mid"
+    assert "size_class" not in available_branch_hover_metrics(graph)
+
+    tag_vessels_by_size(graph, 6.0, 15.0)
+    _ids, features = branch_hover_rows(graph, selected=("size_class",))
+    assert set(features["size_class"]) == {"mid, 6-15 µm"}
+    assert {tip.splitlines()[1] for tip in features["tooltip"]} == {"size class: mid, 6-15 µm"}
+
+
+def test_a_drawn_vessels_segmentation_reading_is_one_hover_line():
+    """What the post_process stage wrote on a vessel drawn by hand, in
+    the words of its log line; a vessel nobody drew offers no such line."""
+    graph = a_graph()
+    assert "drawn_support" not in available_branch_hover_metrics(graph)
+    graph.edges[1, 2, 0].update(
+        drawn_mask_fraction=0.62, drawn_background_run_um=4.1, drawn_beside_vessel=True
+    )
+    assert "drawn_support" in available_branch_hover_metrics(graph)
+    _ids, features = branch_hover_rows(graph, selected=("drawn_support",))
+    assert list(features["tooltip"]) == [
+        "branchID: 0",
+        "branchID: 1\ndrawn vessel: 62% of it in the segmentation, 4.1 µm of background "
+        "in one run at most, beside a vessel in the same lumen",
+        "branchID: 2",
+    ]
+    assert list(features["drawn_support"]) == ["", features["tooltip"][1].split(": ", 2)[2], ""]
+
+
+def test_flow_solution_is_available_once_the_solve_has_marked_the_vessels():
+    assert "flow_solution" not in available_branch_hover_metrics(a_graph(flow_abs=1e-12))
+    assert "flow_solution" in available_branch_hover_metrics(
+        a_graph(flow_abs=1e-12, flow_solved=False)
+    )
+
+
+def _one_unsolved() -> nx.MultiGraph:
+    """``a_graph``'s three vessels solved, then the middle one marked unsolved."""
+    graph = a_graph(flow_abs=2e-12, flow_solved=True)
+    edges = list(graph.edges(keys=True, data=True))
+    edges[1][3]["flow_solved"] = False
+    return graph
+
+
+def test_hover_names_each_vessel_solved_or_unsolved_and_hides_an_unsolved_flow():
+    """An unsolved vessel's flow is rounding, not a result, so it gets no
+    flow line -- only the label saying why."""
+    _ids, features = branch_hover_rows(_one_unsolved(), selected=("flow_solution", "flow"))
+    solved_flow = f"branch flow: {format_metric_value('flow', 2e-12)}"
+
+    assert list(features["tooltip"]) == [
+        f"branchID: 0\nflow solution: Solved\n{solved_flow}",
+        "branchID: 1\nflow solution: Unsolved",
+        f"branchID: 2\nflow solution: Solved\n{solved_flow}",
+    ]
+    assert list(features["flow_solution"]) == ["Solved", "Unsolved", "Solved"]
+    assert np.isnan(features["flow"][1]) and features["flow"][0] == pytest.approx(2e-12)
+
+
+def test_rebuilt_tooltips_keep_the_solved_and_unsolved_lines():
+    selected = ("flow_solution", "flow")
+    _ids, features = branch_hover_rows(_one_unsolved(), selected=selected)
+
+    assert list(tooltips_from_feature_table(features, selected)) == list(features["tooltip"])
+    assert list(tooltips_from_feature_table(features, ("flow",)))[1] == "branchID: 1"
+
+
+def _middle_a_bridge() -> nx.MultiGraph:
+    """``a_graph``'s three vessels, the middle one a zero-resistance bridge."""
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+
+    graph = a_graph()
+    list(graph.edges(keys=True, data=True))[1][3][IS_ZERO_RESISTANCE] = True
+    return graph
+
+
+def test_hover_says_a_bridge_is_artificial_whatever_metrics_are_chosen():
+    """Under its branch ID, chosen metrics or none: what the dashes are."""
+    from haemolynx.gui.branch_hover import BRIDGE_LINE
+
+    for selected in ((), ("length",)):
+        _ids, features = branch_hover_rows(_middle_a_bridge(), selected=selected)
+        tips = [tip.splitlines() for tip in features["tooltip"]]
+        assert tips[1][:2] == ["branchID: 1", BRIDGE_LINE]
+        assert BRIDGE_LINE not in tips[0] + tips[2]
+        assert len(tips[1]) == len(tips[0]) + 1
+
+
+def test_rebuilt_tooltips_keep_the_bridge_line():
+    """Ticking a metric rebuilds the tooltips from the layer's own table,
+    which carries the bridge flag; NaN or a missing column is no bridge."""
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+    from haemolynx.gui.branch_hover import BRIDGE_LINE
+
+    _ids, features = branch_hover_rows(_middle_a_bridge(), selected=())
+    assert list(tooltips_from_feature_table(features, ())) == list(features["tooltip"])
+    rebuilt = tooltips_from_feature_table(features, ("length",))
+    assert [BRIDGE_LINE in tip for tip in rebuilt] == [False, True, False]
+
+    table = {"branch_id": np.asarray(["0", "1"], dtype=object), "length": np.asarray([1.0, 2.0])}
+    assert BRIDGE_LINE not in "".join(tooltips_from_feature_table(table, ("length",)))
+    table[IS_ZERO_RESISTANCE] = np.asarray([np.nan, True], dtype=object)
+    assert [BRIDGE_LINE in tip for tip in tooltips_from_feature_table(table, ())] == [False, True]
+
+
+def test_hovering_a_dash_of_a_bridge_says_what_it_is():
+    """The vessels layer's rows are dashes along a bridge; every one of them
+    carries the line, and no other vessel's row does."""
+    from haemolynx.graph import IS_ZERO_RESISTANCE
+    from haemolynx.gui.branch_hover import BRIDGE_LINE
+
+    graph = _middle_a_bridge()
+    vessels = spec_named(built(graph).stage_finished("build_network", network(graph)), VESSELS)
+    edge = np.asarray(vessels.features["edge_index"])
+    said = np.asarray([BRIDGE_LINE in tip for tip in vessels.features["tooltip"]])
+    np.testing.assert_array_equal(said, edge == 1)
+    np.testing.assert_array_equal(np.asarray(vessels.features[IS_ZERO_RESISTANCE]), edge == 1)
 
 
 def test_empty_branch_order_does_not_count_as_available():
@@ -314,9 +442,9 @@ def test_each_distinct_vessel_row_is_composed_once(monkeypatch):
     calls = []
     real = branch_hover.format_branch_tooltip
 
-    def counting(branch_id, values, selected):
+    def counting(branch_id, values, selected, **options):
         calls.append(branch_id)
-        return real(branch_id, values, selected)
+        return real(branch_id, values, selected, **options)
 
     monkeypatch.setattr(branch_hover, "format_branch_tooltip", counting)
     segments_per_vessel = 50
@@ -372,11 +500,15 @@ def test_branch_hover_hides_flow_until_attrs_exist_on_graph():
 
     for _u, _v, _key, data in graph.edges(keys=True, data=True):
         data["flow_abs"] = 1e-12
+        data["flow_solved"] = True
         data["resistance"] = 1e15
         data["branch_order"] = "C0"
         data["diameter_um"] = 5.0
         data["diameter_source"] = "measured"
         data["fwhm_status"] = "measured"
+    # One vessel drawn by hand, read against the segmentation by post_process.
+    graph.edges[1, 2, 0].update(drawn_mask_fraction=1.0, drawn_background_run_um=0.0)
+    tag_vessels_by_size(graph, 6.0, 15.0)
 
     group = results.stage_finished(
         "solve",
@@ -498,3 +630,93 @@ def test_flow_direction_layer_carries_the_same_tooltip_table():
         origin, flow.data, max_distance=BRANCH_HOVER_MAX_DISTANCE
     )
     assert hit == 0
+
+
+def test_a_node_tooltip_leads_with_its_id():
+    from haemolynx.gui.branch_hover import format_node_tooltip
+
+    assert format_node_tooltip(
+        3316, (214.0, 5.26, 2.94), degree=1.0, end="open end: leaves the image"
+    ).splitlines() == [
+        "Node ID: 3316", "Vessels: 1 (open end: leaves the image)", "z, y, x: 214.0, 5.3, 2.9 um",
+    ]
+    assert format_node_tooltip("7", (1, 2, 3), degree=3, pressure=float("nan")).splitlines() == [
+        "Node ID: 7", "Vessels: 3", "z, y, x: 1.0, 2.0, 3.0 um",
+    ]
+    assert format_node_tooltip(7, (1, 2, 3), pressure=1234.5).splitlines()[-1].startswith("Pressure: ")
+
+
+# --- open ends and dead ends -----------------------------------------------------
+
+
+def _network_with_an_open_end_and_a_blind_end(tip_pressure: float) -> nx.MultiGraph:
+    """Inlet 0 and outlet 2 meet at 1; an open end 4 (leaving the image, given
+    a condition) hangs off 1 through 3, and a blind end 5 too."""
+    from haemolynx.graph.dead_ends import DEAD_END_KIND
+    from haemolynx.graph.prune import FLOW_SOLVED, FLOW_STATE
+    from haemolynx.haemodynamics.open_ends import GRAPH_RECORD, OpenEndConditions
+
+    pos = {0: (0, 0, 0), 1: (0, 0, 10), 2: (0, 0, 20), 3: (0, 5, 10), 4: (0, 10, 10), 5: (0, -5, 10)}
+    pressure = {0: 4500.0, 1: 3000.0, 2: 1000.0, 3: (3000.0 + tip_pressure) / 2, 4: tip_pressure, 5: 3000.0}
+    G = nx.MultiGraph()
+    for node, p in pos.items():
+        G.add_node(node, pos=tuple(float(c) for c in p), pressure=pressure[node])
+    for u, v in [(0, 1), (1, 2), (1, 3), (3, 4), (1, 5)]:
+        blind = v == 5
+        G.add_edge(
+            u, v, voxels=[G.nodes[u]["pos"], G.nodes[v]["pos"]], length=5.0,
+            flow_abs=0.0 if blind else 1e-12, flow_signed=0.0 if blind else 1e-12,
+            **{FLOW_SOLVED: not blind, FLOW_STATE: "blind_end" if blind else "solved"},
+        )
+    G.nodes[4][DEAD_END_KIND] = "leaves_image"
+    G.nodes[5][DEAD_END_KIND] = "stops_short"
+    G.graph[GRAPH_RECORD] = OpenEndConditions(model="estimated", to_outlet={4: 1e-15}).to_record()
+    return G
+
+
+@pytest.mark.parametrize(
+    "tip_pressure, side", [(2000.0, "drains"), (3500.0, "fed")], ids=["draining", "feeding"]
+)
+def test_the_vessels_to_an_open_end_say_their_flow_is_set_there(tip_pressure, side):
+    """Harvey (2026-10-21): arrows on dead-end vessels read as a fault. Those
+    vessels end at an open end the solve gave a pressure, and their hover
+    said only "Solved"."""
+    from haemolynx.gui.branch_hover import branch_hover_rows
+
+    G = _network_with_an_open_end_and_a_blind_end(tip_pressure)
+
+    _ids, features = branch_hover_rows(G, ["flow_solution"])
+
+    text = dict(zip([(u, v) for u, v, _k in G.edges(keys=True)], features["flow_solution"]))
+    through = f"Solved: {side} through an open end (estimated)"
+    assert text[(1, 3)] == text[(3, 4)] == through
+    assert text[(0, 1)] == text[(1, 2)] == "Solved"
+    assert text[(1, 5)] == "Unsolved: behind a dead end"
+
+
+def test_a_graph_without_open_end_conditions_keeps_solved():
+    from haemolynx.gui.branch_hover import branch_hover_rows
+    from haemolynx.haemodynamics.open_ends import GRAPH_RECORD
+
+    G = _network_with_an_open_end_and_a_blind_end(2000.0)
+    del G.graph[GRAPH_RECORD]
+
+    _ids, features = branch_hover_rows(G, ["flow_solution"])
+
+    assert sorted(set(features["flow_solution"])) == ["Solved", "Unsolved: behind a dead end"]
+
+
+def test_only_a_dead_end_leaving_the_image_is_called_an_open_end():
+    """Every degree-1 node's hover said "(open end)", blind ends included."""
+    from haemolynx.gui.branch_hover import format_node_tooltip, node_end_text
+    from haemolynx.gui.results import node_end_texts
+
+    G = _network_with_an_open_end_and_a_blind_end(2000.0)
+
+    assert list(node_end_texts(G, [1, 4, 5])) == [
+        "", "open end: leaves the image", "dead end: stops short",
+    ]
+    assert format_node_tooltip(5, (0, -5, 10), degree=1, end=node_end_text(G, 5)).splitlines()[1] == (
+        "Vessels: 1 (dead end: stops short)"
+    )
+    assert format_node_tooltip(5, (0, -5, 10), degree=1).splitlines()[1] == "Vessels: 1 (dead end)"

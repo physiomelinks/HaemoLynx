@@ -89,7 +89,7 @@ def a_run_that_logs(*messages: str, events: tuple = ()):
     return fake_run, seen
 
 
-def start(log_view, state=None, viewer=None, results=None):
+def start(log_view, state=None, viewer=None, results=None):  # noqa: F811 (the imported fixture)
     """`_run_in_background` with the arguments a panel would give it."""
     report = SimpleNamespace(value="")
     button = SimpleNamespace(enabled=True)
@@ -266,7 +266,7 @@ def test_nothing_arrives_after_the_cancel_banner(
 
 
 def test_the_panel_docks_the_log_in_the_viewer(make_napari_viewer) -> None:
-    viewer = make_napari_viewer()
+    viewer = make_napari_viewer()  # noqa: F811 (the imported fixture)
 
     panel = settings_widget(napari_viewer=viewer)
 
@@ -277,15 +277,22 @@ def test_the_panel_docks_the_log_in_the_viewer(make_napari_viewer) -> None:
     assert panel._haemolynx_log.native.parent() is not None
 
 
-def test_the_log_stays_docked_when_the_view_floats(make_napari_viewer) -> None:
+def test_the_log_keeps_the_bottom_with_the_view_tabbed_on_the_left(make_napari_viewer) -> None:
     """A left view strip used to take the bottom corners and hide the log."""
-    viewer = make_napari_viewer()
-    panel = settings_widget(napari_viewer=viewer)
+    from qtpy.QtCore import Qt
 
-    assert panel._haemolynx_view_dock.isFloating()
+    viewer = make_napari_viewer()  # noqa: F811 (the imported fixture)
+    panel = settings_widget(napari_viewer=viewer)
+    main_window = viewer.window._qt_window
+
+    view_dock = panel._haemolynx_view_dock
+    assert not view_dock.isFloating()
+    assert main_window.dockWidgetArea(view_dock) == Qt.DockWidgetArea.LeftDockWidgetArea
     log_dock = panel._haemolynx_log_dock
     assert log_dock is not None
     assert not log_dock.isFloating()
+    assert main_window.dockWidgetArea(log_dock) == Qt.DockWidgetArea.BottomDockWidgetArea
+    assert main_window.corner(Qt.Corner.BottomLeftCorner) == Qt.DockWidgetArea.BottomDockWidgetArea
 
 
 def test_the_panel_still_builds_with_no_viewer_to_dock_it_in() -> None:
@@ -303,7 +310,7 @@ def test_starting_a_run_brings_the_log_window_back(
     """The user's choice: a run opens its log, even one they had closed."""
     from haemolynx.gui import _widget
 
-    viewer = make_napari_viewer()
+    viewer = make_napari_viewer()  # noqa: F811 (the imported fixture)
     panel = settings_widget(napari_viewer=viewer)
     dock = panel._haemolynx_log_dock
     dock.setVisible(False)
@@ -328,7 +335,7 @@ def test_the_window_starts_at_the_level_the_settings_asked_for(
     """`verbose_logging` already means "tell me everything"; no new setting."""
     from haemolynx.gui import _widget
 
-    viewer = make_napari_viewer()
+    viewer = make_napari_viewer()  # noqa: F811 (the imported fixture)
     panel = settings_widget(napari_viewer=viewer)
     monkeypatch.setattr(_widget, "preflight", lambda *a, **k: SimpleNamespace(ok=True))
     fake_run, _seen = a_run_that_logs("Pruning complete: removed 2")

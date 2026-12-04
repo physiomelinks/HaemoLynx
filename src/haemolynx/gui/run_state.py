@@ -20,7 +20,7 @@ wrapper.
 takes no cancel argument, so a run is stopped where it already reports:
 :meth:`RunState.check` raises :class:`RunCancelled` from the progress and
 stage-output callbacks. Every one of those lands between stages, or between
-graph building's eleven topology steps, so the run stops with nothing
+graph building's thirteen topology steps, so the run stops with nothing
 half-written -- and it stops within a topology step of being asked, rather than
 at the end of the stage.
 
@@ -32,7 +32,7 @@ run broke when the user stopped it.
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +48,37 @@ ALREADY_RUNNING = (
     "A run is already going. Press 'Clear layers and state' to stop it."
 )
 
+#: What the report says when the checks stop a run before it starts.
+CHECKS_FAILED_NOTHING_RUN = "Checks failed; nothing was run. Press 'Run checks' for detail."
+#: What it says while the checks run off the panel's thread.
+RUNNING_CHECKS = "Running the checks..."
+
+
+def slow_checks(settings, start_from: str | None = None) -> bool:
+    """Whether a full run's checks read more than files' headers, so the
+    panel runs them off its own thread, which froze for them: the quality
+    score (``min_acceptable_segmentation_quality``) reads the whole image,
+    a synthetic run loads its template, and a pixel classifier's check of
+    whether the raw image is like its training images decodes planes of it
+    (``checks.check_pixel_classifiers``). A run from a tab checks on the
+    panel's thread, as its caller expects it started on return; by then a
+    template is loaded already."""
+    if start_from is not None or not settings:
+        return False
+    from haemolynx.graph import network_is_synthetic
+    from haemolynx.pipeline.checks import pixel_classifiers_in_effect
+
+    return (
+        settings.get("min_acceptable_segmentation_quality") is not None
+        or network_is_synthetic(settings)
+        or bool(pixel_classifiers_in_effect(settings))
+    )
+
+
 #: The stage a run pauses after when ``mid_run_postprocessing`` is on: the one
-#: before Post processing, so the network can be edited before it runs.
-MID_RUN_PAUSE_AFTER = "assign_diameters"
+#: before Post processing -- the solve -- so the network is edited with its
+#: flows on screen.
+MID_RUN_PAUSE_AFTER = "solve"
 #: The stage a run from Post processing starts at, and a Regenerate graph
 #: during a pause stops after.
 POST_PROCESS = "post_process"
@@ -60,9 +88,9 @@ def mid_run_stop_after(settings, start_from: str | None) -> str | None:
     """Where a run started at *start_from* stops, or None to run to the end.
 
     With ``mid_run_postprocessing`` on, a run that reaches the Post processing
-    stage from before it -- a full run, or one from Diameters or earlier --
-    pauses just before it. One that starts at Post processing or later does
-    not: it has already been past the pause.
+    stage from before it -- a full run, or one from Haemodynamics or earlier
+    -- pauses just before it. One that starts at Post processing or later
+    does not: it has already been past the pause.
     """
     if not settings or not settings.get("mid_run_postprocessing"):
         return None
@@ -76,7 +104,7 @@ def mid_run_stop_after(settings, start_from: str | None) -> str | None:
 
 
 def post_processing_tab_title() -> str:
-    """The Post processing stage's tab title, e.g. ``"6. Post processing"``."""
+    """The Post processing stage's tab title, e.g. ``"7. Post processing"``."""
     from haemolynx.pipeline.progress import STAGES
 
     for stage in STAGES:
@@ -95,19 +123,22 @@ def paused_message(stop_after: str, nodes: int, vessels: int) -> str:
     tab = post_processing_tab_title()
     if stop_after == POST_PROCESS:
         return (
-            f"Graph regenerated: {nodes} nodes, {vessels} vessels. Edit more on "
-            f"{tab}, or press Continue there to run Haemodynamics onwards."
+            f"Graph regenerated and its haemodynamics solved again: {nodes} nodes, "
+            f"{vessels} vessels. Edit more on {tab}, or press Continue there to "
+            "run Perturbations onwards."
         )
     return (
-        f"Paused after Diameters: {nodes} nodes, {vessels} vessels. Fix the "
-        f"network on {tab}, then press Continue there to run Haemodynamics onwards."
+        f"Paused after Haemodynamics: {nodes} nodes, {vessels} vessels. Fix the "
+        f"network on {tab}, then press Continue there to solve it again and run "
+        "Perturbations onwards."
     )
 
 
 def regenerate_stop_after(paused: bool) -> str | None:
-    """Where Regenerate graph's run stops: after Post processing while the run
-    is paused (it stays paused, for Continue), else nowhere -- a finished run
-    is re-solved from Haemodynamics to Export."""
+    """Where Regenerate graph's run stops: after Post processing -- the edits
+    in line and the haemodynamics solved again -- while the run is paused (it
+    stays paused, for Continue), else nowhere: a finished run goes on through
+    Perturbations to Export."""
     return POST_PROCESS if paused else None
 
 
@@ -145,6 +176,7 @@ class RunState:
         #: again (Continue); None when no run is paused. Not cleared by
         #: :meth:`start`: an optimisation run during a pause leaves it paused.
         self.paused_after: str | None = None
+        self._listeners: list[Callable[[], None]] = []
 
     # -- what the panel asks ------------------------------------------------
 
@@ -183,6 +215,20 @@ class RunState:
         """What the run in flight is turning its stages into."""
         return self._results
 
+    def on_change(self, listener: Callable[[], None]) -> None:
+        """Call *listener* whenever a run starts or the panel is freed of one
+        (:meth:`start`, :meth:`stopped`, :meth:`supersede`), so what greys
+        while a run goes can follow :attr:`running` without every way a run
+        ends knowing about it. A listener that raises is logged, not passed on."""
+        self._listeners.append(listener)
+
+    def _changed(self) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - the run's own bookkeeping comes first
+                logger.exception("a run-state listener failed")
+
     # -- the run's own lifecycle -------------------------------------------
 
     def start(
@@ -202,6 +248,7 @@ class RunState:
         self._worker = worker
         self._results = results
         self._running = True
+        self._changed()
         return self._flag
 
     def stopped(self) -> None:
@@ -214,6 +261,7 @@ class RunState:
         self._running = False
         self._worker = None
         self._results = None
+        self._changed()
 
     def supersede(self) -> None:
         """Free the panel while a cancelled worker is still winding down.
@@ -226,6 +274,7 @@ class RunState:
         self._running = False
         self._worker = None
         self._results = None
+        self._changed()
 
     # -- stopping one on purpose -------------------------------------------
 

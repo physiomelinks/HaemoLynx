@@ -39,7 +39,7 @@ def panel(make_napari_viewer, tmp_path):
     rows = widget._haemolynx_rows()
     stem = "stack"
     rows["input_path"].value = tmp_path / f"{stem}.tif"
-    rows["vtk_output_prefix"].value = tmp_path / "out" / stem
+    rows["output_dir"].value = tmp_path / "out"
     (tmp_path / "out").mkdir()
     return widget, viewer, tmp_path
 
@@ -77,7 +77,6 @@ def _seed_run(widget, viewer, through: str = "assign_diameters") -> ResultLayers
             ),
         ),
         ("assign_diameters", SimpleNamespace(graph=graph, results={})),
-        ("post_process", SimpleNamespace(graph=graph, results={})),
         ("build_haemodynamic_model", SimpleNamespace(graph=graph, results={})),
         (
             "solve",
@@ -87,6 +86,7 @@ def _seed_run(widget, viewer, through: str = "assign_diameters") -> ResultLayers
                 equivalent_resistance=1.0,
             ),
         ),
+        ("post_process", SimpleNamespace(graph=graph, post_processed=None)),
     ]
     for stage, output in sequence:
         group = results.stage_finished(stage, output)
@@ -110,9 +110,9 @@ def test_every_tab_but_the_first_has_a_revert_button(panel):
     titles = pipeline_tab_titles()
     buttons = widget._haemolynx_revert_buttons
     assert titles[0] not in buttons
-    assert "6. Post processing" not in buttons
+    assert "7. Post processing" not in buttons
     for title in titles[1:]:
-        if title == "6. Post processing":
+        if title == "7. Post processing":
             continue
         assert title in buttons
         assert buttons[title].text == "Run from this stage"
@@ -196,7 +196,7 @@ def test_revert_enables_once_the_previous_stage_is_checkpointed(panel):
     buttons = widget._haemolynx_revert_buttons
     assert buttons["5. Diameters"].enabled is True
     # Haemodynamics wants the diameters checkpoint, which is not there yet.
-    assert buttons["7. Haemodynamics"].enabled is False
+    assert buttons["6. Haemodynamics"].enabled is False
 
 
 # --- restore behaviour -------------------------------------------------------
@@ -357,11 +357,11 @@ def test_revert_restores_tube_radii_from_the_replayed_diameter_column(panel):
     origins = vectors[:, 0, :]
     directions = vectors[:, 1, :]
     segment_index = tubes.metadata["haemolynx"]["segment_index"]
-    tangents = directions[segment_index]
-    tangents = tangents / np.linalg.norm(tangents, axis=1, keepdims=True)
+    along = directions[segment_index]
     rel = vertices - origins[segment_index]
-    axial = np.einsum("ij,ij->i", rel, tangents)
-    radial = np.linalg.norm(rel - axial[:, None] * tangents, axis=1)
+    t = np.clip(np.einsum("ij,ij->i", rel, along) / np.einsum("ij,ij->i", along, along), 0.0, 1.0)
+    # Distance to each vertex's own straight vessel, its rounded ends included.
+    radial = np.linalg.norm(rel - t[:, None] * along, axis=1)
     # Each edge's own diameter (8.0 um), halved -- not the 2.0 um fallback.
     assert np.all(radial > TUBE_RADIUS_UM + 0.5)
     np.testing.assert_allclose(radial, diameter_um / 2.0, atol=1e-6)
@@ -383,6 +383,9 @@ def test_revert_hands_the_graph_over_and_never_writes_graph_pkl(panel):
 
     assert rows["do_skeletonize"].value is False
     assert rows["do_graph_building"].value is True
+    # A run from Diameters measures again, so "Do FWHM measurement" keeps
+    # the value it had: its default, on (measuring from the raw image is
+    # off, so FWHM does not run either way).
     assert rows["do_fwhm_measurement"].value is True
     assert "do_skeletonize" in widget._haemolynx_report()
     assert not list(tmp_path.rglob("*_graph.pkl"))
@@ -390,18 +393,41 @@ def test_revert_hands_the_graph_over_and_never_writes_graph_pkl(panel):
 
 def test_revert_from_haemodynamics_turns_off_fwhm_remeasurement(panel):
     """Continuing from Haemodynamics must keep diameters already on the graph."""
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    rows = widget._haemolynx_rows()
+    # FWHM is in use only with a raw image to measure from.
+    rows["raw_image_path"].value = tmp_path / "raw.tif"
+    rows["measure_diameters_from_raw_image"].value = True
+    rows["do_fwhm_measurement"].value = True
+
+    widget._haemolynx_revert("6. Haemodynamics")
+
+    assert rows["do_fwhm_measurement"].value is False
+    assert widget._haemolynx_values()["do_fwhm_measurement"] is False
+    assert rows["do_graph_building"].value is True
+    tabs = widget._haemolynx_tabs
+    assert tabs.tabText(tabs.currentIndex()) == "6. Haemodynamics"
+
+
+def test_revert_from_haemodynamics_without_a_raw_image_leaves_fwhm_measurement_alone(panel):
+    """Without a raw image, measuring diameters from it is out of effect --
+    the diameter chain starts at the mask -- so FWHM is not in use and there
+    are no FWHM diameters to keep: the run from Haemodynamics does not turn
+    "Do FWHM measurement" off, nor say it did."""
     widget, viewer, _tmp = panel
     _seed_run(widget, viewer, through="post_process")
     rows = widget._haemolynx_rows()
-    rows["use_fwhm_edge_diameters"].value = True
+    assert widget._haemolynx_values()["raw_image_path"] is None
+    rows["measure_diameters_from_raw_image"].value = True
     rows["do_fwhm_measurement"].value = True
 
-    widget._haemolynx_revert("7. Haemodynamics")
+    widget._haemolynx_revert("6. Haemodynamics")
 
-    assert rows["do_fwhm_measurement"].value is False
-    assert rows["do_graph_building"].value is True
+    assert rows["do_fwhm_measurement"].value is True
+    assert "do_fwhm_measurement" not in widget._haemolynx_report()
     tabs = widget._haemolynx_tabs
-    assert tabs.tabText(tabs.currentIndex()) == "7. Haemodynamics"
+    assert tabs.tabText(tabs.currentIndex()) == "6. Haemodynamics"
 
 
 def test_a_run_from_that_fails_its_checks_keeps_the_later_work(panel):
@@ -409,16 +435,16 @@ def test_a_run_from_that_fails_its_checks_keeps_the_later_work(panel):
     fails preflight. It used to do so only after this tab's and every later
     tab's checkpoints, layers and skip toggles were already gone."""
     widget, viewer, _tmp = panel
-    _seed_run(widget, viewer, through="solve")
+    _seed_run(widget, viewer, through="post_process")
     rows = widget._haemolynx_rows()
     rows["do_skeletonize"].value = True
     rows["do_graph_building"].value = True
     checkpoints = widget._haemolynx_checkpoints
     recorded = checkpoints.stages
     layers = [layer.name for layer in viewer.layers]
-    assert "solve" in recorded
+    assert "post_process" in recorded
 
-    widget._haemolynx_run_from("7. Haemodynamics")
+    widget._haemolynx_run_from("6. Haemodynamics")
 
     assert "Checks failed" in widget._haemolynx_report()
     assert checkpoints.stages == recorded
@@ -426,6 +452,107 @@ def test_a_run_from_that_fails_its_checks_keeps_the_later_work(panel):
     assert rows["do_skeletonize"].value is True
     assert rows["do_graph_building"].value is True
     assert widget._haemolynx_revert_buttons["8. Perturbations"].enabled is True
+
+
+def test_a_run_from_an_earlier_tab_drops_the_hand_edits_it_was_told_to_discard(panel, monkeypatch):
+    """Running from Haemodynamics starts again from a network without the
+    Post processing tab's edits, as the panel warns. The tab kept its edited
+    graph, and Regenerate graph would then hand that network -- built before
+    the new run -- on in place of the new run's. A run that never starts
+    (its checks fail) or one declined keeps them."""
+    import haemolynx.gui._widget as widget_module
+    from haemolynx.graph import set_vessel_diameter
+
+    widget, viewer, _tmp = panel
+    _seed_run(widget, viewer, through="post_process")
+    page = widget._haemolynx_post_processing
+    page.scan()
+    set_vessel_diameter(page.state.graph, [next(iter(page.state.graph.edges(keys=True)))], 7.0)
+    page.refresh()
+    assert page.regenerate_graph_button.isEnabled()
+
+    monkeypatch.setattr(widget_module, "_confirm_discard_hand_edits", lambda *_a: False)
+    widget._haemolynx_run_from("6. Haemodynamics")
+    assert page.state.graph is not None, "declined: nothing run, nothing dropped"
+    monkeypatch.setattr(widget_module, "_confirm_discard_hand_edits", lambda *_a: True)
+    widget._haemolynx_run_from("6. Haemodynamics")
+    assert "Checks failed" in widget._haemolynx_report()
+    assert page.regenerate_graph_button.isEnabled(), "a run that never started keeps the edits"
+
+    started = []
+    monkeypatch.setattr(widget_module, "preflight", lambda *_a, **_k: SimpleNamespace(ok=True))
+    monkeypatch.setattr(widget_module, "_run_in_background", lambda *_a, **k: started.append(k["start_from"]))
+    widget._haemolynx_run_from("6. Haemodynamics")
+
+    assert started == ["build_haemodynamic_model"]
+    assert page.state.graph is None
+    assert not page.regenerate_graph_button.isEnabled()
+
+
+def test_a_run_from_perturbations_asks_before_leaving_the_tabs_edits_out(panel, monkeypatch):
+    """A run from Perturbations starts from the network Post processing last
+    took in, and went ahead with the tab's newer edits silently left out."""
+    import haemolynx.gui._widget as widget_module
+    from haemolynx.graph import set_vessel_diameter
+
+    widget, viewer, _tmp = panel
+    _seed_run(widget, viewer, through="post_process")
+    page = widget._haemolynx_post_processing
+    page.scan()
+    set_vessel_diameter(page.state.graph, [next(iter(page.state.graph.edges(keys=True)))], 7.0)
+    page.refresh()
+    started, asked = [], []
+    monkeypatch.setattr(widget_module, "preflight", lambda *_a, **_k: SimpleNamespace(ok=True))
+    monkeypatch.setattr(widget_module, "_run_in_background", lambda *_a, **k: started.append(k["start_from"]))
+    monkeypatch.setattr(widget_module, "_confirm_run_without_hand_edits", lambda *_a: asked.append(_a[1]) or False)
+
+    widget._haemolynx_run_from("8. Perturbations")
+
+    assert asked == ["8. Perturbations"] and started == []
+    assert "not in the model yet" in widget._haemolynx_report()
+    assert page.regenerate_graph_button.isEnabled(), "the edits stay"
+
+    monkeypatch.setattr(widget_module, "_confirm_run_without_hand_edits", lambda *_a: True)
+    widget._haemolynx_run_from("8. Perturbations")
+    assert started == ["run_perturbations"]
+    assert page.state.graph is not None, "kept: Regenerate graph can still take them in"
+
+
+def test_a_resumed_run_keeps_the_volume_it_loaded_for_the_next(panel, qtbot, monkeypatch):
+    """A run loaded from a file keeps no stage outputs: the stages a resumed
+    run passes through hand theirs to the checkpoints, so the next Regenerate
+    is given the volume instead of loading it again."""
+    import haemolynx.gui._widget as widget_module
+    from haemolynx.gui.stage_checkpoints import stages_before
+    from haemolynx.pipeline.stages import SkeletonisedVolume
+
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    checkpoints = widget._haemolynx_checkpoints
+    assert checkpoints.get("skeletonise").output is None
+    loaded = SkeletonisedVolume(
+        image=np.zeros((4, 4, 4), dtype=np.uint8), skeleton=np.zeros((4, 4, 4), dtype=bool),
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0), output_dir=tmp_path / "out",
+    )
+    handed = []
+
+    def fake_run(settings, schema, progress=None, on_stage_output=None, **kwargs):
+        handed.append(on_stage_output)
+        on_stage_output("skeletonise", loaded)
+        return None
+
+    monkeypatch.setattr(widget_module, "run_pipeline_stages", fake_run)
+    monkeypatch.setattr(widget_module, "preflight", lambda *_a, **_k: SimpleNamespace(ok=True))
+    widget._haemolynx_run(
+        start_from="post_process", resume=None, replace_checkpoints=False,
+        restored_stages=stages_before("post_process"),
+    )
+    qtbot.waitUntil(lambda: not widget._haemolynx_run_state.running, timeout=60000)
+
+    assert handed and handed[0] is not None
+    kept = checkpoints.get("skeletonise").output
+    assert kept is not None and kept.image is loaded.image
+    assert checkpoints.get("skeletonise").group is not None, "its layers stay"
 
 
 def test_revert_with_nothing_saved_says_so_and_does_not_crash(panel):
@@ -534,7 +661,7 @@ def test_after_run_from_boundaries_cached_artefacts_pass_preflight(panel):
     """Preparing Boundaries leaves the resumed run nothing to fail preflight
     on: the skeleton it loads is on disk, and graph building stays on (the
     graph is handed over), so no graph pickle is needed."""
-    from haemolynx.pipeline import default_schema, preflight, resolve_settings
+    from haemolynx.pipeline import default_schema, resolve_settings
     from haemolynx.pipeline.checks import check_cached_artefacts
 
     widget, viewer, tmp_path = panel
@@ -613,8 +740,122 @@ def test_save_then_load_run_restores_layers_and_checkpoints(panel):
     assert "assign_diameters" in widget._haemolynx_checkpoints.stages
     assert widget._haemolynx_view.results is not None
     assert widget._haemolynx_view.results._graph is not None
-    assert widget._haemolynx_revert_buttons["7. Haemodynamics"].enabled is True
+    assert widget._haemolynx_revert_buttons["6. Haemodynamics"].enabled is True
     assert "Loaded run" in widget._haemolynx_report()
+
+
+def test_a_saved_run_keeps_what_it_ran_with_and_shows_the_rows_changed_since(panel, qtbot, monkeypatch):
+    """Regression: Save run wrote the rows as they were when saved, so a row
+    changed after the run was saved as what made it."""
+    from types import SimpleNamespace
+
+    import haemolynx.gui._widget as widget_module
+    from haemolynx.gui.run_snapshot import read_run_snapshot
+    from haemolynx.gui.stage_checkpoints import stages_before
+
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    rows = widget._haemolynx_rows()
+    rows["verbose_logging"].value = False
+    monkeypatch.setattr(widget_module, "run_pipeline_stages", lambda *_a, **_k: None)
+    monkeypatch.setattr(widget_module, "preflight", lambda *_a, **_k: SimpleNamespace(ok=True))
+    widget._haemolynx_run(
+        start_from="post_process", resume=None, replace_checkpoints=False,
+        restored_stages=stages_before("post_process"),
+    )
+    qtbot.waitUntil(lambda: not widget._haemolynx_run_state.running, timeout=60000)
+
+    rows["verbose_logging"].value = True  # after the run, not run since
+    dest = tmp_path / "session.haemorun"
+    assert widget._haemolynx_save_run(dest) is True
+    saved = read_run_snapshot(dest)
+    assert saved.settings["verbose_logging"] is False
+    assert saved.edited_since_run == {"verbose_logging": True}
+
+    widget._haemolynx_clear()
+    rows["verbose_logging"].value = False
+    assert widget._haemolynx_load_run(dest) is True
+    assert rows["verbose_logging"].value is True
+    assert "changed after the run" in widget._haemolynx_report()
+    assert "verbose_logging" in widget._haemolynx_report()
+
+    # Saved again unchanged, it still says what the run was made with.
+    assert widget._haemolynx_save_run(tmp_path / "again.haemorun") is True
+    again = read_run_snapshot(tmp_path / "again.haemorun")
+    assert again.settings["verbose_logging"] is False
+    assert again.edited_since_run == {"verbose_logging": True}
+
+
+def _save_run_from_the_button(widget, monkeypatch, dest, write):
+    """Press Save run, choosing *dest* in its dialogue, with *write* in place
+    of the file writer."""
+    from qtpy.QtWidgets import QFileDialog
+
+    import haemolynx.gui._widget as widget_module
+
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", staticmethod(lambda *_a, **_k: (str(dest), ""))
+    )
+    monkeypatch.setattr(widget_module, "write_run_snapshot", write)
+    widget._haemolynx_save_run_button.native.click()
+
+
+def test_save_run_writes_in_the_background_and_says_when_it_is_done(panel, qtbot, monkeypatch):
+    """Save run wrote on the GUI thread, and the panel froze for as long as a
+    large run took to compress. The write is held here until the panel has
+    been looked at mid-save."""
+    import threading
+
+    from haemolynx.gui.run_snapshot import write_run_snapshot
+
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    dest = tmp_path / "background.haemorun"
+    release = threading.Event()
+
+    def held(path, snapshot):
+        assert release.wait(60)
+        return write_run_snapshot(path, snapshot)
+
+    _save_run_from_the_button(widget, monkeypatch, dest, held)
+
+    assert widget._haemolynx_saving_run()
+    assert f"Saving run to {dest}" in widget._haemolynx_report()
+    assert widget._haemolynx_save_run_button.enabled is False
+    assert widget._haemolynx_load_run_button.enabled is False
+    assert widget._haemolynx_save_run(tmp_path / "second.haemorun") is False
+    assert "still being saved" in widget._haemolynx_report()
+    assert not dest.exists()
+
+    release.set()
+    qtbot.waitUntil(lambda: not widget._haemolynx_saving_run(), timeout=60_000)
+
+    assert f"Wrote run {dest}" in widget._haemolynx_report()
+    assert widget._haemolynx_save_run_button.enabled is True
+    assert widget._haemolynx_load_run_button.enabled is True
+    assert not (tmp_path / "second.haemorun").exists()
+    widget._haemolynx_clear()
+    assert widget._haemolynx_load_run(dest) is True
+    assert VESSELS in viewer.layers
+    assert "assign_diameters" in widget._haemolynx_checkpoints.stages
+
+
+def test_a_background_save_that_fails_says_so_and_frees_the_buttons(panel, qtbot, monkeypatch):
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    dest = tmp_path / "full.haemorun"
+
+    def full(_path, _snapshot):
+        raise OSError("No space left on device")
+
+    _save_run_from_the_button(widget, monkeypatch, dest, full)
+    qtbot.waitUntil(lambda: not widget._haemolynx_saving_run(), timeout=60_000)
+
+    assert f"Could not save run {dest}" in widget._haemolynx_report()
+    assert "No space left on device" in widget._haemolynx_report()
+    assert widget._haemolynx_save_run_button.enabled is True
+    assert widget._haemolynx_load_run_button.enabled is True
+    assert not dest.exists()
 
 
 
@@ -626,14 +867,15 @@ def test_each_run_from_starts_from_the_users_own_skip_toggles(panel):
     Diameters straight after must measure again, and one from Graph must
     build the graph -- not inherit the earlier run-from's toggles and quietly
     keep the old diameters. Graph building itself is never turned off."""
-    widget, viewer, _tmp = panel
+    widget, viewer, tmp_path = panel
     _seed_run(widget, viewer, through="solve")
     rows = widget._haemolynx_rows()
-    rows["use_fwhm_edge_diameters"].value = True
+    rows["raw_image_path"].value = tmp_path / "raw.tif"
+    rows["measure_diameters_from_raw_image"].value = True
     rows["do_fwhm_measurement"].value = True
     rows["do_graph_building"].value = True
 
-    widget._haemolynx_revert("7. Haemodynamics")
+    widget._haemolynx_revert("6. Haemodynamics")
     assert rows["do_graph_building"].value is True
     assert rows["do_fwhm_measurement"].value is False
 
@@ -641,13 +883,41 @@ def test_each_run_from_starts_from_the_users_own_skip_toggles(panel):
     assert rows["do_fwhm_measurement"].value is True
 
     _seed_run(widget, viewer, through="solve")
-    widget._haemolynx_revert("7. Haemodynamics")
+    widget._haemolynx_revert("6. Haemodynamics")
     widget._haemolynx_revert("3. Graph")
     assert rows["do_graph_building"].value is True
     assert "do_graph_building" not in widget._haemolynx_report()
 
 
+def test_a_config_saved_after_a_run_from_keeps_the_users_own_skip_toggles(panel):
+    """Regression: a config saved after a run from Haemodynamics wrote that
+    run's do_fwhm_measurement off, and a run from the file measured no FWHM
+    width. The file now says the user's own, as Run pipeline would put back."""
+    import yaml
+
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="solve")
+    rows = widget._haemolynx_rows()
+    rows["raw_image_path"].value = tmp_path / "raw.tif"
+    rows["measure_diameters_from_raw_image"].value = True
+    rows["do_fwhm_measurement"].value = True
+    widget._haemolynx_revert("6. Haemodynamics")
+    assert rows["do_fwhm_measurement"].value is False  # the run-from's own
+
+    dest = tmp_path / "saved.yaml"
+    assert widget._haemolynx_save_config(dest)
+
+    saved = yaml.safe_load(dest.read_text(encoding="utf-8"))
+    values = {name: value for section in saved.values() if isinstance(section, dict)
+              for name, value in section.items()}
+    assert values["do_fwhm_measurement"] is True
+
+
 FIXTURE = Path(__file__).resolve().parent / "data" / "seven_vessel_noisy_3d.tif"
+# The fixture is a tree whose ends all lie inside the image: on by default,
+# remove_interior_dead_ends cuts its 10 vessels to 1 (94d26a26), and the solve
+# then has no conductance path between inlet and outlet. The runs below turn
+# it off, as test_build_network_stage.py does for its toy trees.
 
 
 def _flows(graph):
@@ -672,7 +942,8 @@ def test_run_from_a_tab_leaves_earlier_tabs_as_they_were(make_napari_viewer, qtb
     widget = settings_widget(napari_viewer=viewer)
     rows = widget._haemolynx_rows()
     rows["input_path"].value = FIXTURE
-    rows["vtk_output_prefix"].value = tmp_path / "out" / "run"
+    rows["remove_interior_dead_ends"].value = False
+    rows["output_dir"].value = tmp_path / "out"
     running = widget._haemolynx_run_state
 
     def wait():
@@ -687,7 +958,7 @@ def test_run_from_a_tab_leaves_earlier_tabs_as_they_were(make_napari_viewer, qtb
     assert all("diameter_um" not in d for *_e, d in built_graph.edges(data=True))
 
     for _ in range(2):
-        widget._haemolynx_run_from("7. Haemodynamics")
+        widget._haemolynx_run_from("6. Haemodynamics")
         wait()
         assert _flows(checkpoints.get("solve").graph) == full_flows
 
@@ -695,6 +966,62 @@ def test_run_from_a_tab_leaves_earlier_tabs_as_they_were(make_napari_viewer, qtb
         graph = checkpoints.get(stage).graph
         assert all("diameter_um" not in d for *_e, d in graph.edges(data=True)), stage
     assert all("diameter_um" in d for *_e, d in checkpoints.get("assign_diameters").graph.edges(data=True))
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+def test_a_loaded_run_reruns_late_tabs_without_its_image(make_napari_viewer, qtbot, tmp_path, capsys):
+    """Regression: Run from this stage on a run loaded from a file read the
+    segmented image and its skeleton again from whichever tab, so on a
+    machine without the image its checks refused it. From Haemodynamics and
+    from Export nothing reads it: the same flows. With mask diameters on,
+    the network handling measures the vessels it joins from the image, and
+    the run is refused, naming it, the later work kept."""
+    import shutil
+
+    image = tmp_path / FIXTURE.name
+    shutil.copy(FIXTURE, image)
+    viewer = make_napari_viewer()
+    widget = settings_widget(napari_viewer=viewer)
+    rows = widget._haemolynx_rows()
+    rows["input_path"].value = image
+    rows["remove_interior_dead_ends"].value = False
+    rows["output_dir"].value = tmp_path / "out"
+    running = widget._haemolynx_run_state
+
+    def wait():
+        qtbot.waitUntil(lambda: not running.running, timeout=600_000)
+        qtbot.wait(200)
+
+    widget._haemolynx_run()
+    wait()
+    checkpoints = widget._haemolynx_checkpoints
+    full_flows = _flows(checkpoints.get("solve").graph)
+    saved = tmp_path / "run.haemorun"
+    assert widget._haemolynx_save_run(saved) is True
+    widget._haemolynx_clear()
+    image.unlink()
+    assert widget._haemolynx_load_run(saved) is True
+
+    for tab in ("6. Haemodynamics", "10. Export"):
+        widget._haemolynx_run_from(tab)
+        wait()
+        assert "Checks failed" not in widget._haemolynx_report(), tab
+        assert checkpoints.stages[-1] == "export_results", tab
+        assert _flows(checkpoints.get("solve").graph) == full_flows, tab
+        # No stand-in is kept for the next run, which may read the image.
+        assert checkpoints.get("skeletonise").output is None, tab
+
+    rows["use_edt_diameter_crosscheck"].value = True
+    rows["boundary_handling"].value = "remove_disconnected"
+    recorded = checkpoints.stages
+    capsys.readouterr()
+    widget._haemolynx_run_from("6. Haemodynamics")
+
+    assert "Checks failed" in widget._haemolynx_report()
+    assert checkpoints.stages == recorded
+    checks = capsys.readouterr().out
+    assert any("input_path" in line and image.name in line for line in checks.splitlines() if "[ERROR]" in line), checks
 
 
 @pytest.mark.slow
@@ -719,7 +1046,8 @@ def test_run_from_perturbations_repeats_the_full_runs_perturbations(
     widget = settings_widget(napari_viewer=viewer)
     rows = widget._haemolynx_rows()
     rows["input_path"].value = FIXTURE
-    rows["vtk_output_prefix"].value = tmp_path / "out" / "run"
+    rows["remove_interior_dead_ends"].value = False
+    rows["output_dir"].value = tmp_path / "out"
     rows["run_perturbations"].value = True
     widget._haemolynx_perturbations.add()
     widget._haemolynx_perturbations.choose_type(0, "capillary_block")
@@ -756,14 +1084,16 @@ def test_regenerate_continues_the_edit_without_rebuilding(make_napari_viewer, qt
     run's own volume and network and the edit: nothing is skeletonised,
     loaded or built, and graph building's pickle is left as it was. The
     result is the edited network, and the Graph tab keeps the graph as it
-    was built."""
+    was built. (The Post processing tab's Regenerate graph; the Edit window
+    that also had one is retired.)"""
     import haemolynx.pipeline.stages as stages_mod
 
     viewer = make_napari_viewer()
     widget = settings_widget(napari_viewer=viewer)
     rows = widget._haemolynx_rows()
     rows["input_path"].value = FIXTURE
-    rows["vtk_output_prefix"].value = tmp_path / "out" / "run"
+    rows["remove_interior_dead_ends"].value = False
+    rows["output_dir"].value = tmp_path / "out"
     running = widget._haemolynx_run_state
 
     def wait():
@@ -774,11 +1104,13 @@ def test_regenerate_continues_the_edit_without_rebuilding(make_napari_viewer, qt
     wait()
     checkpoints = widget._haemolynx_checkpoints
     built_edges = checkpoints.get("build_network").graph.number_of_edges()
+    solved_edges = checkpoints.get("solve").graph.number_of_edges()
 
-    widget._haemolynx_open_graph_editor()
-    edited = widget._haemolynx_graph_editor["state"].graph
-    u, v, key = next(iter(edited.edges(keys=True)))
-    edited.remove_edge(u, v, key)  # what Delete edge does to the graph
+    page = widget._haemolynx_post_processing
+    page.scan()
+    _add_a_shortcut(page)
+    edited = page.state.graph.number_of_edges()
+    assert edited == solved_edges + 1
 
     graph_pkl = next((tmp_path / "out").glob("*_graph.pkl"))
     built_pickle = graph_pkl.read_bytes()
@@ -795,11 +1127,12 @@ def test_regenerate_continues_the_edit_without_rebuilding(make_napari_viewer, qt
         lambda *a, **k: calls.append("build_graph_from_skeleton") or real_build(*a, **k),
     )
 
-    widget._haemolynx_regenerate_from_edit()
+    page.regenerate_graph_button.click()
     wait()
 
     assert calls == [], f"Regenerate rebuilt what it should have loaded: {calls}"
-    assert checkpoints.get("solve").graph.number_of_edges() == edited.number_of_edges()
+    assert checkpoints.get("post_process").graph.number_of_edges() == edited
+    assert checkpoints.get("solve").graph.number_of_edges() == solved_edges, "Haemodynamics keeps its own"
     assert checkpoints.get("build_network").graph.number_of_edges() == built_edges
     assert graph_pkl.read_bytes() == built_pickle
     assert rows["do_skeletonize"].value is True  # nothing to load, so nothing turned off
@@ -810,7 +1143,6 @@ def _add_a_shortcut(page):
     """A vessel between two nodes of the inlet's piece that no vessel joins yet --
     what the tab's Add vessel ends in (graph.add_vessel_between) -- then the
     page refreshed, as its own edits do."""
-    import networkx as nx
 
     from haemolynx.graph import add_vessel_between
 
@@ -831,16 +1163,18 @@ def _add_a_shortcut(page):
 def test_a_run_pauses_for_post_processing_and_continue_finishes_it(
     make_napari_viewer, qtbot, tmp_path
 ):
-    """Mid-run postprocessing: the run stops after Diameters on the Post
-    processing tab, scanned; a vessel drawn there is in the solve Continue
-    runs; and Regenerate graph after the finished run re-solves."""
+    """Mid-run postprocessing: the run stops after Haemodynamics on the Post
+    processing tab, solved and scanned; Regenerate graph there takes a vessel
+    drawn in and solves it, the run still paused; Continue runs on from it;
+    and Regenerate graph after the finished run re-solves."""
     from haemolynx.gui._widget import POST_PROCESSING_TAB
 
     viewer = make_napari_viewer()
     widget = settings_widget(napari_viewer=viewer)
     rows = widget._haemolynx_rows()
     rows["input_path"].value = FIXTURE
-    rows["vtk_output_prefix"].value = tmp_path / "out" / "run"
+    rows["remove_interior_dead_ends"].value = False
+    rows["output_dir"].value = tmp_path / "out"
     rows["mid_run_postprocessing"].value = True
     running = widget._haemolynx_run_state
     checkpoints = widget._haemolynx_checkpoints
@@ -853,31 +1187,51 @@ def test_a_run_pauses_for_post_processing_and_continue_finishes_it(
     widget._haemolynx_run()
     wait()
 
-    assert running.paused and running.paused_after == "assign_diameters"
-    assert "assign_diameters" in checkpoints.stages
-    assert "post_process" not in checkpoints.stages and "solve" not in checkpoints.stages
+    assert running.paused and running.paused_after == "solve"
+    assert "solve" in checkpoints.stages and "post_process" not in checkpoints.stages
+    paused = checkpoints.get("solve").graph
+    assert all("flow_signed" in d for *_e, d in paused.edges(data=True)), "edited solved"
     tabs = widget._haemolynx_tabs
     assert tabs.tabText(tabs.currentIndex()) == POST_PROCESSING_TAB
     assert page.state.graph is not None, "the paused network is scanned"
     assert page.continue_button.isEnabled()
-    assert "Paused after Diameters" in widget._haemolynx_report()
-    assert not widget._haemolynx_revert_buttons["7. Haemodynamics"].enabled
+    assert "Paused after Haemodynamics" in widget._haemolynx_report()
+    assert not widget._haemolynx_revert_buttons["8. Perturbations"].enabled
 
     u, v, _key = _add_a_shortcut(page)
     assert page.regenerate_graph_button.isEnabled()
     vessels_after_edit = page.state.graph.number_of_edges()
 
+    # Regenerate graph while paused: the edit in and solved, the run still paused.
+    page.regenerate_graph_button.click()
+    wait()
+    assert running.paused and running.paused_after == "post_process", widget._haemolynx_report()
+    assert checkpoints.get("post_process").graph.number_of_edges() == vessels_after_edit
+    assert page.state.graph is not None, "the regenerated network is scanned"
+    assert not page.regenerate_graph_button.isEnabled() and page.continue_button.isEnabled()
+    assert page.commit_status.text().startswith("Paused after Regenerate graph")
+    kept = checkpoints.get("skeletonise").output.post_process_segmentation
+    assert kept is not None, "the next Regenerate reads the segmentation as this one did"
+    page.review_choice.setCurrentText("Dead ends")
+    page.scan_button.click()
+    qtbot.waitUntil(lambda: not page.state.scanning, timeout=600_000)
+    assert page.state.support[1] is kept.support(), "the lists read it through the same support"
+
     page.continue_button.click()
     wait()
 
     assert not running.paused, widget._haemolynx_report()
-    solved = checkpoints.get("solve").graph
+    # The solve before the edit stays Haemodynamics' own; Post processing's
+    # checkpoint is the edited network, solved again.
+    assert checkpoints.get("solve").graph.number_of_edges() == paused.number_of_edges()
+    solved = checkpoints.get("post_process").graph
+    assert solved.graph.get("post_processing_applied")
     assert solved.number_of_edges() == vessels_after_edit
-    assert all("resistance" in d for *_e, d in solved.edges(data=True))
+    assert all("resistance" in d and "flow_signed" in d for *_e, d in solved.edges(data=True))
     (drawn,) = [d for d in solved[u][v].values() if d.get("post_processing_added")]
     assert drawn["branch_order"] and drawn["diameter_um"] > 0
-    assert checkpoints.get("post_process").graph.graph.get("post_processing_applied")
-    assert widget._haemolynx_revert_buttons["7. Haemodynamics"].enabled
+    assert np.isfinite(drawn["resistance"]) and np.isfinite(drawn["flow_signed"])
+    assert widget._haemolynx_revert_buttons["8. Perturbations"].enabled
 
     # After the finished run: another vessel, and Regenerate graph re-solves.
     page.scan_button.click()
@@ -887,4 +1241,27 @@ def test_a_run_pauses_for_post_processing_and_continue_finishes_it(
     wait()
 
     assert not running.paused, widget._haemolynx_report()
-    assert checkpoints.get("solve").graph.number_of_edges() == expected
+    resolved = checkpoints.get("post_process").graph
+    assert resolved.number_of_edges() == expected
+    assert all("flow_signed" in d for *_e, d in resolved.edges(data=True))
+
+
+def test_a_saved_runs_loop_reviews_come_back_when_it_is_loaded(panel):
+    """Manual loop review's decisions are the run's: Clear forgets them, and
+    loading the run brings them back, so its kept loops are not asked about
+    again."""
+    from haemolynx.gui.post_processing import KEPT, LoopReview
+
+    widget, viewer, tmp_path = panel
+    _seed_run(widget, viewer, through="post_process")
+    controls = widget._haemolynx_post_processing
+    review = LoopReview((1.0, 2.0, 3.0), 30.0, KEPT, time="2026-10-09T15:00:00")
+    controls.state.loop_reviews = [review]
+    dest = tmp_path / "reviewed.haemorun"
+    assert widget._haemolynx_save_run(dest) is True
+
+    widget._haemolynx_clear()
+    assert controls.state.loop_reviews == []
+
+    assert widget._haemolynx_load_run(dest) is True
+    assert controls.state.loop_reviews == [review]

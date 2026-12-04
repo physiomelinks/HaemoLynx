@@ -11,22 +11,21 @@ already has. How the run hands them over is in ``test_pipeline_progress.py``.
 from __future__ import annotations
 
 import networkx as nx
-import numpy as np
 
 from haemolynx.pipeline import SkeletonisedVolume
 from haemolynx.pipeline import stages
 from test_hidden_settings_cannot_affect_a_run import (
     SCHEMA,
     _settings_for,
-    _tiny_skeleton,
+    _small_vessel_tree,
     _write_mask,
 )
 
 
 def _volume(tmp_path):
-    skeleton = _tiny_skeleton()
+    skeleton, image = _small_vessel_tree()
     return SkeletonisedVolume(
-        image=np.zeros(skeleton.shape, dtype=np.uint8),
+        image=image,
         skeleton=skeleton,
         voxel_size_xyz=(1.0, 1.0, 1.0),
         voxel_size_zyx=(1.0, 1.0, 1.0),
@@ -63,7 +62,7 @@ def test_segment_uses_a_segmented_image_it_already_has_instead_of_ilastik(tmp_pa
         tmp_path,
         {
             "use_ilastik_segmentation": True,
-            "ilastik_unsegmented_image_path": tmp_path / "raw.tif",
+            "raw_image_path": tmp_path / "raw.tif",
             "ilastik_classifier_path": tmp_path / "classifier.ilp",
             "ilastik_output_dir": tmp_path,
         },

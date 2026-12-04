@@ -16,6 +16,7 @@ from haemolynx.graph import (
     inlet_to_outlet_vessels,
     write_connectivity_csv,
 )
+from haemolynx.graph.connectivity import unsolved_pieces
 
 
 def _example() -> nx.MultiGraph:
@@ -47,6 +48,15 @@ def test_rows_follow_the_network_from_inlet_to_outlet():
     assert rows[0]["Notes"] == "Inlet" and rows[-1]["Notes"] == "Outlet"
     assert [r["Length (um)"] for r in rows] == ["300", "200", "100", "100", "100", "70", "200"]
     assert rows[0]["Diameter (um)"] == "5" and rows[0]["Branch order"] == "arteriole"
+
+
+def test_a_surrounds_rows_say_which_network_each_vessel_is():
+    G = _example()
+    assert {r["Network part"] for r in connectivity_rows(G, [0], [8])} == {""}
+    for u, v, data in G.edges(data=True):
+        data["network_part"] = "image" if {u, v} & {2, 5, 6, 7} else "synthetic"
+    rows = _by_id(connectivity_rows(G, [0], [8]))
+    assert [rows[i]["Network part"] for i in range(7)] == ["synthetic", "image", "image", "image", "image", "image", "image"]
 
 
 def test_a_split_lists_both_daughters_and_a_merge_both_parents():
@@ -186,3 +196,74 @@ def test_an_outlet_left_as_a_tip_by_the_filter_is_written_blank():
     assert last["To node ID"] == ""
     full = connectivity_rows(G, [0], [3])
     assert next(r for r in full if "Outlet" in r["Notes"])["To node ID"] == "3"
+
+
+# --- unsolved_pieces: what a solve leaves unsolved, piece by piece ----------
+
+
+def test_unsolved_vessels_come_in_pieces_longest_first():
+    G = _example()
+    G.add_edge(2, 9, length=20.0)       # a dead end off the split
+    G.add_edge(9, 10, length=15.0)      # ... and on, a tree
+    G.add_edge(9, 11, length=5.0)
+    G.add_edge(2, 12, length=4.0)       # a second dead end off the same node
+    G.add_edge(20, 21, length=50.0)     # a piece no inlet reaches
+    G.add_edge(7, 7, length=3.0)        # a self-loop on a solved node
+
+    pieces = unsolved_pieces(G, [0], [8])
+
+    assert [p.length_um for p in pieces] == [50.0, 40.0, 4.0, 3.0]
+    island, tree, stub, loop = pieces
+    assert island.disconnected and island.attached_at == () and set(island.nodes) == {20, 21}
+    assert tree.attached_at == (2,) and len(tree.edges) == 3 and not tree.disconnected
+    assert stub.attached_at == (2,) and len(stub.edges) == 1
+    assert loop.attached_at == (7,) and loop.edges == ((7, 7, 0),)
+    solved = inlet_to_outlet_vessels(G, [0], [8])
+    assert not solved & {e for p in pieces for e in p.edges}
+    assert len(solved) + sum(len(p.edges) for p in pieces) == G.number_of_edges()
+
+
+def test_a_network_with_every_vessel_solved_has_no_pieces_and_one_without_an_outlet_is_all_one():
+    assert unsolved_pieces(_example(), [0], [8]) == []
+    (everything,) = unsolved_pieces(_example(), [0], [])
+    assert len(everything.edges) == 7 and everything.disconnected
+
+
+def test_a_dead_end_is_noted_with_its_kind_at_either_end_and_a_cut_vessel_is_flagged():
+    """PLAN_dead_ends.md Phase 8 and decision D5: the notes say what each dead
+    end is, at the "from" end too (a piece no inlet reaches), and which
+    vessels the image faces cut short."""
+    G = _example()
+    G.add_edge(2, 9, length=20.0)
+    G.add_edge(2, 10, length=20.0)
+    G.add_edge(20, 21, length=5.0)
+    G.nodes[9]["dead_end_kind"] = "leaves_image"
+    G.nodes[10]["dead_end_kind"] = "stops_short"
+    G.nodes[20]["dead_end_kind"] = "island_end"
+    rows = connectivity_rows(G, [0], [8])
+    find = {(r["Edge u"], r["Edge v"]): r for r in rows}
+
+    assert find[("2", "9")]["Notes"] == "Dead end (leaves_image); Cut by the image face"
+    assert find[("2", "10")]["Notes"] == "Dead end (stops_short)"
+    notes = find[("20", "21")]["Notes"].split("; ")
+    assert notes[:2] == ["Dead end at the from node (island_end)", "Dead end"]
+
+
+def test_a_zero_resistance_bridge_is_noted_and_nothing_else_is():
+    """A bridge into a thick vessel is no vessel of its own and is solved as
+    negligible resistance: its row says so, so a network rebuilt from the
+    table does not give it the resistance of its length and diameter."""
+    from haemolynx.graph.connectivity import BRIDGE_NOTE
+    from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
+
+    G = _example()
+    G.edges[1, 2, 0][IS_ZERO_RESISTANCE] = True
+    G.edges[2, 5, 0][IS_ZERO_RESISTANCE] = False
+    rows = _by_id(connectivity_rows(G, [0], [8]))
+    assert rows[1]["Notes"] == BRIDGE_NOTE == "Zero-resistance bridge"
+    assert all(BRIDGE_NOTE not in rows[i]["Notes"] for i in rows if i != 1)
+    # The note sits beside the others the row carries.
+    G.add_edge(1, 2, length=5.0, **{IS_ZERO_RESISTANCE: True})
+    rows = connectivity_rows(G, [0], [8], arteriole_boundary_nodes=[1])
+    notes = [r["Notes"] for r in rows if r["Edge u"] == "1" and r["Edge v"] == "2"]
+    assert notes == [f"{BRIDGE_NOTE}; arteriole boundary"] * 2

@@ -405,11 +405,45 @@ def test_gated_fat_ridge_connects_to_each_fused_thin_vessel():
 
 
 def test_min_radius_zero_is_plain_lee():
+    """Plain Lee as a run with the gate off makes it: Lee, then the
+    skeleton's holes filled (io.load._skeletonize_loaded_volume)."""
+    from haemolynx.io.load import _skeletonize_loaded_volume
+
     mask, _ = plasma_labelled_object(6.0)
     assert np.array_equal(
         skeletonize_thickness_gated(mask, min_radius_um=0.0),
-        skeletonize_volume(mask),
+        _skeletonize_loaded_volume(mask),
     )
+
+
+def _hollow_box() -> np.ndarray:
+    """A closed shell two voxels thick round a cavity: Lee of it is a closed
+    surface, which plain Lee's fill makes solid, while Lee of the shell with
+    its cavity filled first thins to a short line."""
+    mask = np.zeros((14, 14, 14), dtype=bool)
+    mask[2:12, 2:12, 2:12] = True
+    mask[4:10, 4:10, 4:10] = False
+    return mask
+
+
+@pytest.mark.parametrize("low_ram", [False, True])
+@pytest.mark.parametrize("kwargs", [dict(min_radius_um=0.0), dict(min_radius_um=50.0)])
+def test_a_mask_with_no_thick_region_gets_the_skeleton_the_gate_off_makes(tmp_path, low_ram, kwargs):
+    """With no thick vessel found (or the radius 0) the gate fell back to Lee
+    of the hole-filled mask, with no fill after: not the skeleton a run with
+    the gate off makes, however the help put it."""
+    from haemolynx.io.load import _skeletonize_loaded_volume
+
+    mask = _hollow_box()
+    plain = _skeletonize_loaded_volume(mask)
+    gated, thick = skeletonize_thickness_gated(
+        mask, return_thick_mask=True, use_memmap=low_ram,
+        memmap_directory=tmp_path if low_ram else None, **kwargs,
+    )
+    assert thick is None
+    assert np.array_equal(np.asarray(gated), plain)
+    filled_first = skeletonize_volume(_hollow_box() | np.pad(np.ones((6, 6, 6), bool), 4))
+    assert not np.array_equal(plain, filled_first), "the fixture tells the two apart"
 
 
 def test_edt_ridge_on_the_fat_catchment_is_not_a_sheet():
@@ -670,6 +704,66 @@ def test_join_falls_back_to_a_full_mask_geodesic_when_the_tight_box_has_no_path(
         for i in range(len(path) - 1)
     ), "consecutive joined voxels must be 26-adjacent (a real connected path)"
     assert path[0] == start and path[-1] == end
+
+
+def test_the_low_ram_last_resort_join_walks_the_structure_not_its_box(tmp_path, monkeypatch):
+    """An arm on a horseshoe whose nearest ridge point is across the gap: only
+    the whole structure's Dijkstra finds the way round. Under the low-RAM
+    option that graph is the structure's own voxels, costed a block at a
+    time, with no distance map of its box and nothing of the speck inside the
+    ring -- and the bridge it draws is the in-RAM one, voxel for voxel."""
+    import math
+
+    import haemolynx.preprocessing.thick_vessels as thick_vessels_module
+    from haemolynx.preprocessing import memmap_support
+
+    shape = (3, 200, 200)
+    yy, xx = np.indices(shape[1:])
+    dist2 = (yy - 100) ** 2 + (xx - 100) ** 2
+    angle = np.degrees(np.arctan2(yy - 100, xx - 100))
+    allowed = np.zeros(shape, dtype=bool)
+    allowed[1] = (dist2 <= 80**2) & (dist2 >= 70**2) & ~((angle > -6) & (angle < 6))
+    allowed[1, 98:103, 98:103] = True  # another structure, inside the ring's box
+    thick = np.zeros(shape, dtype=bool)
+    thick[1] = allowed[1] & (angle < -8) & (angle > -60) & (dist2 >= 70**2)
+    skeleton = np.zeros(shape, dtype=bool)
+    for degrees in np.arange(-58.0, -9.0, 0.25):  # the ridge, along the sector
+        rad = math.radians(degrees)
+        skeleton[1, int(round(100 + 75 * math.sin(rad))), int(round(100 + 75 * math.cos(rad)))] = True
+    for degrees in np.arange(9.0, 40.0, 0.25):  # the arm, across the gap from it
+        rad = math.radians(degrees)
+        skeleton[1, int(round(100 + 75 * math.sin(rad))), int(round(100 + 75 * math.cos(rad)))] = True
+    assert not (skeleton & ~allowed).any()
+
+    built = []
+    real_build = thick_vessels_module._build_dijkstra_graph
+    monkeypatch.setattr(
+        thick_vessels_module,
+        "_build_dijkstra_graph",
+        lambda *args, **kwargs: built.append(1) or real_build(*args, **kwargs),
+    )
+    plain = _join_thin_arms_to_fat_ridge(
+        skeleton, thick, allowed, voxel_size_zyx=(1.0, 1.0, 1.0), min_arm_extent_um=4.0
+    )
+    assert built, "the fixture no longer needs the last resort"
+    assert (plain & ~skeleton).sum() > 100, "the bridge goes the long way round"
+
+    transforms = []
+    real_edt = thick_vessels_module.distance_transform_edt
+    monkeypatch.setattr(
+        thick_vessels_module,
+        "distance_transform_edt",
+        lambda *args, **kwargs: transforms.append(np.shape(args[0])) or real_edt(*args, **kwargs),
+    )
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", 5_000)
+    low_ram = _join_thin_arms_to_fat_ridge(
+        skeleton, thick, allowed, voxel_size_zyx=(1.0, 1.0, 1.0), min_arm_extent_um=4.0,
+        use_memmap=True,
+    )
+
+    # The corridors' small crops only: never the structure's 161 x 161 box.
+    assert all(int(np.prod(s)) < 161 * 161 for s in transforms), transforms
+    assert np.array_equal(low_ram, plain)
 
 
 def _fat_trunk_with_short_fused_branch(
@@ -1505,6 +1599,47 @@ def test_joining_many_arms_does_not_rescan_the_whole_image_per_arm():
     assert n_cc_joined == 1, "every arm must actually be bridged into one tree"
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_the_dijkstra_graph_is_its_edges_converted_to_csr(seed):
+    """Written straight into CSR arrays a plane at a time: the same arrays,
+    entry for entry, as the 26-neighbour edges gathered and converted --
+    which held the edges three times over, 1.1 KB a voxel of a fat
+    component."""
+    from scipy.sparse import csr_matrix
+
+    from haemolynx.preprocessing.thick_vessels import _OFFSETS_26, _step_factor
+
+    rng = np.random.default_rng(seed)
+    shape = tuple(int(v) for v in rng.integers(4, 12, 3))
+    binary = rng.random(shape) > rng.uniform(0.2, 0.8)
+    cost = rng.random(shape) + 0.01
+    cost[rng.random(shape) > 0.9] = np.inf  # never stepped into
+    relative = np.array([rng.choice([1.0, 2.5]), 1.0, 1.0])
+
+    graph, fg_coords, _index_of = _build_dijkstra_graph(binary, cost, relative)
+
+    ids = -np.ones(shape, dtype=np.int64)
+    ids[binary] = np.arange(int(binary.sum()))
+    rows, cols, weights = [], [], []
+    for offset in _OFFSETS_26:
+        for i, voxel in enumerate(fg_coords):
+            neighbour = voxel + np.array(offset)
+            if np.any(neighbour < 0) or np.any(neighbour >= shape) or ids[tuple(neighbour)] < 0:
+                continue
+            weight = cost[tuple(neighbour)] * _step_factor(offset, relative)
+            if np.isfinite(weight) and weight > 0:
+                rows.append(i)
+                cols.append(ids[tuple(neighbour)])
+                weights.append(weight)
+    n = len(fg_coords)
+    expected = csr_matrix((weights, (rows, cols)), shape=(n, n))
+    expected.sum_duplicates()
+
+    assert np.array_equal(graph.indptr, expected.indptr)
+    assert np.array_equal(graph.indices, expected.indices)
+    assert np.array_equal(graph.data, expected.data)
+
+
 def test_geodesic_on_crop_precomputed_cost_matches_computing_it_fresh():
     """A cached cost array must give the identical path to computing it fresh.
 
@@ -1760,32 +1895,271 @@ def test_the_flake_filter_setting_reaches_the_join_in_microns(monkeypatch):
 
 
 @pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (1.5, 0.6, 0.6)])
-def test_the_low_ram_thickness_gated_skeleton_is_the_in_ram_one(tmp_path, monkeypatch, spacing):
-    """The low-RAM option takes the three volume-sized distance transforms a
-    block at a time on disk -- and changes nothing about the result."""
+@pytest.mark.parametrize("block_voxels", [None, 20_000])
+def test_the_low_ram_thickness_gated_skeleton_is_the_in_ram_one(
+    tmp_path, monkeypatch, spacing, block_voxels
+):
+    """The low-RAM option takes no distance map of the volume -- each
+    distance it needs comes from a block's own transform -- and changes
+    nothing about the result, however small the blocks."""
     import haemolynx.preprocessing.pointwise_distance as pointwise
+    import haemolynx.preprocessing.thick_vessels as thick_vessels_module
+    from haemolynx.preprocessing import memmap_support
 
-    calls = []
-    real = pointwise.distance_transform_edt_blockwise
-
-    def counting(*args, **kwargs):
-        calls.append(np.shape(args[0]))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(pointwise, "distance_transform_edt_blockwise", counting)
     mask, _fat_roi = plasma_labelled_object(8.0)
     kwargs = dict(
         min_radius_um=THICK_VESSEL_MIN_RADIUS_UM, voxel_size_zyx=spacing, return_thick_mask=True
     )
-
     plain, plain_thick = skeletonize_thickness_gated(mask, **kwargs)
-    assert calls == []
+
+    calls = []
+
+    def counting(real):
+        def spy(*args, **kwargs):
+            calls.append(np.shape(args[0]))
+            return real(*args, **kwargs)
+
+        return spy
+
+    monkeypatch.setattr(
+        thick_vessels_module,
+        "distance_transform_edt",
+        counting(thick_vessels_module.distance_transform_edt),
+    )
+    monkeypatch.setattr(
+        pointwise,
+        "distance_transform_edt_blockwise",
+        counting(pointwise.distance_transform_edt_blockwise),
+    )
+    if block_voxels is not None:
+        monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", block_voxels)
     low_ram, low_ram_thick = skeletonize_thickness_gated(
         mask, use_memmap=True, memmap_directory=tmp_path, **kwargs
     )
 
-    assert len(calls) == 3  # radius map, wall distance, flake filter
+    assert calls == []
     assert np.array_equal(low_ram_thick, plain_thick)
+    assert np.array_equal(low_ram, plain)
+    assert not any(path.suffix == ".dat" for path in tmp_path.rglob("*")), "temporary files left behind"
+
+
+def _capsule_into(mask, spacing, a_um, b_um, radius_um):
+    """Set the voxels of *mask* within *radius_um* of the segment a-b (zyx microns)."""
+    spacing = np.asarray(spacing, float)
+    a, b = np.asarray(a_um, float), np.asarray(b_um, float)
+    lo = np.maximum(np.floor((np.minimum(a, b) - radius_um) / spacing).astype(int) - 1, 0)
+    hi = np.minimum(np.ceil((np.maximum(a, b) + radius_um) / spacing).astype(int) + 2, mask.shape)
+    if np.any(hi <= lo):
+        return
+    grids = np.meshgrid(*[np.arange(l, h) * s for l, h, s in zip(lo, hi, spacing)], indexing="ij")
+    p = np.stack(grids, axis=-1)
+    ab = b - a
+    t = np.clip(((p - a) @ ab) / float(ab @ ab or 1.0), 0.0, 1.0)
+    d = np.linalg.norm(p - (a + t[..., None] * ab), axis=-1)
+    mask[tuple(slice(l, h) for l, h in zip(lo, hi))] |= d <= radius_um
+
+
+def _fat_and_thin_network(seed, shape, spacing, fat_radius_um):
+    """A fat trunk running out of two faces with a fat branch off it, thin
+    capillaries fused onto both (every third running out of a face), and two
+    loose capillaries. Returns ``(mask, fat)``, *fat* the two fat tubes."""
+    rng = np.random.default_rng(seed)
+    spacing = np.asarray(spacing, float)
+    extent = np.asarray(shape) * spacing
+    fat = np.zeros(shape, dtype=bool)
+    axis = int(rng.integers(0, 3))
+    a = rng.uniform(0.3, 0.7, 3) * extent
+    b = a.copy()
+    a[axis], b[axis] = -5.0, extent[axis] + 5.0
+    segments = [(a, b, fat_radius_um)]
+    branch_start = a + 0.5 * (b - a)
+    branch_end = rng.uniform(0.1, 0.9, 3) * extent
+    segments.append((branch_start, branch_end, 0.8 * fat_radius_um))
+    for start, end, radius in segments:
+        _capsule_into(fat, spacing, start, end, radius)
+    mask = fat.copy()
+    for i in range(9):
+        start, end, radius = segments[i % 2]
+        on = start + rng.uniform(0.15, 0.85) * (end - start)
+        direction = rng.normal(size=3)
+        direction /= np.linalg.norm(direction)
+        reach = 2.0 * extent.max() if i % 3 == 0 else rng.uniform(8.0, 30.0)
+        _capsule_into(mask, spacing, on, on + direction * (radius + reach), rng.uniform(1.2, 2.6))
+    for _ in range(2):
+        start = rng.uniform(0, 1, 3) * extent
+        _capsule_into(mask, spacing, start, start + rng.normal(size=3) * 12.0, 1.5)
+    return mask, fat
+
+
+#: (spacing, shape, fat radius in microns, extra skeletonize_thickness_gated
+#: arguments): trunks more than 16 voxels across (the exact distances'
+#: starting reach), on cube and anisotropic voxels, cut by the faces.
+_NETWORK_CASES = {
+    "cube": ((1.0, 1.0, 1.0), (40, 70, 70), 9.5, {}),
+    "anisotropic": ((2.0, 0.6, 0.6), (24, 100, 100), 8.0, {}),
+    "bridge_cap": ((1.5, 0.6, 0.6), (30, 90, 90), 7.5, dict(max_bridge_radius_multiple=2.0)),
+    "short_arms": ((1.5, 0.6, 0.6), (30, 90, 90), 7.5, dict(wall_absorption_um=1.0, flake_filter_um=2.0)),
+    "restricted": ((2.0, 0.6, 0.6), (24, 100, 100), 8.0, dict(restrict=True)),
+}
+
+
+def _network_case(name):
+    spacing, shape, fat_radius, extra = _NETWORK_CASES[name]
+    extra = dict(extra)
+    mask, fat = _fat_and_thin_network(sorted(_NETWORK_CASES).index(name), shape, spacing, fat_radius)
+    if extra.pop("restrict", False):
+        extra["restrict_thick_to_mask"] = fat
+    return mask, dict(voxel_size_zyx=spacing, return_thick_mask=True, **extra)
+
+
+@pytest.mark.parametrize("case", sorted(_NETWORK_CASES))
+def test_the_low_ram_skeleton_of_a_fat_and_thin_network_is_the_in_ram_one(tmp_path, monkeypatch, case):
+    """Blocks far smaller than a trunk's width, so every distance comes from
+    a block's own transform and every label from slabs of a few planes."""
+    from haemolynx.preprocessing import memmap_support
+
+    mask, kwargs = _network_case(case)
+    plain, plain_thick = skeletonize_thickness_gated(mask, **kwargs)
+    assert plain_thick is not None and (plain & ~plain_thick).any(), "the fixture has no thin arm"
+
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", 30_000)
+    low_ram, low_ram_thick = skeletonize_thickness_gated(
+        mask, use_memmap=True, memmap_directory=tmp_path, **kwargs
+    )
+
+    assert np.array_equal(low_ram_thick, plain_thick)
+    assert np.array_equal(low_ram, plain)
+
+
+@pytest.mark.parametrize("case", ["anisotropic", "restricted"])
+def test_the_low_ram_catchment_in_worker_processes_is_the_one_in_this_process(
+    tmp_path, monkeypatch, case
+):
+    """The radius gates, the wall and the flake filter, their blocks
+    transformed in two worker processes reading the stack from disk: the same
+    region and skeleton as in RAM, with every pass planned for workers -- and
+    one set of workers started for them all, stopped before Lee thins here."""
+    import os
+
+    import haemolynx.preprocessing.thick_vessels as thick_vessels
+    from haemolynx.preprocessing import blockwise_edt, memmap_support, shared_volume_tasks
+
+    mask, kwargs = _network_case(case)
+    plain, plain_thick = skeletonize_thickness_gated(mask, **kwargs)
+
+    import haemolynx.haemodynamics.resistance as resistance
+
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", 30_000)
+    monkeypatch.setattr(blockwise_edt, "PARALLEL_MIN_VOXELS", 0)
+    monkeypatch.setattr(os, "cpu_count", lambda: 3)
+    # The plan reads the memory free now: fixed here, so whatever else the
+    # machine is running, two workers are what it plans.
+    monkeypatch.setattr(resistance, "available_memory_bytes", lambda: 8 << 30)
+    plans = []
+    real_plan = blockwise_edt.parallel_plan
+    monkeypatch.setattr(
+        blockwise_edt, "parallel_plan", lambda *a, **k: plans.append(real_plan(*a, **k)) or plans[-1]
+    )
+    starts = []
+    real_start = shared_volume_tasks._start_pool
+    monkeypatch.setattr(shared_volume_tasks, "_start_pool", lambda n: starts.append(n) or real_start(n))
+    lee_while_kept = []
+    real_lee = thick_vessels.skeletonize_by_component
+    monkeypatch.setattr(
+        thick_vessels,
+        "skeletonize_by_component",
+        lambda *a, **k: lee_while_kept.append(shared_volume_tasks._KEPT["pool"] is not None) or real_lee(*a, **k),
+    )
+    low_ram, low_ram_thick = skeletonize_thickness_gated(
+        mask, use_memmap=True, memmap_directory=tmp_path, **kwargs
+    )
+
+    assert plans and all(workers == 2 for _block, workers in plans), plans
+    assert len(plans) >= 2 and starts == [2], (plans, starts)
+    assert lee_while_kept and not any(lee_while_kept), "workers stopped before Lee thins here"
+    assert shared_volume_tasks._KEPT["pool"] is None
+    assert np.array_equal(low_ram_thick, plain_thick)
+    assert np.array_equal(low_ram, plain)
+
+
+@pytest.mark.parametrize("use_memmap", [False, True])
+@pytest.mark.parametrize("case", ["anisotropic", "short_arms"])
+def test_the_gated_join_skips_an_arm_length_filter_that_would_keep_every_arm(
+    tmp_path, monkeypatch, case, use_memmap
+):
+    """Every thin skeleton voxel the join is handed is Lee output of the
+    catchment cut to min_arm_extent_um from the fat region, and the filter's
+    distance (from the region in the arm's box) is never below that one --
+    so the filter keeps every arm, and skipping it changes nothing."""
+    import haemolynx.preprocessing.thick_vessels as thick_vessels_module
+
+    real = thick_vessels_module._join_thin_arms_to_fat_ridge
+    seen = []
+
+    def both_ways(skeleton, thick, allowed, **kwargs):
+        assert kwargs["arms_reach_extent"] is True
+        filtered = real(
+            np.array(skeleton, dtype=bool), thick, allowed,
+            **dict(kwargs, arms_reach_extent=False, in_place=False),
+        )
+        joined = real(skeleton, thick, allowed, **kwargs)
+        seen.append(np.array_equal(np.asarray(filtered, bool), np.asarray(joined, bool)))
+        return joined
+
+    monkeypatch.setattr(thick_vessels_module, "_join_thin_arms_to_fat_ridge", both_ways)
+    mask, kwargs = _network_case(case)
+    skeletonize_thickness_gated(mask, use_memmap=use_memmap, memmap_directory=tmp_path, **kwargs)
+
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (2.0, 0.6, 0.6)])
+def test_the_low_ram_ridge_of_a_trunk_wider_than_the_first_reach_is_the_in_ram_one(monkeypatch, spacing):
+    from haemolynx.preprocessing import memmap_support
+
+    trunk = np.zeros((26, 80, 90), dtype=bool)
+    _capsule_into(trunk, spacing, (-4.0, 30.0, 10.0), (60.0, 18.0, 45.0), 13.0)
+    _capsule_into(trunk, spacing, (20.0, 20.0, 30.0), (10.0, 45.0, 52.0), 9.0)
+    trunk[:, :, 3] = False  # a second component: the trunk's far end
+    plain = skeletonize_edt_ridge(trunk, voxel_size_zyx=spacing)
+
+    monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", 20_000)
+    low_ram = skeletonize_edt_ridge(trunk, voxel_size_zyx=spacing, use_memmap=True)
+
+    assert plain.any() and np.array_equal(low_ram, plain)
+
+
+def _fat_catchment_cases():
+    spacing = (1.5, 0.6, 0.6)
+    network, fat = _fat_and_thin_network(3, (24, 80, 80), spacing, 7.5)
+    solid = np.ones((12, 30, 30), dtype=bool)  # no background anywhere
+    every_face = np.zeros((20, 40, 40), dtype=bool)
+    _capsule_into(every_face, (1.0, 1.0, 1.0), (-3.0, 20.0, 20.0), (23.0, 20.0, 20.0), 9.0)
+    _capsule_into(every_face, (1.0, 1.0, 1.0), (10.0, -3.0, -3.0), (10.0, 43.0, 43.0), 8.0)
+    return {
+        "network": (network, spacing, {}),
+        "no_wall": (network, spacing, dict(wall_absorption_um=0.0)),
+        "wide_wall": (network, spacing, dict(wall_absorption_um=6.0)),
+        "restricted": (network, spacing, dict(restrict_to_mask=fat)),
+        "no_background": (solid, (1.0, 1.0, 1.0), {}),
+        "every_face": (every_face, (1.0, 1.0, 1.0), {}),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_fat_catchment_cases()))
+@pytest.mark.parametrize("block_voxels", [None, 5_000])
+def test_the_low_ram_fat_catchment_is_the_in_ram_one(tmp_path, monkeypatch, case, block_voxels):
+    from haemolynx.preprocessing import memmap_support
+
+    mask, spacing, extra = _fat_catchment_cases()[case]
+    kwargs = dict(min_radius_um=THICK_VESSEL_MIN_RADIUS_UM, voxel_size_zyx=spacing, **extra)
+    plain = thick_vessel_object_mask(mask, **kwargs)
+
+    if block_voxels is not None:
+        monkeypatch.setattr(memmap_support, "LOW_MEMORY_BLOCK_VOXELS", block_voxels)
+    low_ram = thick_vessel_object_mask(mask, use_memmap=True, memmap_directory=tmp_path, **kwargs)
+
+    assert plain.any()
     assert np.array_equal(low_ram, plain)
     assert not any(path.suffix == ".dat" for path in tmp_path.rglob("*")), "temporary files left behind"
 
@@ -1873,7 +2247,7 @@ def test_the_pipeline_finds_the_region_its_skeletonise_stage_found(tmp_path):
     values.update(
         {
             "input_path": tmp_path / "input.tif",
-            "vtk_output_prefix": tmp_path / "run",
+            "output_dir": tmp_path,
             "plot_dir": tmp_path / "plots",
             "use_thick_vessel_skeletonisation": True,
         }
@@ -1887,3 +2261,189 @@ def test_the_pipeline_finds_the_region_its_skeletonise_stage_found(tmp_path):
     assert thick is not None and np.array_equal(again, thick)
     settings["use_thick_vessel_skeletonisation"] = False
     assert thick_vessel_mask_from_image(settings, mask, (1.0, 1.0, 1.0)) is None
+
+
+# --- which point an arm aims at: the ridge first, an earlier bridge past the cap ---
+
+
+def _two_arms_into_a_fat_band(arm_xs, *, ridge_x=slice(None)):
+    """A fat band (rows 10-30) with its ridge along row 20 (over *ridge_x*),
+    and one thin arm per x in *arm_xs* coming down to the band's wall from
+    the top, each its own component."""
+    shape = (1, 40, 40)
+    thick = np.zeros(shape, dtype=bool)
+    thick[0, 10:31, :] = True
+    skeleton = np.zeros(shape, dtype=bool)
+    skeleton[0, 20, ridge_x] = True
+    for x in arm_xs:
+        skeleton[0, 0:10, x] = True
+    allowed = thick | skeleton
+    return skeleton, thick, allowed
+
+
+def _bridge_voxels(joined, skeleton, thick):
+    return np.argwhere(joined & ~skeleton & thick)
+
+
+def test_two_arms_entering_side_by_side_each_run_to_the_ridge():
+    """Regression: the second arm joined the first arm's bridge beside the
+    wall instead of running to the centreline, so the two bridges ran side by
+    side through the fat lumen -- 21 of Stack A's 33 pairs of edges in one
+    lumen once the thick-vessel split cut them out."""
+    skeleton, thick, allowed = _two_arms_into_a_fat_band((18, 21))
+
+    joined = _join_thin_arms_to_fat_ridge(skeleton, thick, allowed, min_arm_extent_um=0.0)
+
+    _, n_cc = label(joined, structure=generate_binary_structure(3, 3))
+    assert n_cc == 1
+    bridges = _bridge_voxels(joined, skeleton, thick)
+    for x in (18, 21):
+        near = bridges[np.abs(bridges[:, 2] - x) <= 1]
+        assert near[:, 1].max() >= 19, f"the arm at x={x} must reach the ridge on row 20"
+    # Each bridge is its own straight run down from the wall: no voxel of
+    # the second wanders across to the first one's column.
+    assert not np.any((bridges[:, 2] >= 19) & (bridges[:, 2] <= 20) & (bridges[:, 1] <= 12))
+
+
+@pytest.mark.parametrize("use_memmap", [False, True])
+def test_the_join_logs_every_arm_and_where_its_time_went(monkeypatch, caplog, use_memmap):
+    """Progress is logged whichever way an arm ends -- an arm already
+    touching the ridge used to skip it, so on Stack E one log stretch
+    held 5,459 arms and could not say which -- and the join ends with each
+    outcome's count and the seconds spent in each of its parts. What it
+    draws does not change."""
+    import logging
+
+    import haemolynx.preprocessing.thick_vessels as thick_vessels_module
+
+    skeleton, thick, allowed = _two_arms_into_a_fat_band((18, 21))
+    skeleton[0, 10, 35] = True  # a ridge voxel at the wall, and an arm onto it
+    skeleton[0, 0:10, 35] = True
+    allowed = thick | skeleton
+    expected = _join_thin_arms_to_fat_ridge(
+        skeleton, thick, allowed, min_arm_extent_um=0.0, use_memmap=use_memmap
+    )
+
+    monkeypatch.setattr(thick_vessels_module, "_JOIN_PROGRESS_EVERY", 1)
+    with caplog.at_level(logging.INFO, logger=thick_vessels_module.logger.name):
+        joined = _join_thin_arms_to_fat_ridge(
+            skeleton, thick, allowed, min_arm_extent_um=0.0, use_memmap=use_memmap
+        )
+
+    assert np.array_equal(joined, expected)
+    progress = [r.getMessage() for r in caplog.records if "arm components processed" in r.getMessage()]
+    assert [m.split()[1] for m in progress] == ["1/3", "2/3", "3/3"]
+    summary = [r.getMessage() for r in caplog.records if "arm components in" in r.getMessage()]
+    assert len(summary) == 1
+    assert "2 joined" in summary[0] and "1 already touching" in summary[0]
+    assert "path through the mask" in summary[0] and "(2 calls)" in summary[0]
+
+
+def test_an_arm_whose_ridge_is_past_the_cap_still_joins_an_earlier_bridge_within_it():
+    """The ridge ends at x = 15. The arm at x = 12 reaches it within the cap
+    (11 um); the arm at x = 19 does not (11.7 um), but the first arm's bridge
+    is 7 um away, and it joins that instead of being left unjoined."""
+    skeleton, thick, allowed = _two_arms_into_a_fat_band((12, 19), ridge_x=slice(0, 16))
+
+    joined = _join_thin_arms_to_fat_ridge(
+        skeleton, thick, allowed, min_arm_extent_um=0.0, max_bridge_distance_um=11.5
+    )
+
+    _, n_cc = label(joined, structure=generate_binary_structure(3, 3))
+    assert n_cc == 1, "the second arm reaches the network through the first arm's bridge"
+    lone = _join_thin_arms_to_fat_ridge(
+        *_two_arms_into_a_fat_band((19,), ridge_x=slice(0, 16)),
+        min_arm_extent_um=0.0,
+        max_bridge_distance_um=11.5,
+    )
+    _, n_alone = label(lone, structure=generate_binary_structure(3, 3))
+    assert n_alone == 2, "on its own the second arm is past the cap"
+
+
+@pytest.mark.parametrize("arm_xs", [tuple(range(3, 38, 3)), tuple(range(2, 38, 2))])
+def test_the_low_ram_join_chains_arms_through_earlier_bridges_as_in_ram(monkeypatch, caplog, arm_xs):
+    """A ridge short of most arms: each arm past the cap joins the nearest of
+    the ridge and the bridges before it. Under the low-RAM option that is
+    found from the ridge's tree and the bridges' voxels kept beside it, not
+    from a tree of every fat voxel built again after each bridge (552 s of
+    Stack E's join, 2026-10-20), and the skeleton is the in-RAM one."""
+    import logging
+
+    import haemolynx.preprocessing.thick_vessels as thick_vessels_module
+
+    skeleton, thick, allowed = _two_arms_into_a_fat_band(arm_xs, ridge_x=slice(0, 6))
+    asked = []
+    real = thick_vessels_module._FatByStructure.nearest
+    monkeypatch.setattr(
+        thick_vessels_module._FatByStructure, "nearest",
+        lambda self, *a, **k: asked.append(1) or real(self, *a, **k),
+    )
+    with caplog.at_level(logging.INFO, logger=thick_vessels_module.logger.name):
+        plain = _join_thin_arms_to_fat_ridge(
+            skeleton, thick, allowed, min_arm_extent_um=0.0, max_bridge_distance_um=11.5
+        )
+        low_ram = _join_thin_arms_to_fat_ridge(
+            skeleton, thick, allowed, min_arm_extent_um=0.0, max_bridge_distance_um=11.5,
+            use_memmap=True,
+        )
+
+    _, n_cc = label(plain, structure=generate_binary_structure(3, 3))
+    assert n_cc == 1, "every arm reaches the network, most through earlier bridges"
+    assert np.array_equal(low_ram, plain)
+    assert len(asked) >= len(arm_xs) // 2, "most arms are past the ridge's cap"
+    in_ram_summary, low_ram_summary = [
+        r.getMessage() for r in caplog.records if "arm components in" in r.getMessage()
+    ]
+    assert "nearest-fat tree rebuilt" in in_ram_summary
+    assert "nearest-fat tree rebuilt" not in low_ram_summary
+    assert "nearest fat of the structure" in low_ram_summary
+    lookups = [r.getMessage() for r in caplog.records if "whole structure tree(s)" in r.getMessage()]
+    assert len(lookups) == 1, "the low-RAM join says how its lookups went"
+
+
+# --- the fat catchment found before (preprocessing/thick_vessel_region_cache.py) ---
+
+
+def test_a_region_found_before_gives_the_same_skeleton_without_finding_it_again(monkeypatch):
+    """skeletonize_thickness_gated(thick_region=) skips thick_vessel_object_mask,
+    the slow part, and skeletonises as if it had found that region."""
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    skeleton, thick = skeletonize_thickness_gated(
+        mask, voxel_size_zyx=SPACING_ZYX, return_thick_mask=True
+    )
+    assert thick is not None
+    monkeypatch.setattr(
+        module, "thick_vessel_object_mask", lambda *_a, **_k: pytest.fail("the region was given")
+    )
+    again, thick_again = skeletonize_thickness_gated(
+        mask, voxel_size_zyx=SPACING_ZYX, return_thick_mask=True, thick_region=thick
+    )
+    assert np.array_equal(again, skeleton) and np.array_equal(thick_again, thick)
+
+
+def test_a_region_found_before_to_be_empty_takes_the_plain_lee_path(monkeypatch):
+    from haemolynx.preprocessing import thick_vessels as module
+
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    monkeypatch.setattr(
+        module, "thick_vessel_object_mask", lambda *_a, **_k: pytest.fail("the region was given")
+    )
+    skeleton, thick = skeletonize_thickness_gated(
+        mask,
+        voxel_size_zyx=SPACING_ZYX,
+        return_thick_mask=True,
+        thick_region=np.zeros(mask.shape, dtype=bool),
+    )
+    assert thick is None
+    plain = skeletonize_thickness_gated(mask, min_radius_um=0.0, voxel_size_zyx=SPACING_ZYX)
+    assert np.array_equal(skeleton, plain)
+
+
+def test_a_region_from_another_image_is_refused():
+    mask, _fat_roi = plasma_labelled_object(8.0)
+    with pytest.raises(ValueError, match="different image"):
+        skeletonize_thickness_gated(
+            mask, voxel_size_zyx=SPACING_ZYX, thick_region=np.zeros((2, 2, 2), dtype=bool)
+        )

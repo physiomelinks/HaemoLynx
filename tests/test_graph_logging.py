@@ -30,14 +30,16 @@ from haemolynx.graph import (
 GRAPH_LOGGER = "haemolynx.graph"
 
 #: How many records a build of a tiny skeleton may emit at ``debug=False``.
-#: Three lines of preamble, eleven steps, one summary per pass, and slack for
+#: Three lines of preamble, fifteen steps, one summary per pass, and slack for
 #: a warning; anything that adds a record *per node* or *per edge* blows
 #: through it long before a real volume does.
 RECORD_CEILING = 40
 
 
 def _graph_with_two_short_stubs() -> nx.MultiGraph:
-    """A three-node vessel with a two-micron stub hanging off each end node."""
+    """A vessel through two junctions with a two-micron stub hanging off
+    each. (A stub is judged from its tip to the junction it hangs from, so
+    each needs a junction, not a node the vessel merely runs on through.)"""
     G = nx.MultiGraph()
     for node, pos in {
         0: (0.0, 0.0, 0.0),
@@ -45,12 +47,14 @@ def _graph_with_two_short_stubs() -> nx.MultiGraph:
         2: (0.0, 0.0, 40.0),
         3: (0.0, 2.0, 20.0),
         4: (0.0, 2.0, 40.0),
+        5: (0.0, 0.0, 60.0),
     }.items():
         G.add_node(node, pos=pos)
     G.add_edge(0, 1, length=20.0)
     G.add_edge(1, 2, length=20.0)
     G.add_edge(1, 3, length=2.0)
     G.add_edge(2, 4, length=2.0)
+    G.add_edge(2, 5, length=20.0)
     return G
 
 
@@ -140,7 +144,7 @@ def test_degree2_removal_says_how_many_nodes_it_removed(caplog) -> None:
 
 
 def test_each_topology_step_reports_its_node_and_edge_count(caplog, tiny_skeleton) -> None:
-    """Eleven lines per run: the label, and the graph it left behind.
+    """Fifteen lines per run: the label, and the graph it left behind.
 
     This is the "total number of branches, as per pipeline" the user reads off
     a run, and it has to be the count *at that step* rather than at the end.

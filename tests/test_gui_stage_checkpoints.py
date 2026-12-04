@@ -9,13 +9,11 @@ import pickle
 from pathlib import Path
 from types import SimpleNamespace
 
-import networkx as nx
 import numpy as np
 import pytest
 
 from haemolynx.gui.results import ResultLayers, StageLayers, LayerSpec, SKELETON
 from haemolynx.gui.stage_checkpoints import (
-    SKIP_FOR_RESUME,
     StageCheckpoint,
     StageCheckpoints,
     can_revert_from,
@@ -43,7 +41,7 @@ def _group(stage: str, title: str | None = None) -> StageLayers:
 def _settings(tmp_path: Path, stem: str = "stack") -> dict:
     return {
         "input_path": tmp_path / f"{stem}.tif",
-        "vtk_output_prefix": tmp_path / "out" / stem,
+        "output_dir": tmp_path / "out",
     }
 
 
@@ -52,7 +50,7 @@ def _settings(tmp_path: Path, stem: str = "stack") -> dict:
 
 def test_haemodynamics_tab_ends_at_solve_not_build_model():
     """Solve shares the Haemodynamics tab; revert must land after pressures."""
-    assert tab_end_stage("7. Haemodynamics") == "solve"
+    assert tab_end_stage("6. Haemodynamics") == "solve"
 
 
 def test_additional_measurements_tab_shares_export_results_with_no_call_of_its_own():
@@ -137,8 +135,12 @@ def test_revert_from_diameters_targets_boundaries():
     assert revert_target_stage("5. Diameters") == "assign_boundaries"
 
 
-def test_revert_from_perturbations_targets_solve():
-    assert revert_target_stage("8. Perturbations") == "solve"
+def test_revert_from_perturbations_targets_post_processing():
+    assert revert_target_stage("8. Perturbations") == "post_process"
+
+
+def test_revert_from_haemodynamics_targets_diameters():
+    assert revert_target_stage("6. Haemodynamics") == "assign_diameters"
 
 
 def test_can_revert_requires_a_checkpoint_for_the_previous_tab():
@@ -254,27 +256,27 @@ def test_plan_restore_hands_the_graph_over_and_leaves_graph_pkl_alone(tmp_path):
     graph = a_graph(resistance=1.0)
     results = built(graph)
     settings = _settings(tmp_path)
-    settings["use_fwhm_edge_diameters"] = True
+    settings.update(measure_diameters_from_raw_image=True, raw_image_path=tmp_path / "raw.tif")
     (tmp_path / "out").mkdir()
     graph_pkl = tmp_path / "out" / "stack_graph.pkl"
     graph_pkl.write_bytes(b"what graph building made")
-    # Haemodynamics' previous tab is Post processing: its checkpoint is the one.
+    # Haemodynamics' previous tab is Diameters: its checkpoint is the one.
     checkpoints.record(
-        "post_process",
-        _group("post_process", "6. Post processing"),
+        "assign_diameters",
+        _group("assign_diameters", "5. Diameters"),
         results,
         settings=settings,
     )
 
-    plan = checkpoints.plan_restore("7. Haemodynamics", settings=settings)
+    plan = checkpoints.plan_restore("6. Haemodynamics", settings=settings)
 
     assert plan is not None
-    assert plan.stage == "post_process"
+    assert plan.stage == "assign_diameters"
     assert plan.skip_settings == ("do_fwhm_measurement",)
     assert graph_pkl.read_bytes() == b"what graph building made"
     assert graph_pkl not in checkpoints.session_artefact_paths
     assert plan.resume.graph.edges[0, 1, 0]["resistance"] == 1.0
-    assert plan.resume.graph is not checkpoints.get("post_process").graph
+    assert plan.resume.graph is not checkpoints.get("assign_diameters").graph
 
 
 def test_plan_restore_writes_skeleton_npy_when_no_skeleton_is_stored(tmp_path):
@@ -359,6 +361,46 @@ def test_a_run_from_hands_over_what_the_early_stages_returned(tmp_path):
     assert not skeleton_resume_path(tmp_path / "out", "stack").exists()
 
 
+def test_a_run_loaded_from_a_file_keeps_what_its_first_resume_loaded(tmp_path):
+    """A loaded run keeps no stage outputs, so every Regenerate of it loaded
+    the image and skeleton again. The first resume's are now kept for the
+    next, where the checkpoint had none; one it has is never replaced."""
+    from dataclasses import replace
+
+    from haemolynx.pipeline.stages import SkeletonisedVolume
+
+    settings = _settings(tmp_path)
+    (tmp_path / "out").mkdir()
+    checkpoints, inputs, volume, _graph = _record_with_outputs(tmp_path, settings)
+    loaded = StageCheckpoints()
+    loaded.replace_all([replace(item, output=None) for item in checkpoints.records()])
+    assert "volume" not in loaded._stored_outputs("post_process")
+
+    again = SkeletonisedVolume(
+        image=np.ones((2, 3, 4)), skeleton=np.zeros((2, 3, 4), dtype=bool),
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0), output_dir=tmp_path / "out",
+    )
+    loaded.keep_output("skeletonise", again)
+    loaded.keep_output("segment", inputs)
+    loaded.keep_output("assign_boundaries", object())  # not a stage a resume is handed
+    loaded.keep_output("solve", again)  # not recorded at all
+
+    stored = loaded._stored_outputs("post_process")
+    assert stored["volume"].image is again.image and stored["inputs"] == inputs
+    assert loaded.get("assign_boundaries").output is None and not loaded.has("solve")
+    assert loaded.get("skeletonise").graph is not None, "its graph and layers stay"
+    loaded.keep_output("skeletonise", volume)
+    assert loaded._stored_outputs("post_process")["volume"].image is again.image, "never replaced"
+    from haemolynx.pipeline.stages import VesselNetwork
+
+    loaded.freeze()
+    loaded.keep_output("build_network", VesselNetwork(graph=a_graph(), volume=again))
+    assert loaded.get("build_network").output is None, "nothing kept after Clear"
+    loaded.unfreeze()
+    loaded.keep_output("build_network", VesselNetwork(graph=a_graph(), volume=again))
+    assert loaded._stored_outputs("post_process")["network"].volume is again
+
+
 def test_a_run_from_hands_over_only_the_stages_before_it(tmp_path):
     settings = _settings(tmp_path)
     (tmp_path / "out").mkdir()
@@ -425,7 +467,7 @@ def test_skip_settings_for_start_from_diameters_does_not_disable_fwhm():
 def test_tab_start_stage_of_haemodynamics_is_build_model_not_solve():
     from haemolynx.gui.stage_checkpoints import tab_start_stage
 
-    assert tab_start_stage("7. Haemodynamics") == "build_haemodynamic_model"
+    assert tab_start_stage("6. Haemodynamics") == "build_haemodynamic_model"
     assert tab_start_stage("5. Diameters") == "assign_diameters"
 
 
@@ -450,13 +492,19 @@ def test_frozen_checkpoints_do_not_record(tmp_path):
     )
 
 
-def test_output_dir_from_prefix_rejects_a_bare_filename():
-    from haemolynx.gui.stage_checkpoints import output_dir_from_prefix
+def test_the_output_folder_is_unset_when_it_would_be_the_working_directory():
+    """Pickles are deleted from it: a cleared picker is the working
+    directory, and must not be taken for the run's folder."""
+    from haemolynx.gui.stage_checkpoints import output_dir_from_settings
 
-    assert output_dir_from_prefix(None) is None
-    assert output_dir_from_prefix(".") is None
-    assert output_dir_from_prefix("stack") is None
-    assert output_dir_from_prefix(Path("out") / "stack") == Path("out")
+    assert output_dir_from_settings(None) is None
+    assert output_dir_from_settings({}) is None
+    assert output_dir_from_settings({"output_dir": None}) is None
+    assert output_dir_from_settings({"output_dir": "."}) is None
+    assert output_dir_from_settings({"output_dir": "  "}) is None
+    assert output_dir_from_settings({"output_dir": Path.cwd()}) is None
+    assert output_dir_from_settings({"output_dir": "stack"}) == Path("stack")
+    assert output_dir_from_settings({"output_dir": Path("out") / "stack"}) == Path("out") / "stack"
     checkpoints = StageCheckpoints()
     assert checkpoints.plan_restore("1. Input") is None
 
@@ -571,7 +619,7 @@ def test_clear_looks_for_checkpoints_under_the_input_stem_they_are_named_with(
     output_dir.mkdir()
     settings = {
         "input_path": tmp_path / "HaemoLynx_image.tif",
-        "vtk_output_prefix": tmp_path / "out" / "stack",
+        "output_dir": tmp_path / "out",
     }
     ours = checkpoint_pickle_path(output_dir, "HaemoLynx_image", "build_network")
     ours.write_bytes(b"c")
@@ -587,11 +635,43 @@ def test_clear_looks_for_checkpoints_under_the_input_stem_they_are_named_with(
         **settings,
         "input_path": None,
         "use_ilastik_segmentation": True,
-        "ilastik_unsegmented_image_path": tmp_path / "raw.tif",
+        "raw_image_path": tmp_path / "raw.tif",
         "ilastik_output_dir": tmp_path / "seg",
         "ilastik_output_suffix": ".h5",
     }
     assert stems_for_cached_artefacts(ilastik) == ("raw_segmented",)
+
+
+def test_a_synthetic_run_names_and_clears_its_checkpoints_after_its_template(tmp_path):
+    """A synthetic run has no segmented input: its pickles carry the one
+    stem every output of the run does, ``{template stem}_synthetic``, and
+    Clear removes those, never an image run's left in the same folder by
+    a stale input_path."""
+    from haemolynx.gui.stage_checkpoints import (
+        discard_cached_artefacts_for_settings,
+        stems_for_cached_artefacts,
+    )
+
+    settings = {
+        "network_source": "synthetic",
+        "synthetic_template_path": tmp_path / "stack_a.haemorun",
+        "input_path": tmp_path / "stack.tif",  # left from an image run, not read
+        "output_dir": tmp_path / "out",
+    }
+    checkpoints = StageCheckpoints()
+    results = built()
+    results.stage_finished("build_network", network(a_graph()))
+    checkpoint = checkpoints.record("build_network", _group("build_network", "3. Graph"), results, settings=settings)
+
+    ours = checkpoint_pickle_path(tmp_path / "out", "stack_a_synthetic", "build_network")
+    assert checkpoint.pickle_path == ours and ours.is_file()
+    image_runs = checkpoint_pickle_path(tmp_path / "out", "stack", "build_network")
+    image_runs.write_bytes(b"an image run's")
+    assert stems_for_cached_artefacts(settings) == ("stack_a_synthetic",)
+    assert discard_cached_artefacts_for_settings(settings) == (ours,)
+    assert not ours.is_file() and image_runs.is_file()
+    # With no template chosen there is no stem: nothing is named, nothing cleared.
+    assert stems_for_cached_artefacts({**settings, "synthetic_template_path": None}) == ()
 
 
 # --- a run from a tab starts from, and leaves, the earlier tabs as they were ---
@@ -653,7 +733,7 @@ def test_run_from_replays_only_stages_ahead_of_the_start(tmp_path):
         ("skeletonise", "2. Skeletonise"),
         ("build_network", "3. Graph"),
         ("assign_boundaries", "4. Boundaries"),
-        ("build_haemodynamic_model", "7. Haemodynamics"),  # no assign_diameters
+        ("build_haemodynamic_model", "6. Haemodynamics"),  # no assign_diameters
     ):
         checkpoints.record(stage, _group(stage, title), results, settings=settings)
 
@@ -671,7 +751,7 @@ def test_a_plan_can_keep_the_later_work_until_the_run_is_known_to_start(tmp_path
     then fails its checks used to have thrown away every later tab's work."""
     settings = _settings(tmp_path)
     (tmp_path / "out").mkdir()
-    checkpoints, _ = _through_solve(tmp_path, settings)
+    checkpoints, _ = _through_post_processing(tmp_path, settings)
     recorded = checkpoints.stages
 
     plan = checkpoints.plan_run_from("8. Perturbations", settings=settings, drop=False)
@@ -683,7 +763,6 @@ def test_a_plan_can_keep_the_later_work_until_the_run_is_known_to_start(tmp_path
     checkpoints.drop_from("build_haemodynamic_model")
     assert checkpoints.stages == (
         "skeletonise", "build_network", "assign_boundaries", "assign_diameters",
-        "post_process",
     )
 
     regenerate = checkpoints.plan_regenerate(a_graph(), settings=settings, drop=False)
@@ -699,13 +778,13 @@ def test_a_run_from_leaves_the_pipelines_own_skeleton_to_the_pipeline(tmp_path):
     (tmp_path / "out").mkdir()
     skeleton_path = skeleton_resume_path(tmp_path / "out", "stack")
 
-    checkpoints, _ = _through_solve(tmp_path, settings)
-    checkpoints.plan_run_from("7. Haemodynamics", settings=settings)
+    checkpoints, _ = _through_post_processing(tmp_path, settings)
+    checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
     assert skeleton_path.is_file()
     assert skeleton_path in checkpoints.session_artefact_paths  # written by the resume
 
-    checkpoints, _ = _through_solve(tmp_path, settings)
-    checkpoints.plan_run_from("7. Haemodynamics", settings=settings)
+    checkpoints, _ = _through_post_processing(tmp_path, settings)
+    checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
     assert skeleton_path.is_file()
     assert skeleton_path not in checkpoints.session_artefact_paths  # already there
 
@@ -713,7 +792,7 @@ def test_a_run_from_leaves_the_pipelines_own_skeleton_to_the_pipeline(tmp_path):
 # --- Regenerate after a hand edit --------------------------------------------
 
 
-def _through_solve(tmp_path, settings):
+def _through_post_processing(tmp_path, settings):
     checkpoints = StageCheckpoints()
     results = built(a_graph(resistance=1.0))
     skeleton = np.zeros((2, 3, 4), dtype=bool)
@@ -729,7 +808,7 @@ def _through_solve(tmp_path, settings):
         settings=settings,
     )
     for stage in ("build_network", "assign_boundaries", "assign_diameters",
-                  "post_process", "build_haemodynamic_model", "solve"):
+                  "build_haemodynamic_model", "solve", "post_process"):
         checkpoints.record(stage, _group(stage), results, settings=settings)
     return checkpoints, skeleton
 
@@ -740,7 +819,7 @@ def test_regenerate_hands_over_the_edited_graph_instead_of_rebuilding(tmp_path):
     over {stem}_graph.pkl. It is handed the edit instead."""
     settings = _settings(tmp_path)
     (tmp_path / "out").mkdir()
-    checkpoints, skeleton = _through_solve(tmp_path, settings)
+    checkpoints, skeleton = _through_post_processing(tmp_path, settings)
     edited = a_graph(resistance=1.0)
     edited.add_edge(0, 3, voxels=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
 
@@ -760,7 +839,7 @@ def test_regenerate_forgets_the_checkpoints_made_before_the_edit(tmp_path):
     one of those tabs must not continue the unedited network."""
     settings = _settings(tmp_path)
     (tmp_path / "out").mkdir()
-    checkpoints, _ = _through_solve(tmp_path, settings)
+    checkpoints, _ = _through_post_processing(tmp_path, settings)
 
     checkpoints.plan_regenerate(a_graph(), settings=settings)
 
@@ -775,16 +854,19 @@ def test_regenerate_needs_boundaries_first(tmp_path):
     assert checkpoints.plan_regenerate(a_graph(), settings=settings) is None
 
 
-# --- Post processing, between Diameters and Haemodynamics ------------------------
+# --- Post processing, between Haemodynamics and Perturbations --------------------
 
 
-def test_post_processing_sits_between_diameters_and_haemodynamics():
-    assert previous_tab("6. Post processing") == "5. Diameters"
-    assert previous_tab("7. Haemodynamics") == "6. Post processing"
-    assert tab_start_stage("6. Post processing") == "post_process"
-    assert tab_end_stage("6. Post processing") == "post_process"
-    # A run from Haemodynamics starts from the edited network, not Diameters'.
-    assert revert_target_stage("7. Haemodynamics") == "post_process"
+def test_post_processing_sits_between_haemodynamics_and_perturbations():
+    assert previous_tab("6. Haemodynamics") == "5. Diameters"
+    assert previous_tab("7. Post processing") == "6. Haemodynamics"
+    assert previous_tab("8. Perturbations") == "7. Post processing"
+    assert tab_start_stage("7. Post processing") == "post_process"
+    assert tab_end_stage("7. Post processing") == "post_process"
+    # The network is edited solved: Post processing follows the solve.
+    assert revert_target_stage("7. Post processing") == "solve"
+    # A run from Perturbations starts from the edited, re-solved network.
+    assert revert_target_stage("8. Perturbations") == "post_process"
 
 
 def _boundaries_output(graph):
@@ -825,6 +907,32 @@ def test_the_large_vessel_hand_off_nodes_reach_a_resumed_run(tmp_path):
     assert plan.resume.inlet_nodes == (0,) and plan.resume.outlet_nodes == (3,)
 
 
+def test_a_boundaries_run_with_the_masks_off_carries_none_of_an_earlier_runs():
+    """Regression: the Boundaries checkpoint took masks carried from an
+    earlier one whenever its own output had none, so a run from Boundaries
+    with the masks switched off still resumed later stages with the old masks;
+    and it read the hand-off nodes only while it drew boundary nodes."""
+    from dataclasses import replace
+
+    graph = a_graph()
+    results = ResultLayers()
+    first = replace(
+        _boundaries_output(graph),
+        large_arteriole_mask=np.ones((2, 3, 4), dtype=bool),
+        large_venule_mask=np.zeros((2, 3, 4), dtype=bool),
+    )
+    checkpoints = StageCheckpoints()
+    checkpoints.record("assign_boundaries", results.stage_finished("assign_boundaries", first), results, output=first)
+    assert checkpoints.get("assign_boundaries").large_arteriole_mask is not None
+
+    again = _boundaries_output(graph)  # masks off now: none on the output
+    checkpoints.record("assign_boundaries", _group("assign_boundaries"), results, output=again)
+
+    record = checkpoints.get("assign_boundaries")
+    assert record.large_arteriole_mask is None and record.large_venule_mask is None
+    assert record.large_arteriole_boundary_nodes == (1,) and record.large_venule_boundary_nodes == (2,)
+
+
 def test_the_thick_vessel_region_reaches_a_resumed_run(tmp_path):
     """Where post_process makes a hand-drawn vessel's bridge, when the resumed
     run loads its skeleton rather than making it."""
@@ -845,19 +953,321 @@ def test_the_thick_vessel_region_reaches_a_resumed_run(tmp_path):
     assert plan.resume.thick_vessel_mask is thick
 
 
-def test_regenerate_from_post_processing_keeps_diameters_and_drops_what_came_after(tmp_path):
+def test_regenerate_from_post_processing_keeps_haemodynamics_and_drops_what_came_after(tmp_path):
     settings = _settings(tmp_path)
     (tmp_path / "out").mkdir()
-    checkpoints, _skeleton = _through_solve(tmp_path, settings)
+    checkpoints, _skeleton = _through_post_processing(tmp_path, settings)
     edited = a_graph(resistance=1.0)
 
     plan = checkpoints.plan_regenerate(
         edited, settings=settings, start_from="post_process", drop=False
     )
     assert plan.start_from == "post_process" and plan.resume.start_from == "post_process"
-    assert stages_before("post_process")[-1] == "assign_diameters"
+    assert stages_before("post_process")[-1] == "solve"
 
     checkpoints.drop_from(plan.start_from)
     assert checkpoints.stages == (
-        "skeletonise", "build_network", "assign_boundaries", "assign_diameters"
+        "skeletonise", "build_network", "assign_boundaries", "assign_diameters",
+        "build_haemodynamic_model", "solve",
     )
+
+
+@pytest.mark.parametrize(
+    "read_as, skips_fwhm", [("endothelial", False), ("plasma_column", True), (None, True)]
+)
+def test_run_from_haemodynamics_reads_the_stain_the_run_resolved(tmp_path, read_as, skips_fwhm):
+    """With raw_image_stain auto, whether FWHM was in use -- and so whether
+    do_fwhm_measurement must be turned off to keep its approvals -- is what
+    the run read the stain as, kept on the checkpoint's graph; the setting
+    alone said FWHM for every auto run."""
+    checkpoints = StageCheckpoints()
+    results = built()
+    settings = _settings(tmp_path)
+    settings.update(
+        measure_diameters_from_raw_image=True,
+        raw_image_path=tmp_path / "raw.tif",
+        raw_image_stain="auto",
+    )
+    (tmp_path / "out").mkdir()
+    G = a_graph()
+    if read_as is not None:
+        G.graph["raw_image_stain"] = read_as
+    results.stage_finished("build_network", network(G))
+    for stage, title in (
+        ("build_network", "3. Graph"),
+        ("assign_boundaries", "4. Boundaries"),
+        ("assign_diameters", "5. Diameters"),
+    ):
+        checkpoints.record(stage, _group(stage, title), results, settings=settings)
+
+    plan = checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
+
+    assert ("do_fwhm_measurement" in plan.skip_settings) is skips_fwhm
+
+
+def test_run_from_haemodynamics_without_a_raw_image_keeps_fwhm_measurement(tmp_path):
+    """measure_diameters_from_raw_image is out of effect without a raw image
+    (the diameter chain starts at the mask), so FWHM was not in use and
+    there are no FWHM diameters for do_fwhm_measurement to keep."""
+    checkpoints = StageCheckpoints()
+    results = built()
+    settings = _settings(tmp_path)
+    settings.update(measure_diameters_from_raw_image=True, raw_image_path=None)
+    (tmp_path / "out").mkdir()
+    results.stage_finished("build_network", network(a_graph()))
+    for stage, title in (
+        ("build_network", "3. Graph"),
+        ("assign_boundaries", "4. Boundaries"),
+        ("assign_diameters", "5. Diameters"),
+    ):
+        checkpoints.record(stage, _group(stage, title), results, settings=settings)
+
+    plan = checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
+
+    assert "do_fwhm_measurement" not in plan.skip_settings
+
+
+# --- what Post processing leaves reaches the next regenerate -----------------
+
+
+def test_a_regenerate_resumes_with_the_boundary_lists_post_processing_left_and_the_small_masks():
+    """Post processing adds and drops arteriole/venule boundary nodes where
+    the edits changed the network, judged against the small masks the
+    Boundaries stage's labelling read. The panel's next Regenerate on that
+    tab resumes the run from these checkpoints, so they hand on the lists
+    post processing left -- not Boundaries' own, which would undo the first
+    round's -- and those small masks, drawn only by Boundaries."""
+    from haemolynx.gui.results import BOUNDARY_NODES, MASK_LAYERS
+
+    checkpoints = StageCheckpoints()
+    results = built()
+    small_arteriole = np.zeros((4, 4, 4), dtype=np.uint8)
+    small_venule = np.ones((4, 4, 4), dtype=np.uint8)
+    boundaries_group = StageLayers(
+        stage="assign_boundaries",
+        title="4. Boundaries",
+        layers=(
+            LayerSpec(
+                kind="points", name=BOUNDARY_NODES, data=np.zeros((4, 3)),
+                features={
+                    "role": np.array(
+                        ["inlet", "outlet", "arteriole_boundary", "venule_boundary"], dtype=object
+                    ),
+                    "node_id": np.array([0, 3, 1, 2], dtype=object),
+                },
+            ),
+            LayerSpec(kind="image", name=MASK_LAYERS["small_arteriole_mask"], data=small_arteriole),
+            LayerSpec(kind="image", name=MASK_LAYERS["small_venule_mask"], data=small_venule),
+        ),
+    )
+    checkpoints.record(
+        "assign_boundaries", boundaries_group, results,
+        output=SimpleNamespace(large_arteriole_boundary_nodes=[5], large_venule_boundary_nodes=[6]),
+    )
+    checkpoints.record("solve", _group("solve"), results)
+    left = {
+        "inlet_nodes": [0], "outlet_nodes": [3],
+        "arteriole_boundary_nodes": [1, 9], "venule_boundary_nodes": [],
+        "large_arteriole_boundary_nodes": [5], "large_venule_boundary_nodes": [6],
+    }
+    checkpoints.record(
+        "post_process", _group("post_process"), results,
+        output=SimpleNamespace(post_processed={"edited_vessels": 1, "boundary_nodes": left}),
+    )
+    checkpoints.record("export_results", _group("export_results"), results)
+
+    plan = checkpoints.plan_regenerate("edited-graph", start_from="post_process", drop=False)
+
+    assert plan.resume.arteriole_boundary_nodes == (1, 9)
+    assert plan.resume.venule_boundary_nodes == ()
+    assert plan.resume.large_arteriole_boundary_nodes == (5,)
+    assert plan.resume.small_arteriole_mask is small_arteriole
+    assert plan.resume.small_venule_mask is small_venule
+    # Before post processing ran, the solve's checkpoint held Boundaries' own.
+    assert checkpoints.get("solve").arteriole_boundary_nodes == (1,)
+
+
+# --- a loaded run's skeleton on disk is its own -------------------------------
+
+
+def _skeleton_groups(skeleton: np.ndarray) -> list[StageLayers]:
+    return [
+        StageLayers(
+            stage="skeletonise",
+            title="2. Skeletonise",
+            layers=(LayerSpec(kind="labels", name=SKELETON, data=skeleton, scale=(1.0, 1.0, 1.0)),),
+        )
+    ]
+
+
+def test_a_skeleton_another_run_wrote_since_is_replaced_by_the_runs_own(tmp_path):
+    """A loaded run's Run from this stage loads {stem}_skeleton.npy. Any file
+    there was trusted: a later run in the same folder had rewritten it, and the
+    loaded run was rebuilt from that run's skeleton."""
+    from haemolynx.gui.stage_checkpoints import ensure_skeleton_artefact
+
+    other = np.zeros((5, 5, 5), dtype=bool)
+    other[2, 2, :] = True
+    np.save(tmp_path / "input_skeleton.npy", other)
+    own = np.zeros((5, 5, 5), dtype=bool)
+    own[:, 2, 2] = True
+
+    path = ensure_skeleton_artefact(_skeleton_groups(own), tmp_path, "input")
+
+    assert path == skeleton_resume_path(tmp_path, "input")
+    assert np.array_equal(np.load(path), own)
+
+    # Another shape is another skeleton too.
+    np.save(path, np.zeros((5, 5, 6), dtype=bool))
+    assert np.array_equal(np.load(ensure_skeleton_artefact(_skeleton_groups(own), tmp_path, "input")), own)
+
+
+def test_a_skeleton_on_disk_that_is_the_runs_own_or_with_none_to_compare_is_left_alone(tmp_path):
+    import os
+
+    from haemolynx.gui.stage_checkpoints import ensure_skeleton_artefact
+
+    own = np.zeros((5, 5, 5), dtype=bool)
+    own[:, 2, 2] = True
+    path = skeleton_resume_path(tmp_path, "input")
+    np.save(path, own.astype(np.uint8))  # the same voxels, saved as another type
+    old_ns = path.stat().st_mtime_ns - 60_000_000_000
+    os.utime(path, ns=(old_ns, old_ns))
+
+    assert ensure_skeleton_artefact(_skeleton_groups(own), tmp_path, "input") == path
+    assert path.stat().st_mtime_ns == old_ns
+    assert ensure_skeleton_artefact([_group("skeletonise")], tmp_path, "input") == path
+    assert path.stat().st_mtime_ns == old_ns
+    assert ensure_skeleton_artefact([_group("skeletonise")], tmp_path, "missing") is None
+
+
+def test_a_checkpoint_not_keeping_its_output_still_reads_its_boundary_nodes(tmp_path):
+    """A batch keeps no stage outputs (it never resumes), but its .haemorun
+    still needs the large-vessel hand-off nodes only the output carries."""
+    graph = a_graph()
+    results = ResultLayers()
+    output = _boundaries_output(graph)
+    group = results.stage_finished("assign_boundaries", output)
+    from haemolynx.pipeline.stages import SkeletonisedVolume
+
+    checkpoints = StageCheckpoints()
+    volume = SkeletonisedVolume(
+        image=np.zeros((2, 3, 4)), skeleton=np.zeros((2, 3, 4), dtype=bool),
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0),
+        output_dir=tmp_path / "out",
+    )
+    checkpoints.record("skeletonise", _group("skeletonise"), results, output=volume)
+    assert checkpoints.get("skeletonise").output is not None  # kept by default
+    checkpoints.record("skeletonise", _group("skeletonise"), results, output=volume, keep_output=False)
+    checkpoints.record("assign_boundaries", group, results, output=output, keep_output=False)
+
+    assert checkpoints.get("skeletonise").output is None
+    recorded = checkpoints.get("assign_boundaries")
+    assert recorded.large_arteriole_boundary_nodes == (1,)
+    assert recorded.large_venule_boundary_nodes == (2,)
+
+
+@pytest.mark.parametrize(
+    "now, starts_at",
+    [
+        ({"boundary_handling": "leave_unsolved"}, "6. Haemodynamics"),
+        ({"boundary_handling": "remove_disconnected", "run_haemodynamics": True,
+          "open_end_model": "closed"}, "5. Diameters"),
+    ],
+)
+def test_a_run_from_haemodynamics_starts_at_diameters_when_its_calibration_sample_changed(
+    tmp_path, now, starts_at
+):
+    """The Diameters stage samples its image calibrations (blur, wall, decoy
+    check) from the vessels the network handling keeps. Changing
+    boundary_handling or open_end_model and running from Haemodynamics kept
+    the old sample, where a fresh run takes the new one: the run starts at
+    Diameters instead, and says why."""
+    from haemolynx.gui.stage_checkpoints import restore_message
+    from haemolynx.pipeline.stages import CALIBRATION_SAMPLE
+
+    settings = _settings(tmp_path)
+    (tmp_path / "out").mkdir()
+    checkpoints, *_rest = _record_with_outputs(tmp_path, settings)
+    measured = built(a_graph(resistance=1.0))
+    measured._graph.graph[CALIBRATION_SAMPLE] = ["leave_unsolved"]
+    checkpoints.record("assign_diameters", _group("assign_diameters"), measured, settings=settings)
+
+    plan = checkpoints.plan_run_from("6. Haemodynamics", settings={**settings, **now})
+
+    assert plan.tab_title == starts_at
+    if starts_at == "5. Diameters":
+        assert plan.start_from == "assign_diameters"
+        assert "leave_unsolved keeps" in restore_message(plan)
+        assert "remove_disconnected / closed keeps" in restore_message(plan)
+    else:
+        assert plan.start_from == "build_haemodynamic_model" and plan.note == ""
+
+
+def test_a_run_from_replaces_a_skeleton_that_is_not_the_runs_own(tmp_path):
+    """After Load run, a later run's skeleton left in the folder was loaded
+    instead of the loaded run's: the graph was built from another skeleton
+    than the one on screen. It is replaced by the run's own; the run's own
+    is left alone."""
+    from haemolynx.gui.stage_checkpoints import ensure_skeleton_artefact
+
+    settings = _settings(tmp_path)
+    (tmp_path / "out").mkdir()
+    skeleton_path = skeleton_resume_path(tmp_path / "out", "stack")
+    checkpoints, skeleton = _through_post_processing(tmp_path, settings)
+    later = np.zeros_like(skeleton)
+    later[0, :, 1] = True
+    np.save(skeleton_path, later)
+
+    checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
+    assert np.array_equal(np.load(skeleton_path), skeleton)
+    assert not skeleton_path.with_name(f"{skeleton_path.name}.part").exists()
+
+    groups = [checkpoints.get("skeletonise").group]
+    before = skeleton_path.stat().st_mtime_ns
+    assert ensure_skeleton_artefact(groups, tmp_path / "out", "stack") == skeleton_path
+    assert skeleton_path.stat().st_mtime_ns == before  # its own: not written again
+
+    skeleton_path.write_bytes(b"not a skeleton")
+    assert ensure_skeleton_artefact(groups, tmp_path / "out", "stack") == skeleton_path
+    assert np.array_equal(np.load(skeleton_path), skeleton)
+
+
+def test_a_resumed_skeleton_is_written_with_the_grid_it_was_made_on(tmp_path):
+    """Written alone, the resumed skeleton had no record: the run loading it
+    checked only its shape, and took one cut from a box moved since, of the
+    same size."""
+    from haemolynx.gui.stage_checkpoints import skeleton_record_path
+    from haemolynx.io.crop import CropBox
+    from haemolynx.pipeline.stages import _check_saved_skeleton_grid, _saved_skeleton_record
+
+    settings = _settings(tmp_path)
+    (tmp_path / "out").mkdir()
+    checkpoints = StageCheckpoints()
+    results = built(a_graph(resistance=1.0))
+    skeleton = np.zeros((2, 3, 4), dtype=bool)
+    skeleton[1, 1, :] = True
+    box = CropBox((0, 0, 0), (2, 3, 4), (2, 10, 10))
+    checkpoints.record(
+        "skeletonise",
+        StageLayers(
+            stage="skeletonise", title="2. Skeletonise",
+            layers=(LayerSpec(kind="labels", name=SKELETON, data=skeleton, scale=(1.0, 1.0, 1.0)),),
+        ),
+        results, settings=settings, output=SimpleNamespace(crop=box, downsample=None),
+    )
+    for stage in ("build_network", "assign_boundaries", "assign_diameters",
+                  "build_haemodynamic_model", "solve", "post_process"):
+        checkpoints.record(stage, _group(stage), results, settings=settings)
+    assert checkpoints.get("skeletonise").skeleton_grid["crop"] == {
+        "start_zyx": [0, 0, 0], "stop_zyx": [2, 3, 4],
+    }
+
+    checkpoints.plan_run_from("6. Haemodynamics", settings=settings)
+    skeleton_path = skeleton_resume_path(tmp_path / "out", "stack")
+    record = _saved_skeleton_record(skeleton_record_path(tmp_path / "out", "stack"), skeleton_path)
+    assert record["crop"] == {"start_zyx": [0, 0, 0], "stop_zyx": [2, 3, 4]} and record["downsample"] is None
+    _check_saved_skeleton_grid(skeleton_path, skeleton.shape, skeleton.shape, record, box, None)
+    moved = CropBox((0, 5, 0), (2, 8, 4), (2, 10, 10))
+    with pytest.raises(ValueError, match="crop_on_import"):
+        _check_saved_skeleton_grid(skeleton_path, skeleton.shape, skeleton.shape, record, moved, None)

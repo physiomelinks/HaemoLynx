@@ -16,13 +16,21 @@ Which vessels are blocked is chosen one of two ways:
   each vessel independently, so 10% of 50 vessels is always 5.
 * ``vessel_ids`` -- listed vessels, by the ``branchID`` the vessels layer's
   hover tooltip shows (the vessel's position in the graph's edge order), or
-  as ``[u, v, key]``.
+  as ``[u, v, key]``. The panel writes each as ``[branchID, u, v, key]``, so
+  one listed on a network since built again (its branchIDs naming other
+  vessels) is refused rather than blocking another vessel.
 
-After the perturbed network is re-solved, :func:`compare_block_to_baseline`
-sets its flows against the baseline's: total flow and equivalent resistance,
-how many vessels (and how much length) lost most of their flow, how many
-reversed, how much each outlet still drains, the transit-time distribution,
-and all of it per branch order.
+After the perturbed network is re-solved, its *stopped* vessels -- the
+blocked ones and, once those are taken out, every vessel no inlet-to-outlet
+path runs along, which is fed only through a block (:func:`stopped_vessels`)
+-- have their flow set to exactly 0 (:func:`zero_stopped_vessel_flows`). What
+the solve left there is the block's leak, a millionth of the vessel's flow at
+the default factor, far above the floor the statistics count a vessel as
+carrying flow by; the pressures stay, since the drop across a block is real.
+Then :func:`compare_block_to_baseline` sets its flows against the baseline's:
+total flow and equivalent resistance, how many vessels (and how much length)
+lost most of their flow, how many reversed, how much each outlet still drains,
+the transit-time distribution, and all of it per branch order.
 
 One random draw is one outcome: which vessels a 10% block happens to hit can
 matter as much as the 10%. ``capillary_block_replicates`` draws the block that
@@ -39,6 +47,7 @@ import networkx as nx
 import numpy as np
 
 from haemolynx.haemodynamics.poiseuille import set_edge_resistance
+from haemolynx.haemodynamics.red_cells import DEFAULT_RED_CELL_VOLUME_FL
 
 __all__ = [
     "BLOCK_SELECTIONS",
@@ -48,7 +57,9 @@ __all__ = [
     "compare_block_to_baseline",
     "replicate_seeds",
     "resolve_blocked_vessels",
+    "stopped_vessels",
     "summarise_block_replicates",
+    "zero_stopped_vessel_flows",
 ]
 
 #: The two ways of choosing what to block.
@@ -222,6 +233,19 @@ def _edge_index(vessel_id: Any, edges: list, position: Mapping) -> int:
                 f"vessel branchID {index} is not in this network (0 to {len(edges) - 1})"
             )
         return index
+    if isinstance(vessel_id, (list, tuple)) and len(vessel_id) == 4:
+        # [branchID, u, v, key]: the vessel the panel saw at that branchID.
+        # A network built again since numbers its vessels anew.
+        index = _edge_index(vessel_id[0], edges, position)
+        listed = tuple(_hashable(part) for part in vessel_id[1:])
+        u, v, key = edges[index][:3]
+        if listed not in ((u, v, key), (v, u, key)):
+            raise ValueError(
+                f"vessel branchID {index} was the vessel {list(listed)} (u, v, key) when it "
+                f"was listed and is {[u, v, key]} in this network: it has been built again "
+                "since, and its branchIDs name other vessels. List the vessels to block again"
+            )
+        return index
     if isinstance(vessel_id, (list, tuple)) and len(vessel_id) == 3:
         # A tuple node id read back from a config file arrives as a list.
         u, v, key = (_hashable(part) for part in vessel_id)
@@ -283,6 +307,91 @@ def _net_flow_into(G: nx.MultiGraph, node: Any) -> float:
     return total
 
 
+#: The flux heterogeneity rows the block comparison reports on the baseline
+#: and the blocked network (``<name>_baseline`` / ``<name>_blocked``): the
+#: statistic's row, and the summary's name for it.
+FLUX_HETEROGENEITY_SUMMARY_ROWS: tuple[tuple[str, str], ...] = (
+    ("Capillary Flow CV", "capillary_flow_cv"),
+    ("Capillary Velocity CV", "capillary_velocity_cv"),
+    ("Vessel Flow CV", "vessel_flow_cv"),
+    ("Vessel Velocity CV", "vessel_velocity_cv"),
+    ("Capillary Red Cell Flux CV", "capillary_red_cell_flux_cv"),
+    ("Capillary Red Cell Velocity CV", "capillary_red_cell_velocity_cv"),
+    ("Vessel Red Cell Flux CV", "vessel_red_cell_flux_cv"),
+    ("Vessel Red Cell Velocity CV", "vessel_red_cell_velocity_cv"),
+    ("Vessels Carrying Flow", "vessels_carrying_flow"),
+    ("Capillaries Carrying Flow", "capillaries_carrying_flow"),
+    ("Flowing Vessel Length (microns)", "flowing_vessel_length_um"),
+    ("Flowing Vessel Volume (micron³)", "flowing_vessel_volume_um3"),
+    ("Flowing Capillary Length (microns)", "flowing_capillary_length_um"),
+    ("Flowing Capillary Volume (micron³)", "flowing_capillary_volume_um3"),
+)
+
+
+def stopped_vessels(
+    G: nx.MultiGraph, inlets: Sequence[Any], outlets: Sequence[Any]
+) -> list[tuple[Any, Any, Any, dict]]:
+    """The vessels of a blocked network that carry no perfusion, as
+    ``(u, v, key, data)`` in graph edge order: the blocked ones and, given
+    inlets and outlets, every vessel no inlet-to-outlet path runs along once
+    those are taken out -- fed only through a block, it carries the block's
+    leak and nothing else. Read from :data:`BLOCK_EDGE_ATTRIBUTE` and the
+    network's shape, never from the flows.
+
+    The open ends the baseline's solve gave a boundary condition (kept on
+    the graph, :mod:`haemolynx.haemodynamics.open_ends`) can be either, as
+    they are when the solve marks its vessels: a vessel draining through
+    one is perfused."""
+    from haemolynx.graph.connectivity import inlet_to_outlet_vessels
+    from haemolynx.haemodynamics.open_ends import conditions_on_graph
+
+    edges = list(G.edges(keys=True, data=True))
+    blocked = {(u, v, k) for u, v, k, d in edges if d.get(BLOCK_EDGE_ATTRIBUTE) == "blocked"}
+    perfused = None
+    if inlets and outlets:
+        opened = conditions_on_graph(G).nodes
+        perfused = inlet_to_outlet_vessels(
+            nx.restricted_view(G, [], blocked), [*inlets, *opened], [*outlets, *opened]
+        )
+    return [
+        (u, v, k, d)
+        for u, v, k, d in edges
+        if (u, v, k) in blocked or (perfused is not None and (u, v, k) not in perfused)
+    ]
+
+
+def zero_stopped_vessel_flows(
+    G: nx.MultiGraph, inlets: Sequence[Any], outlets: Sequence[Any]
+) -> list[tuple[Any, Any, Any]]:
+    """Set ``flow_abs`` and ``flow_signed`` to exactly 0.0 (``flow_abs_log10``
+    to match) on every stopped vessel of the solved, blocked network *G*
+    (:func:`stopped_vessels`), and return those vessels as ``(u, v, key)``.
+
+    What the solve left on them is the block's leak: at the default factor a
+    millionth of the vessel's flow, far above the floor the statistics count
+    a vessel as carrying flow by (a billionth of the network's largest), so
+    left in, a blocked vessel and every vessel fed only through it would
+    count as carrying flow, with a transit time near infinity. The pressures
+    stay as solved: ``pressure_drop`` across a block is real (nearly the whole
+    drop between the two routes it joins), and ``pressure_u`` /
+    ``pressure_v`` are the solve's. Only the attributes a solve wrote are
+    touched, so a vessel never solved is left alone; every write rebinds a
+    whole attribute, as a perturbation's shallow graph copy requires.
+    """
+    from haemolynx.haemodynamics.resistance import flow_abs_log10_value
+
+    zero = {"flow_signed": 0.0, "flow_abs": 0.0, "flow_abs_log10": flow_abs_log10_value(0.0)}
+    stopped = []
+    for u, v, key, data in stopped_vessels(G, inlets, outlets):
+        stopped.append((u, v, key))
+        if "flow_signed" not in data:
+            continue
+        for name, value in zero.items():
+            if name in data:
+                data[name] = value
+    return stopped
+
+
 def _outlet_flows(G: nx.MultiGraph, outlets: Iterable[Any]) -> dict:
     """Flow draining out of the network at each outlet node."""
     return {outlet: _net_flow_into(G, outlet) for outlet in outlets if outlet in G}
@@ -295,6 +404,7 @@ def compare_block_to_baseline(
     inlet_nodes: Iterable[Any],
     outlet_nodes: Iterable[Any],
     hypoperfusion_fraction: float = 0.5,
+    red_cell_volume_fl: float = DEFAULT_RED_CELL_VOLUME_FL,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """How the blocked network's flow differs from the baseline's.
 
@@ -303,11 +413,18 @@ def compare_block_to_baseline(
     flow, and *reversed* when its flow runs the other way (both only for
     vessels that carried flow at baseline, and not counting the blocked
     vessels themselves). Writes :data:`FLOW_CHANGE_EDGE_ATTRIBUTE` onto every
-    vessel of *blocked*.
+    vessel of *blocked*. The flux heterogeneity rows
+    (:data:`FLUX_HETEROGENEITY_SUMMARY_ROWS`) count red cells by
+    *red_cell_volume_fl* (the ``red_cell_volume_fl`` setting).
     """
+    from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE, contract_bridges
     from haemolynx.statistics.bifurcation import (
         _branch_order_sort_key,
         branch_order_label,
+    )
+    from haemolynx.statistics.flux_heterogeneity import (
+        CARRYING_FLOOR_FRACTION,
+        compute_flux_heterogeneity,
     )
     from haemolynx.statistics.transit_time import compute_transit_times
 
@@ -318,7 +435,7 @@ def compare_block_to_baseline(
         base_flows.append(abs(_signed_flow(data)))
     base_flows = np.asarray(base_flows, dtype=float)
     finite = base_flows[np.isfinite(base_flows)]
-    carrying_floor = 1e-9 * float(finite.max()) if finite.size else 0.0
+    carrying_floor = CARRYING_FLOOR_FRACTION * float(finite.max()) if finite.size else 0.0
 
     rows: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
@@ -383,9 +500,10 @@ def compare_block_to_baseline(
 
     q_before_total = total_inflow(baseline)
     q_after_total = total_inflow(blocked)
+    stopped = stopped_vessels(blocked, inlets, outlets)
     summary: dict[str, Any] = {
-        "total_inflow_baseline": q_before_total,
-        "total_inflow_blocked": q_after_total,
+        "total_inflow_baseline_m3_s": q_before_total,
+        "total_inflow_blocked_m3_s": q_after_total,
         "total_inflow_percent_change": (
             (q_after_total - q_before_total) / q_before_total * 100.0
             if q_before_total
@@ -397,6 +515,11 @@ def compare_block_to_baseline(
                 for _u, _v, _k, d in blocked.edges(keys=True, data=True)
                 if d.get(BLOCK_EDGE_ATTRIBUTE) == "blocked"
             )
+        ),
+        # The blocked vessels and every vessel fed only through one.
+        "stopped_vessels": len(stopped),
+        "stopped_vessel_length_um": float(
+            sum(float(d.get("length", 0.0) or 0.0) for _u, _v, _k, d in stopped)
         ),
         "hypoperfusion_threshold_fraction": float(hypoperfusion_fraction),
         "hypoperfused_vessels": hypoperfused,
@@ -412,17 +535,26 @@ def compare_block_to_baseline(
         "outlets_losing_half_their_flow": outlet_losing_half,
     }
 
-    # Transit times on copies: compute_transit_times writes per-vessel
+    # Transit times and flux heterogeneity on copies: both write per-vessel
     # attributes, and neither graph here should gain them from a comparison.
     for label, G in (("baseline", baseline), ("blocked", blocked)):
         G = G.copy()
         if label == "blocked":
-            # A blocked vessel's residual leak flow is not perfusion: left in,
-            # its near-infinite transit time swamps the mean and SD.
-            for _u, _v, _k, d in G.edges(keys=True, data=True):
-                if d.get(BLOCK_EDGE_ATTRIBUTE) == "blocked":
-                    d["flow_abs"] = 0.0
-        times = compute_transit_times(G, inlets, outlets)
+            # A blocked vessel's residual leak flow is not perfusion, nor is
+            # the leak through the vessels only a blocked one feeds: left in,
+            # their near-infinite transit times swamp the mean and SD, and
+            # they would count as carrying flow. A blocked network the
+            # pipeline solved carries these zeros already; one solved by
+            # hand does not, and this keeps the comparison right for it.
+            zero_stopped_vessel_flows(G, inlets, outlets)
+        # Measured as the statistics measure a network: each zero-resistance
+        # bridge's two ends one node, so its baseline rows are the CSV's.
+        measured, terminals_in, terminals_out = G, inlets, outlets
+        if any(d.get(IS_ZERO_RESISTANCE) for *_e, d in G.edges(data=True)):
+            measured, became = contract_bridges(G)
+            terminals_in = list(dict.fromkeys(became.get(n, n) for n in inlets))
+            terminals_out = list(dict.fromkeys(became.get(n, n) for n in outlets))
+        times = compute_transit_times(measured, terminals_in, terminals_out)
         for key, name in (
             ("Mean Transit Time (s)", "mean_transit_time_s"),
             ("Transit Time SD (s)", "transit_time_sd_s"),
@@ -433,6 +565,12 @@ def compare_block_to_baseline(
                 summary[f"{name}_{label}"] = times[key]
         if "Transit Time Status" in times:
             summary[f"transit_time_status_{label}"] = times["Transit Time Status"]
+        flux = compute_flux_heterogeneity(measured, red_cell_volume_fl=red_cell_volume_fl)
+        for key, name in FLUX_HETEROGENEITY_SUMMARY_ROWS:
+            if key in flux:
+                summary[f"{name}_{label}"] = flux[key]
+        if "Flux Heterogeneity Status" in flux:
+            summary[f"flux_heterogeneity_status_{label}"] = flux["Flux Heterogeneity Status"]
 
     by_order = []
     for label in sorted(rows, key=_branch_order_sort_key):
@@ -443,8 +581,8 @@ def compare_block_to_baseline(
                 "branch_order": label,
                 "vessels": row["vessels"],
                 "blocked": row["blocked"],
-                "baseline_mean_flow": before_sum / row["vessels"],
-                "blocked_mean_flow": after_sum / row["vessels"],
+                "baseline_mean_flow_m3_s": before_sum / row["vessels"],
+                "blocked_mean_flow_m3_s": after_sum / row["vessels"],
                 "mean_flow_percent_change": (
                     (after_sum - before_sum) / before_sum * 100.0 if before_sum else math.nan
                 ),

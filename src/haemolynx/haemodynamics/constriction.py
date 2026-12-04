@@ -39,6 +39,7 @@ import numpy as np
 
 from .poiseuille import (
     DIAMETER_SOURCE_MEASURED,
+    UNKNOWN_VESSEL_CLASS_LABELS,
     baseline_edge_diameter,
     edge_diameter_basis,
     positive_diameter_um,
@@ -46,6 +47,8 @@ from .poiseuille import (
     table_diameter_for_order,
 )
 from .viscosity import DEFAULT_HAEMATOCRIT, viscosity_for
+
+UNKNOWN_CAPILLARY_LABEL = UNKNOWN_VESSEL_CLASS_LABELS[2]
 
 #: Micrometres per metre. Diameters and lengths arrive in um and the resistance
 #: is wanted in SI, so the integral converts once, here.
@@ -56,11 +59,12 @@ UM_PER_M = 1.0e6
 
 
 def is_capillary_branch_order(branch_order: str | None) -> bool:
-    """Return True for capillary labels (B01, B02, ...)."""
+    """Return True for capillary labels (B01, B02, ...), and for the unknown
+    capillary of a run with global vessel masks (``Unknown_Cap``)."""
     if branch_order is None:
         return False
     label = str(branch_order).strip()
-    return label.startswith("B")
+    return label.startswith("B") or label == UNKNOWN_CAPILLARY_LABEL
 
 
 def resolve_generator(
@@ -327,7 +331,29 @@ def integrated_resistance(
         ],
         dtype=float,
     )
-    diameters = np.clip(diameters, a_min=1e-9, a_max=None)
+    return profile_resistance(
+        positions,
+        diameters,
+        viscosity_law=viscosity_law,
+        haematocrit=haematocrit,
+        diameter_basis=diameter_basis,
+    )
+
+
+def profile_resistance(
+    positions_um: np.ndarray,
+    diameters_um: np.ndarray,
+    *,
+    viscosity_law: str = "pries",
+    haematocrit: float = DEFAULT_HAEMATOCRIT,
+    diameter_basis: str = "plasma_column",
+) -> float:
+    """Resistance (Pa.s/m^3) of a vessel whose diameter is *diameters_um* at
+    *positions_um* along it (increasing, um): the trapezoidal integral of
+    ``128 * mu(d) / (pi * d^4)`` between them, *mu* from the configured law.
+    What :func:`integrated_resistance` integrates its sites' profile with, and
+    a measured profile (``pericyte_measurements``) too."""
+    diameters = np.clip(np.asarray(diameters_um, dtype=float), a_min=1e-9, a_max=None)
     viscosity = _viscosity_profile(
         diameters,
         viscosity_law=viscosity_law,
@@ -337,7 +363,7 @@ def integrated_resistance(
     diameters_m = diameters / UM_PER_M
     resistance_per_length = (128.0 * viscosity) / (np.pi * (diameters_m ** 4))
     integ = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-    return float(integ(resistance_per_length, x=positions / UM_PER_M))
+    return float(integ(resistance_per_length, x=np.asarray(positions_um, dtype=float) / UM_PER_M))
 
 
 # --- Applying a set of sites to a graph -------------------------------------
@@ -389,10 +415,21 @@ def apply_constriction_sites(
     ``pericyte_count_assigned`` and ``pericyte_centers_um``, so a later
     visualization or diagnostic can show where the model put them.
     """
+    from haemolynx.graph.prune import flow_is_undefined
+    from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
+
     results: dict[str, Any] = {"edges_set": 0, "used_fwhm_baseline": 0}
 
     for u, v, key, edge_data in graph.edges(keys=True, data=True):
+        if edge_data.get(IS_ZERO_RESISTANCE):
+            # A thick-vessel bridge: no branch order, no pericytes, and its
+            # resistance comes from apply_final_resistance_overrides.
+            continue
         branch_order = edge_data.get("branch_order")
+        if branch_order is None and flow_is_undefined(edge_data):
+            # In a piece no inlet and outlet reach: no branch order was
+            # assigned, and no flow runs whatever its resistance.
+            continue
         if branch_order is None:
             raise ValueError(
                 f"Edge ({u}, {v}, {key}) missing required 'branch_order' attribute."

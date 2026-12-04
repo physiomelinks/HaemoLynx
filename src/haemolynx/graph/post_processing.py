@@ -1,6 +1,6 @@
 """Post-processing a network by hand: junctions where four or more vessels meet.
 
-Pure graph logic behind the panel's "6. Post processing" tab -- no Qt, no
+Pure graph logic behind the panel's "7. Post processing" tab -- no Qt, no
 napari -- so every rule here is testable on a hand-built graph. A vessel is
 an edge and a junction a node, as everywhere else; a vessel's *branchID* is
 its position in ``G.edges(keys=True)``, the same index the viewer's hover
@@ -11,7 +11,9 @@ bring in line with the rest of the network (its length, branch order,
 diameter and thick-vessel bridge): each vessel it created or rewrote carries
 :data:`EDITED`, and the graph carries :data:`PENDING` -- set by a deletion
 too, which changes branch orders downstream of it without leaving a vessel
-to mark. :func:`has_pending_edits` asks; the stage clears both.
+to mark; the nodes a deletion took a vessel from are kept as
+:data:`TOUCHED`. :func:`has_pending_edits` asks, :func:`touched_nodes` says
+where the network changed; the stage clears all three.
 
 Three things a user can do at a junction of degree four or more:
 
@@ -34,56 +36,102 @@ with the mean diameter of the vessels already at its ends
 (:func:`mean_incident_diameter`). :func:`vessel_path_between` and
 :func:`add_vessel_between` are the two-node version. After deleting,
 :func:`prune_disconnected_branches` removes whatever the deletions cut off
-from every inlet-to-outlet piece, and :func:`dead_end_vessels` /
-:func:`delete_dead_end_vessels` find and remove every vessel no
-inlet-to-outlet path runs through.
+from every inlet-to-outlet piece, and every dead end that reaches no outlet.
+How a drawn vessel sits in the run's segmentation is recorded, never
+enforced: :func:`record_drawn_vessel_support` writes on it the fraction of it
+in the mask, the longest run of background it crosses and whether it runs
+beside a vessel the network already has in the same lumen (the questions
+graph building asks of every bridge it draws), for the stage's summary, the
+tab's log and the hover -- a person draws vessels where the segmentation is
+missing as often as not, and their judgement stands.
+
+For Manual loop review: :func:`short_loops` lists the network's short loops,
+shortest first, each split into the sides a person chooses between, and
+:func:`delete_loop_side` takes one side out.
+
+For the other review lists (:mod:`haemolynx.graph.network_review`):
+:func:`merge_junctions` makes two junctions a sliver apart one, and
+:func:`set_vessel_diameter` gives vessels a width by hand that Regenerate
+keeps (the vessels are not marked for measuring again), and
+:func:`set_terminal_role` makes a node an inlet or an outlet, or neither --
+the lists kept on the graph (:data:`BOUNDARY_ROLES`) until Regenerate takes
+them to the stage -- and :func:`set_resistance_node` chooses the two nodes
+the two-point resistance is found between, kept on the graph
+(:data:`RESISTANCE_NODE_PAIR`) for every regenerate after, and
+:func:`mark_dead_end_kind` keeps a person's verdict on a dead end, which
+Regenerate solves the network again with.
 """
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
 import networkx as nx
 import numpy as np
 
-from ._helpers import calculate_path_length, next_node_id
-from .connectivity import inlet_to_outlet_vessels
+from ._helpers import calculate_path_length, edge_sample_points, next_node_id
 from .degree2 import create_trivial_merged_edge
 from .edit import astar_path, voxel_path_to_microns
-from .prune import remove_components_without_connected_io
+from .connectivity import remove_vessels_off_inlet_outlet_paths
 from .thick_vessel_junctions import IS_ZERO_RESISTANCE
 
 __all__ = [
     "APPLIED",
+    "BOUNDARY_ROLES",
+    "BRIDGE_SET_BY_HAND",
     "DEFAULT_SPLIT_CONNECTOR_LENGTH_UM",
+    "DIAMETER_SET_BY_HAND",
+    "DRAWN_BACKGROUND_RUN_UM",
+    "DRAWN_BESIDE_VESSEL",
+    "DRAWN_MASK_FRACTION",
+    "DrawnVesselSupport",
     "EDITED",
     "IntensityCostField",
     "JunctionVessel",
     "MIN_ROUTED_INSIDE_FRACTION",
+    "NETWORK_PART",
     "PENDING",
+    "RESISTANCE_NODE_PAIR",
+    "RESISTANCE_PAIR_ENDS",
     "SPLIT_SNAP_UM",
+    "ShortLoop",
+    "TERMINAL_ROLES",
+    "TOUCHED",
     "TracedVessel",
     "VesselEnd",
     "add_traced_vessel",
     "add_vessel_between",
+    "boundary_roles_with_edits",
+    "bridge_vessel_side",
     "clear_edit_marks",
-    "dead_end_vessels",
-    "delete_dead_end_vessels",
+    "delete_loop_side",
     "delete_vessels",
+    "describe_drawn_support",
     "edge_keys",
     "edited_edges",
     "has_pending_edits",
     "high_degree_junctions",
     "junction_vessels",
+    "mark_dead_end_kind",
     "mark_edited",
     "mean_incident_diameter",
+    "merge_junctions",
+    "merge_pass_through",
     "prune_disconnected_branches",
+    "record_drawn_vessel_support",
+    "resistance_node_pair_with_edits",
+    "set_resistance_node",
+    "set_terminal_role",
+    "set_vessel_diameter",
+    "short_loops",
     "smooth_traced_path",
     "split_high_degree_junctions",
     "split_junction",
     "split_vessel_at",
+    "touched_nodes",
     "trace_path",
+    "unbridge_vessel",
     "vessel_path",
     "vessel_path_between",
 ]
@@ -96,9 +144,28 @@ EdgeKey = tuple[Any, Any, Any]
 EDITED = "post_processing_edited"
 #: Graph attribute: the network was edited here since it was last regenerated.
 PENDING = "post_processing_pending"
+#: Graph attribute: the nodes an edit took a vessel from since the last
+#: regenerate -- a deletion leaves no vessel to mark :data:`EDITED` there --
+#: so the ``post_process`` stage can judge again what each of them is (an
+#: arteriole's end, say, once the capillary leaving it is deleted).
+TOUCHED = "post_processing_touched_nodes"
 #: Graph attribute: edits made here were brought into this network (set by the
 #: ``post_process`` stage, and kept) -- work a rerun from an earlier stage drops.
 APPLIED = "post_processing_applied"
+#: Graph attribute: the inlet and outlet lists as :func:`set_terminal_role`
+#: left them since the last regenerate, ``{"inlet": [...], "outlet": [...]}``
+#: -- what the ``post_process`` stage takes in place of the run's own.
+BOUNDARY_ROLES = "post_processing_boundary_roles"
+#: The roles :func:`set_terminal_role` gives and takes away.
+TERMINAL_ROLES = ("inlet", "outlet")
+#: Graph attribute: the two nodes ``(start, end)`` the two-point resistance is
+#: found between, as :func:`set_resistance_node` chose them -- what the
+#: ``post_process`` stage solves between in place of the first inlet and the
+#: first outlet. Kept, unlike the edit marks: every later regenerate solves
+#: between them too.
+RESISTANCE_NODE_PAIR = "post_processing_resistance_node_pair"
+#: The two ends of that pair, in its order.
+RESISTANCE_PAIR_ENDS = ("start", "end")
 
 #: Length of the connector vessel :func:`split_junction` inserts.
 DEFAULT_SPLIT_CONNECTOR_LENGTH_UM = 15.0
@@ -107,6 +174,41 @@ DEFAULT_SPLIT_CONNECTOR_LENGTH_UM = 15.0
 #: the segmented mask; less, and the route has left the vessel -- draw it
 #: straight instead.
 MIN_ROUTED_INSIDE_FRACTION = 0.5
+
+#: Edge attributes: how a vessel drawn by hand sits in the run's
+#: segmentation (:func:`record_drawn_vessel_support`) -- the fraction of its
+#: length in the mask, the longest run of background it crosses in microns,
+#: and whether it runs beside a vessel the network already has in the same
+#: lumen. Recorded, never enforced.
+DRAWN_MASK_FRACTION = "drawn_mask_fraction"
+DRAWN_BACKGROUND_RUN_UM = "drawn_background_run_um"
+DRAWN_BESIDE_VESSEL = "drawn_beside_vessel"
+
+#: Edge attribute: a person gave this vessel its width
+#: (:func:`set_vessel_diameter`), as against the width an edit lends a
+#: vessel it made until it is measured. Read with ``diameter_source``
+#: ``"override"``: once the vessel is measured again it is no longer theirs.
+DIAMETER_SET_BY_HAND = "diameter_set_by_hand"
+
+#: Edge attribute: a person decided on this tab whether this stretch is a
+#: zero-resistance bridge -- True on a bridge they made
+#: (:func:`bridge_vessel_side`), False on a vessel they made of one
+#: (:func:`unbridge_vessel`). Kept through every regenerate, so neither the
+#: thick-vessel split nor the junction bridges make a bridge of a vessel a
+#: person made whole again.
+BRIDGE_SET_BY_HAND = "bridge_set_by_hand"
+
+#: Edge attribute: which network a vessel of a surround network is, the
+#: image's or the one drawn round it (``synthetic.surround.NETWORK_PART``;
+#: named here, as graph code does not import the synthetic package). An edit
+#: never makes one vessel of two parts, and a vessel drawn by hand is of the
+#: part of the vessels at its two ends.
+NETWORK_PART = "network_part"
+
+#: Margin round a drawn vessel within which its lumen radius is read from
+#: the mask (:func:`_local_lumen_radius`); doubled while a radius along the
+#: vessel reaches it.
+_LUMEN_RADIUS_PAD_UM = 8.0
 
 #: How far along a vessel its direction out of a junction is measured.
 _DIRECTION_SAMPLE_UM = 10.0
@@ -150,16 +252,32 @@ def edge_keys(G: nx.MultiGraph) -> list[EdgeKey]:
     return [(u, v, k) for u, v, k in G.edges(keys=True)]
 
 
-def mark_edited(G: nx.MultiGraph, edges: Iterable[EdgeKey] = ()) -> None:
-    """Mark *edges* :data:`EDITED` and *G* :data:`PENDING` (with no edges: *G* only)."""
+def mark_edited(
+    G: nx.MultiGraph, edges: Iterable[EdgeKey] = (), *, nodes: Iterable[Any] = ()
+) -> None:
+    """Mark *edges* :data:`EDITED` and *G* :data:`PENDING` (with no edges: *G*
+    only), and add *nodes* -- ones an edit took a vessel from -- to *G*'s
+    :data:`TOUCHED`."""
     for u, v, k in edges:
         G.edges[u, v, k][EDITED] = True
     G.graph[PENDING] = True
+    nodes = list(nodes)
+    if nodes:
+        # A new list, never the old one changed: a copy of G shares it.
+        G.graph[TOUCHED] = list(dict.fromkeys([*G.graph.get(TOUCHED, ()), *nodes]))
 
 
 def edited_edges(G: nx.MultiGraph) -> list[EdgeKey]:
     """The vessels an edit created or rewrote since the last regenerate."""
     return [(u, v, k) for u, v, k, data in G.edges(keys=True, data=True) if data.get(EDITED)]
+
+
+def touched_nodes(G: nx.MultiGraph) -> list[Any]:
+    """The nodes the edits since the last regenerate changed: both ends of
+    every vessel an edit created or rewrote, and every node an edit took a
+    vessel from (:data:`TOUCHED`) that is still in *G*."""
+    ends = [node for u, v, _k in edited_edges(G) for node in (u, v)]
+    return [node for node in dict.fromkeys([*ends, *G.graph.get(TOUCHED, ())]) if node in G]
 
 
 def has_pending_edits(G: nx.MultiGraph | None) -> bool:
@@ -174,6 +292,120 @@ def clear_edit_marks(G: nx.MultiGraph) -> None:
     for _u, _v, _k, data in G.edges(keys=True, data=True):
         data.pop(EDITED, None)
     G.graph.pop(PENDING, None)
+    G.graph.pop(TOUCHED, None)
+    G.graph.pop(BOUNDARY_ROLES, None)
+
+
+def boundary_roles_with_edits(
+    roles: Mapping[str, Iterable[Any]] | None, G: nx.MultiGraph | None
+) -> dict[str, tuple[Any, ...]]:
+    """*roles* -- the boundary nodes by role (``"inlet"``, ``"outlet"``,
+    ``"arteriole_boundary"`` ...) as the run has them -- with the inlets and
+    outlets :func:`set_terminal_role` changed on *G* since the last
+    regenerate in place of their own."""
+    current = {str(role): tuple(nodes or ()) for role, nodes in (roles or {}).items()}
+    edited = G.graph.get(BOUNDARY_ROLES) if G is not None else None
+    for role in TERMINAL_ROLES:
+        if edited and role in edited:
+            current[role] = tuple(edited[role])
+    return current
+
+
+def set_terminal_role(
+    G: nx.MultiGraph,
+    roles: Mapping[str, Iterable[Any]] | None,
+    node: Any,
+    role: str | None,
+) -> dict[str, tuple[Any, ...]]:
+    """Make *node* an inlet or an outlet (*role*), or neither (None).
+
+    *roles* are the boundary nodes by role as the run has them; the role is
+    changed on top of whatever earlier calls changed on *G*
+    (:func:`boundary_roles_with_edits`). A node is an inlet or an outlet,
+    never both: made an outlet, it is an inlet no longer. Any node may be
+    given a role -- a junction included, as a ``node_ids`` boundary may be --
+    though a dead end leaving the image is what one usually is.
+
+    The new inlet and outlet lists are kept on *G* (:data:`BOUNDARY_ROLES`)
+    and *G* is marked :data:`PENDING`, so Regenerate takes them to the
+    ``post_process`` stage, which solves the network between them; the
+    network itself is not changed. Taking away the last inlet or the last
+    outlet still in *G* raises ``ValueError``: there would be nothing to
+    solve between, so the new one is made first. Returns the boundary roles
+    as they now are.
+    """
+    if role is not None and role not in TERMINAL_ROLES:
+        raise ValueError(f"{role!r} is not a terminal role: one of {TERMINAL_ROLES} or None.")
+    if node not in G:
+        raise ValueError(f"Node {node} is not in the network.")
+    current = boundary_roles_with_edits(roles, G)
+    lists = {name: [n for n in current.get(name, ()) if n != node] for name in TERMINAL_ROLES}
+    if role is not None:
+        lists[role].append(node)
+    for name in TERMINAL_ROLES:
+        had = any(n in G for n in current.get(name, ()))
+        if had and not any(n in G for n in lists[name]):
+            raise ValueError(
+                f"Node {node} is the only {name}: the network would have none left to solve "
+                f"between. Make another node an {name} first."
+            )
+    if all(tuple(lists[name]) == tuple(current.get(name, ())) for name in TERMINAL_ROLES):
+        return current
+    G.graph[BOUNDARY_ROLES] = {name: list(lists[name]) for name in TERMINAL_ROLES}
+    G.graph[PENDING] = True
+    current.update({name: tuple(lists[name]) for name in TERMINAL_ROLES})
+    return current
+
+
+def resistance_node_pair_with_edits(
+    pair: Sequence[Any] | None, G: nx.MultiGraph | None
+) -> tuple[Any, Any] | None:
+    """*pair* -- the two nodes the two-point resistance is found between, as
+    the run has them -- or the pair :func:`set_resistance_node` chose on *G*
+    while both its nodes are still in *G*."""
+    chosen = G.graph.get(RESISTANCE_NODE_PAIR) if G is not None else None
+    if chosen is not None and len(chosen) == 2 and all(node in G for node in chosen):
+        return (chosen[0], chosen[1])
+    return None if pair is None else (pair[0], pair[1])
+
+
+def set_resistance_node(
+    G: nx.MultiGraph, pair: Sequence[Any] | None, node: Any, end: str
+) -> tuple[Any, Any]:
+    """Make *node* the start or the end (*end*, one of
+    :data:`RESISTANCE_PAIR_ENDS`) of the two-point resistance.
+
+    *pair* is the pair as the run has it -- the first inlet and the first
+    outlet, unless chosen here before -- and the end is changed on top of
+    whatever earlier calls chose on *G* (:func:`resistance_node_pair_with_edits`).
+    Made the start while it is the end, or the other way round, the two swap.
+    Any node of *G* may be either end, a junction included.
+
+    The pair is kept on *G* (:data:`RESISTANCE_NODE_PAIR`) and *G* is marked
+    :data:`PENDING`, so Regenerate takes it to the ``post_process`` stage,
+    which finds the two-point resistance between them; the network itself is
+    not changed. Returns the pair as it now is.
+    """
+    if end not in RESISTANCE_PAIR_ENDS:
+        raise ValueError(f"{end!r} is not an end of the pair: one of {RESISTANCE_PAIR_ENDS}.")
+    if node not in G:
+        raise ValueError(f"Node {node} is not in the network.")
+    current = resistance_node_pair_with_edits(pair, G)
+    if current is None:
+        raise ValueError(
+            "The network has no two-point resistance pair to change: it needs an "
+            "inlet and an outlet first."
+        )
+    start, finish = current
+    if end == "start":
+        new = (node, start if node == finish else finish)
+    else:
+        new = (finish if node == start else start, node)
+    if new == current:
+        return current
+    G.graph[RESISTANCE_NODE_PAIR] = new
+    G.graph[PENDING] = True
+    return new
 
 
 def _is_bridge(data: Mapping[str, Any]) -> bool:
@@ -290,21 +522,105 @@ def delete_vessels(
             continue
         if degree != 2:
             continue
-        incident = list(G.edges(node, keys=True, data=True))
-        if len(incident) != 2:
-            continue  # a self-loop counts twice towards degree
-        (_, n1, _k1, d1), (_, n2, _k2, d2) = incident
-        if n1 == n2:
-            continue  # two vessels to one neighbour: a loop, not a pass-through
-        if _is_bridge(d1) != _is_bridge(d2):
-            continue  # a bridge and the vessel it opens: two vessels, not one
-        merged = create_trivial_merged_edge(d1, d2, G.nodes[node].get("pos"))
-        G.remove_node(node)
-        key = G.add_edge(n1, n2, **merged)
-        mark_edited(G, [(n1, n2, key)])
-        changed.update({node, n1, n2})
-    mark_edited(G)
+        merged = merge_pass_through(G, node, same=(NETWORK_PART,))
+        if merged is None:
+            continue
+        mark_edited(G, [merged])
+        changed.update({node, merged[0], merged[1]})
+    mark_edited(G, nodes=[node for node in dict.fromkeys([*loss, *changed]) if G.has_node(node)])
     return changed
+
+
+def merge_pass_through(
+    G: nx.MultiGraph, node: Any, *, same: Iterable[str] = ()
+) -> EdgeKey | None:
+    """Make the two vessels meeting at *node* one vessel through it.
+
+    Only a plain pass-through is merged: a node with a position where two
+    vessels go to two different neighbours (two to one neighbour are a
+    loop), both or neither of them a thick-vessel bridge (a bridge and the
+    vessel it opens are two vessels), agreeing on every edge attribute named
+    in *same*. Returns the merged vessel's ``(u, v, key)``, or ``None`` where
+    *node* is left as it was. Nothing is marked: the caller says what the
+    merge was part of.
+    """
+    if node not in G or G.degree(node) != 2 or G.nodes[node].get("pos") is None:
+        return None
+    incident = list(G.edges(node, keys=True, data=True))
+    if len(incident) != 2:
+        return None  # a self-loop counts twice towards degree
+    (_, n1, _k1, d1), (_, n2, _k2, d2) = incident
+    if n1 == n2 or _is_bridge(d1) != _is_bridge(d2):
+        return None
+    if any(d1.get(name) != d2.get(name) for name in same):
+        return None
+    merged = create_trivial_merged_edge(d1, d2, G.nodes[node].get("pos"))
+    G.remove_node(node)
+    return (n1, n2, G.add_edge(n1, n2, **merged))
+
+
+@dataclass(frozen=True)
+class ShortLoop:
+    """One short loop of the network, as Manual loop review lists it."""
+
+    #: Its ``(a, b, key)`` edges, in order round it.
+    edges: tuple[EdgeKey, ...]
+    #: Those edges in runs between the places the rest of the network -- or
+    #: a boundary node -- meets the loop (:func:`~haemolynx.graph.lumen_loops.loop_sides`):
+    #: what Delete this side takes out, one run at a time.
+    sides: tuple[tuple[EdgeKey, ...], ...]
+    #: Summed vessel length round it, in microns.
+    length_um: float
+    #: The middle of the loop, physical microns ``(z, y, x)``.
+    centre_um: tuple[float, float, float]
+    #: Its points in order round it, physical microns ``(z, y, x)``.
+    points_um: np.ndarray = field(compare=False, repr=False)
+
+
+def short_loops(
+    G: nx.MultiGraph, *, search_um: float | None = None, cut_at: Iterable[Any] = ()
+) -> list[ShortLoop]:
+    """The loops of *G* shorter than *search_um* round (default
+    :data:`~haemolynx.graph.lumen_loops.LOOP_SEARCH_UM`), shortest first.
+
+    Each is some vessel's shortest loop, listed once
+    (:func:`~haemolynx.graph.lumen_loops.iter_short_loops`, the loops graph
+    building judges); loops of equal length keep the order they were found
+    in, so an unchanged graph lists the same way every time. Their sides are
+    cut at the nodes of *cut_at* (boundary nodes) as well as wherever another
+    vessel leaves them.
+    """
+    from .lumen_loops import LOOP_SEARCH_UM, iter_short_loops, loop_centre_um, loop_sides
+
+    limit = LOOP_SEARCH_UM if search_um is None else float(search_um)
+    cut = frozenset(cut_at)
+    found = []
+    for cycle, polyline in iter_short_loops(G, limit):
+        edges = tuple(tuple(edge) for edge in cycle)
+        found.append(
+            ShortLoop(
+                edges=edges,
+                sides=tuple(tuple(tuple(e) for e in side) for side in loop_sides(G, edges, cut_at=cut)),
+                length_um=float(sum(_optional_float(G.edges[e].get("length")) or 0.0 for e in edges)),
+                centre_um=tuple(float(c) for c in loop_centre_um(polyline)),
+                points_um=np.asarray(polyline, dtype=float),
+            )
+        )
+    found.sort(key=lambda loop: loop.length_um)
+    return found
+
+
+def delete_loop_side(
+    G: nx.MultiGraph, loop: ShortLoop, side: int, *, protected: Iterable[Any] = ()
+) -> set[Any]:
+    """Delete side *side* of *loop* -- its run of vessels -- through
+    :func:`delete_vessels`, which tidies the nodes it touched and never
+    strands a *protected* (boundary) node. Raises ``ValueError`` for a side
+    the loop does not have, or one an earlier edit already changed.
+    Returns the node ids whose drawing changed."""
+    if not 0 <= int(side) < len(loop.sides):
+        raise ValueError(f"The loop has sides 1 to {len(loop.sides)}, not {int(side) + 1}")
+    return delete_vessels(G, loop.sides[int(side)], protected=protected)
 
 
 def _node_position(G: nx.MultiGraph, node: Any) -> np.ndarray:
@@ -458,7 +774,8 @@ def split_high_degree_junctions(
     each connector also takes a ``branch_order`` here -- without one it would
     get no resistance. It takes the order the two vessels peeled onto it
     share, else the wider one's: the connector is the first stretch of their
-    common trunk.
+    common trunk. A connector peeling off thick-vessel bridges alone has no
+    order to take, and is a bridge itself.
 
     Without *connector_length_um*, each junction's connectors are as long as
     its vessels are wide (:func:`mean_incident_diameter`, which is also the
@@ -487,12 +804,120 @@ def split_high_degree_junctions(
                     connector = data
                 else:
                     peeled.append(data)
+            if connector is not None and peeled and all(_is_bridge(data) for data in peeled):
+                # Bridges alone, into a thick vessel's lumen: their common
+                # trunk is one too, given its resistance as theirs is.
+                connector[IS_ZERO_RESISTANCE] = True
+                continue
             labelled = [data for data in peeled if data.get("branch_order") is not None]
             if connector is None or not labelled:
                 continue
             widest = max(labelled, key=lambda data: _optional_float(data.get("diameter_um")) or 0.0)
             connector["branch_order"] = widest["branch_order"]
     return split
+
+
+def merge_junctions(
+    G: nx.MultiGraph, u: Any, v: Any, key: Any, *, protected: Iterable[Any] = ()
+) -> Any:
+    """Take out the vessel ``(u, v, key)`` between two junctions and make the
+    two one node: one junction drawn as two, a sliver of vessel apart.
+
+    The merged node is *u*, at the middle of the two -- or whichever end is
+    *protected* (a boundary node), where it is. Every other vessel at either
+    end now starts at the merged node, its path drawn on to it, and is marked
+    :data:`EDITED` for the ``post_process`` stage to measure again. Raises
+    ``ValueError`` for two protected ends, a loop on one node, or two
+    junctions joined by more than one vessel. Returns the merged node.
+    """
+    if not G.has_edge(u, v, key=key):
+        raise ValueError(f"No vessel ({u!r}, {v!r}, {key!r}) to merge across")
+    if u == v:
+        raise ValueError("A loop on one node has no second junction to merge with")
+    protected_set = set(protected)
+    if u in protected_set and v in protected_set:
+        raise ValueError(f"Nodes {u} and {v} are both boundary nodes; the solve needs each of them")
+    if G.number_of_edges(u, v) > 1:
+        raise ValueError(
+            f"Nodes {u} and {v} are joined by {G.number_of_edges(u, v)} vessels: delete all but one first"
+        )
+    keep, gone = (v, u) if v in protected_set else (u, v)
+    if keep in protected_set:
+        position = _node_position(G, keep)
+    else:
+        position = (_node_position(G, u) + _node_position(G, v)) / 2.0
+    G.remove_edge(u, v, key)
+    moved: list[EdgeKey] = []
+    keep_moves = not np.allclose(position, _node_position(G, keep))
+    for end in (keep, gone):
+        if end == keep and not keep_moves:
+            continue
+        for _end, other, k, data in list(G.edges(end, keys=True, data=True)):
+            path = _dedupe([position, *_path_from(G, end, other, data)])
+            attrs = dict(data)
+            attrs["voxels"] = [list(p) for p in path]
+            attrs["length"] = float(calculate_path_length(attrs["voxels"]))
+            if end == keep:
+                G.edges[end, other, k].update(attrs)
+                moved.append((end, other, k))
+            else:
+                G.remove_edge(end, other, k)
+                target = keep if other == gone else other
+                moved.append((keep, target, G.add_edge(keep, target, **attrs)))
+    G.nodes[keep]["pos"] = np.asarray(position, dtype=float)
+    G.remove_node(gone)
+    mark_edited(G, [e for e in moved if G.has_edge(*e)], nodes=[keep])
+    return keep
+
+
+def set_vessel_diameter(G: nx.MultiGraph, edges: Iterable[EdgeKey], diameter_um: float) -> None:
+    """Give *edges* the diameter *diameter_um*, by hand.
+
+    A human value (``diameter_source="override"``, and
+    :data:`DIAMETER_SET_BY_HAND`, so the Unmeasured diameters list does not
+    ask about it again), which outranks the branch-order table and the class
+    median. The vessels are *not* marked :data:`EDITED` -- the
+    ``post_process`` stage measures an edited vessel afresh, and a
+    measurement replaces an override -- only the graph is marked
+    :data:`PENDING`, so Regenerate graph solves it again with the new width.
+    Raises ``ValueError`` for a width that is not finite and positive, or a
+    vessel the network does not have, before changing anything.
+    """
+    from haemolynx.haemodynamics.poiseuille import set_edge_diameter_override
+
+    selected = [tuple(edge) for edge in edges]
+    width = _optional_float(diameter_um)
+    if width is None or width <= 0:
+        raise ValueError(f"A diameter must be a positive number of microns, not {diameter_um!r}")
+    for edge in selected:
+        if not G.has_edge(*edge):
+            raise ValueError(f"No vessel {edge!r} to set the diameter of")
+    for edge in selected:
+        set_edge_diameter_override(G.edges[edge], width)
+        G.edges[edge][DIAMETER_SET_BY_HAND] = True
+    mark_edited(G)
+
+
+def mark_dead_end_kind(G: nx.MultiGraph, node: Any, kind: str) -> bool:
+    """A person's verdict on dead end *node* -- a real blind end, or one
+    leaving the image (:func:`haemolynx.graph.dead_ends.set_dead_end_kind`)
+    -- kept on its node through later reclassifying.
+
+    Whether a dead end leaves the image is the boundary condition the solve
+    puts on it (open, or closed), so a verdict that changes the kind marks
+    *G* :data:`PENDING`, and Regenerate graph solves the network again; the
+    network itself is not changed, and no vessel is marked for measuring.
+    Raises ``ValueError`` for a node that is not a dead end. Returns whether
+    the kind changed.
+    """
+    from .dead_ends import DEAD_END_KIND, set_dead_end_kind
+
+    before = G.nodes[node].get(DEAD_END_KIND) if node in G else None
+    set_dead_end_kind(G, node, kind)
+    if before == kind:
+        return False
+    mark_edited(G)
+    return True
 
 
 def mean_incident_diameter(G: nx.MultiGraph, nodes: Iterable[Any]) -> float | None:
@@ -575,8 +1000,9 @@ def add_vessel_between(
     *points_um* defaults to the straight line between the two. Its length is
     measured from the path. With *diameter_um*, the vessel carries it as a
     manual override (``diameter_source="override"``), which the Diameters
-    stage keeps over the branch-order table. Returns the new edge's
-    ``(u, v, key)``.
+    stage keeps over the branch-order table. In a surround network it is of
+    the part (:data:`NETWORK_PART`) every vessel at its two ends is of, and
+    of none where they differ. Returns the new edge's ``(u, v, key)``.
     """
     if a == b:
         raise ValueError("A vessel needs two different nodes")
@@ -593,6 +1019,9 @@ def add_vessel_between(
         "length": float(calculate_path_length(points)),
         "post_processing_added": True,
     }
+    parts = {data.get(NETWORK_PART) for node in (a, b) for *_e, data in G.edges(node, data=True)}
+    if len(parts) == 1 and None not in parts:
+        attrs[NETWORK_PART] = parts.pop()
     if diameter_um is not None:
         from haemolynx.haemodynamics.poiseuille import set_edge_diameter_override
 
@@ -711,14 +1140,205 @@ def split_vessel_at(
     return node
 
 
+def _widths_beside(G: nx.MultiGraph, edge: EdgeKey) -> list[float]:
+    """The widths of the vessels other than *edge* meeting either of its
+    ends, bridges left out: what a bridge takes its width from."""
+    u, v, k = edge
+    widths = []
+    for node in dict.fromkeys((u, v)):
+        for a, b, key, data in G.edges(node, keys=True, data=True):
+            if (key == k and {a, b} == {u, v}) or _is_bridge(data):
+                continue
+            width = _optional_float(data.get("diameter_um"))
+            if width is not None and width > 0:
+                widths.append(width)
+    return widths
+
+
+def _bridge_end_is_dead(G: nx.MultiGraph, end: Any, protected: set) -> bool:
+    return G.degree(end) == 1 and end not in protected
+
+
+def bridge_vessel_side(
+    G: nx.MultiGraph,
+    edge: EdgeKey,
+    cut_um: Sequence[float],
+    side_um: Sequence[float],
+    *,
+    reserved_ids: Iterable[Any] = (),
+    protected: Iterable[Any] = (),
+    snap_um: float = SPLIT_SNAP_UM,
+) -> EdgeKey:
+    """Make one side of vessel *edge* a zero-resistance bridge, by hand.
+
+    The vessel is cut at the point of its path nearest *cut_um*
+    (:func:`split_vessel_at`), and the piece between there and the end on
+    *side_um*'s side of the cut -- the side a second click fell on -- becomes
+    a bridge, as the thick-vessel split makes one: :data:`IS_ZERO_RESISTANCE`,
+    nothing measured, no branch order, the width of the widest vessel at its
+    ends (``diameter_source`` ``"bridge"``), its vessel's mask tags kept; and
+    :data:`BRIDGE_SET_BY_HAND`. A cut within *snap_um* of an end makes the
+    whole vessel the bridge. The rest of the vessel is marked :data:`EDITED`,
+    to be measured afresh, and the bridge's ends :data:`TOUCHED`.
+
+    Refused, before anything changes, for a vessel already a bridge, a loop,
+    and a bridge that would end at a dead end that is not one of *protected*
+    (a bridge joins two vessels). New ids avoid *reserved_ids*. Returns the
+    bridge's ``(u, v, key)``.
+    """
+    from haemolynx.haemodynamics.poiseuille import clear_edge_measurements
+
+    from .branch_order import BRANCH_ORDER_BASIS
+
+    u, v, k = edge
+    if not G.has_edge(u, v, key=k):
+        raise ValueError(f"No vessel ({u!r}, {v!r}, {k!r}) to make a bridge of")
+    if _is_bridge(G.edges[edge]):
+        raise ValueError(f"The vessel {u}-{v} is already a bridge")
+    if u == v:
+        raise ValueError(f"The vessel {u}-{v} is a loop; a bridge joins two nodes")
+    points = vessel_path(G, edge)
+    cut = _place_on_vessel(points, cut_um)
+    whole = _snapped_end(edge, cut, snap_um) is not None
+    side = _place_on_vessel(points, side_um)
+    ends = (u, v) if whole else ((u,) if side.along_um < cut.along_um else (v,))
+    protected_set = set(protected)
+    dead = [end for end in ends if _bridge_end_is_dead(G, end, protected_set)]
+    if dead:
+        raise ValueError(
+            f"A bridge there would end at dead end {dead[0]}: a bridge joins a vessel to the "
+            "one it opens into. Click the other side of the cut"
+        )
+    width = _optional_float(G.edges[edge].get("diameter_um"))
+    if whole:
+        bridge = edge
+    else:
+        node = split_vessel_at(G, edge, cut_um, reserved_ids=reserved_ids, snap_um=snap_um)
+        bridge = next((node, b, key) for _a, b, key in G.edges(node, keys=True) if b == ends[0])
+    data = G.edges[bridge]
+    clear_edge_measurements(data)
+    for name in ("branch_order", BRANCH_ORDER_BASIS, EDITED, DIAMETER_SET_BY_HAND):
+        data.pop(name, None)
+    widths = _widths_beside(G, bridge)
+    data.update({
+        IS_ZERO_RESISTANCE: True,
+        BRIDGE_SET_BY_HAND: True,
+        "diameter_source": "bridge",
+    })
+    if widths or width is not None:
+        data["diameter_um"] = max(widths) if widths else width
+    mark_edited(G, nodes=bridge[:2])
+    return bridge
+
+
+def _vessel_through(G: nx.MultiGraph, node: Any, edge: EdgeKey) -> tuple[Any, dict] | None:
+    """The one other vessel at *node*, ``(its far end, its attributes)``,
+    where *edge* could be joined into it through *node* as
+    :func:`merge_pass_through` joins two: *node* a plain pass-through of two
+    vessels to two different neighbours, neither a bridge, of one
+    :data:`NETWORK_PART`. None where it could not."""
+    if node not in G or G.degree(node) != 2 or G.nodes[node].get("pos") is None:
+        return None
+    others = [
+        (b, data) for _a, b, key, data in G.edges(node, keys=True, data=True)
+        if not (key == edge[2] and {node, b} == set(edge[:2]))
+    ]
+    if len(others) != 1:
+        return None
+    far, vessel = others[0]
+    own = G.edges[edge]
+    beyond = edge[1] if edge[0] == node else edge[0]
+    if far == beyond or _is_bridge(vessel) or _is_bridge(own) or vessel.get(NETWORK_PART) != own.get(NETWORK_PART):
+        return None
+    return far, vessel
+
+
+def _merge_vessel_through(G: nx.MultiGraph, node: Any, edge: EdgeKey) -> EdgeKey | None:
+    """*edge* joined into the one other vessel at *node* (:func:`_vessel_through`),
+    the other vessel's attributes kept, and *node* gone; None where it is
+    left as it is."""
+    through = _vessel_through(G, node, edge)
+    if through is None:
+        return None
+    far, vessel = through
+    beyond = edge[1] if edge[0] == node else edge[0]
+    merged = create_trivial_merged_edge(vessel, G.edges[edge], G.nodes[node].get("pos"))
+    G.remove_node(node)
+    return (far, beyond, G.add_edge(far, beyond, **merged))
+
+
+def unbridge_vessel(G: nx.MultiGraph, edge: EdgeKey, *, protected: Iterable[Any] = ()) -> EdgeKey:
+    """Make bridge *edge* a vessel again, by hand.
+
+    The bridge's marks come off (:data:`IS_ZERO_RESISTANCE`, and what made it:
+    a drawn or fork bridge of the thick-vessel split, a junction bridge).
+    Where it met the vessel it opened -- the node a junction bridge marks,
+    else its end whose other vessel is the narrower (it opened into the
+    wider), and of two as wide the one running on in line with it (it was cut
+    from that vessel) -- the two are joined into one vessel and the node
+    goes, the vessel's attributes kept, when that node is then a plain
+    pass-through. Only there: its other end joins the vessel it opened into,
+    a vessel of its own. A node of *protected* (inlets, outlets, boundary
+    nodes) is never merged away. The vessel left is
+    marked :data:`BRIDGE_SET_BY_HAND` ``False``, so no later regenerate
+    makes a bridge of it again, and :data:`EDITED`, to be measured afresh:
+    until it is, one that took no vessel's width carries the narrowest of the
+    vessels at its ends. Raises ``ValueError`` for a vessel that is not a
+    bridge. Returns the vessel's ``(u, v, key)``.
+    """
+    from haemolynx.haemodynamics.poiseuille import clear_edge_measurements, set_edge_diameter_override
+
+    from .junction_bridges import JUNCTION_BRIDGE, JUNCTION_BRIDGE_END
+    from .thick_vessel_junctions import DRAWN_BRIDGE, THICK_FORK_BRIDGE
+
+    u, v, k = edge
+    if not G.has_edge(u, v, key=k):
+        raise ValueError(f"No vessel ({u!r}, {v!r}, {k!r}) to make a vessel of")
+    data = G.edges[edge]
+    if not _is_bridge(data):
+        raise ValueError(f"The vessel {u}-{v} is not a bridge")
+    for name in (IS_ZERO_RESISTANCE, JUNCTION_BRIDGE, DRAWN_BRIDGE, THICK_FORK_BRIDGE):
+        data.pop(name, None)
+    widths = _widths_beside(G, edge)
+    width = min(widths) if widths else _optional_float(data.get("diameter_um"))
+    clear_edge_measurements(data)
+    if width is not None and width > 0:
+        set_edge_diameter_override(data, width)
+    protected_set = set(protected)
+    vessel = (u, v, k)
+
+    def opened_at(node) -> tuple[bool, float, float]:
+        far, other = _vessel_through(G, node, vessel)
+        opened = _optional_float(other.get("diameter_um"))
+        start = _node_position(G, node)
+        beyond = vessel[1] if vessel[0] == node else vessel[0]
+        # Running on in line, the two leave the node in opposite directions.
+        turn = float(np.dot(
+            _direction(_path_from(G, node, beyond, G.edges[vessel]), start),
+            _direction(_path_from(G, node, far, other), start),
+        ))
+        return (not G.nodes[node].get(JUNCTION_BRIDGE_END), np.inf if opened is None else opened, turn)
+
+    ends = [node for node in dict.fromkeys((u, v)) if node not in protected_set and _vessel_through(G, node, vessel)]
+    if ends:
+        vessel = _merge_vessel_through(G, min(ends, key=opened_at), vessel)
+    for node in vessel[:2]:
+        if not any(d.get(JUNCTION_BRIDGE) for *_e, d in G.edges(node, data=True)):
+            G.nodes[node].pop(JUNCTION_BRIDGE_END, None)
+    G.edges[vessel][BRIDGE_SET_BY_HAND] = False
+    mark_edited(G, [vessel], nodes=[n for n in (u, v) if n in G])
+    return vessel
+
+
 class IntensityCostField:
     """A routing cost from raw intensities, worked out one window at a time.
 
     The raw-image counterpart of :func:`haemolynx.graph.mask_cost_field`, and
     shaped like its windowed form: ``shape`` plus slicing by a tuple of
     unit-step slices, which is all :func:`haemolynx.graph.astar_path` uses.
-    Each window is blurred (:data:`RAW_COST_SMOOTHING_SIGMA_VOX`, with enough
-    context that the blur has no edge), scaled between its own
+    Each window is blurred (:data:`RAW_COST_SMOOTHING_SIGMA_VOX` voxels of the
+    finest axis of *voxel_size_zyx*, the same distance in microns along every
+    axis, with enough context that the blur has no edge), scaled between its own
     :data:`RAW_COST_PERCENTILES` and costed ``1 / max(t, RAW_COST_FLOOR)``:
     1 on the brightest voxels, 100 on the dimmest. A cost relative to the
     window keeps it fair to a vessel that is dim across the whole stack, and
@@ -732,6 +1352,7 @@ class IntensityCostField:
         sigma_vox: float = RAW_COST_SMOOTHING_SIGMA_VOX,
         percentiles: tuple[float, float] = RAW_COST_PERCENTILES,
         floor: float = RAW_COST_FLOOR,
+        voxel_size_zyx: Sequence[float] | None = None,
     ):
         shape = tuple(int(n) for n in np.shape(raw))
         if len(shape) != 3:
@@ -740,6 +1361,9 @@ class IntensityCostField:
         self.shape = shape
         self.ndim = 3
         self.sigma_vox = float(sigma_vox)
+        # Per axis: a z step five times the x step blurs a fifth as many z voxels.
+        spacing = np.ones(3) if voxel_size_zyx is None else np.asarray(voxel_size_zyx, dtype=float)
+        self.sigma_zyx = tuple(float(s) for s in self.sigma_vox * spacing.min() / spacing)
         self.percentiles = tuple(float(p) for p in percentiles)
         self.floor = float(floor)
 
@@ -751,14 +1375,14 @@ class IntensityCostField:
             raise IndexError("IntensityCostField supports unit-step slices only")
         lo = np.array([k.start for k in window])
         hi = np.maximum(np.array([k.stop for k in window]), lo)
-        pad = int(np.ceil(3.0 * self.sigma_vox)) if self.sigma_vox > 0 else 0
+        pad = np.ceil(3.0 * np.asarray(self.sigma_zyx)).astype(int) if self.sigma_vox > 0 else 0
         plo = np.maximum(lo - pad, 0)
         phi = np.minimum(hi + pad, self.shape)
         crop = np.asarray(
             self.raw[tuple(slice(a, b) for a, b in zip(plo, phi))], dtype=np.float32
         )
         if self.sigma_vox > 0 and crop.size:
-            crop = gaussian_filter(crop, self.sigma_vox)
+            crop = gaussian_filter(crop, self.sigma_zyx)
         values = crop[tuple(slice(a - p, b - p) for a, b, p in zip(lo, hi, plo))]
         if not values.size:
             return np.ones(values.shape)
@@ -813,7 +1437,10 @@ def smooth_traced_path(
     vessels the pipeline built were smoothed. The same smoother and the same
     acceptance rule apply, judged against the traced path itself: the result
     may not stray further from it than :func:`haemolynx.graph.smoothing.edge_tolerance_um`
-    allows, nor be longer. Returns the path and what happened to it
+    allows, nor be longer. It must also still pass every traced point within
+    that distance: each straight leg between two clicks counts as a bridge
+    (no point lies along it), and a chord cutting off a trace that turns back
+    on itself lies along the way back. Returns the path and what happened to it
     (``smoothed``, ``relaxed``, ``kept_raw`` or ``too_short``).
     """
     from scipy.spatial import cKDTree
@@ -829,7 +1456,9 @@ def smooth_traced_path(
         max_deviation=DEFAULT_MAX_DEVIATION_UM if max_deviation is None else float(max_deviation),
         voxel_size_zyx=tuple(float(v) for v in voxel_size_zyx),
     )
-    accepted, outcome = _accept(original, smoothed, cKDTree(original), tolerance)
+    accepted, outcome = _accept(
+        original, smoothed, cKDTree(original), tolerance, must_pass=original
+    )
     return _dedupe(accepted), outcome
 
 
@@ -989,23 +1618,246 @@ def add_traced_vessel(
     )
 
 
+@dataclass(frozen=True)
+class DrawnVesselSupport:
+    """How a vessel drawn by hand sits in the segmentation
+    (:func:`record_drawn_vessel_support`)."""
+
+    edge: EdgeKey
+    length_um: float
+    #: Fraction of its length in the mask.
+    mask_fraction: float
+    #: The longest run of background it crosses, in microns.
+    background_run_um: float
+    #: Whether it runs beside a vessel the network already has, in one lumen.
+    beside_vessel: bool
+    #: Whether graph building's bridge gate (``bridge_max_background_gap_um``,
+    #: ``bridge_min_mask_fraction``) would have drawn a bridge along it.
+    within_bridge_gate: bool
+
+    def describe(self) -> str:
+        """One clause for a log line (:func:`describe_drawn_support`)."""
+        return describe_drawn_support(
+            self.mask_fraction, self.background_run_um, self.beside_vessel, self.length_um
+        )
+
+    def as_record(self) -> dict[str, Any]:
+        """A plain dict of it, for the stage's summary."""
+        return {
+            "edge": tuple(_plain(n) for n in self.edge),
+            "length_um": self.length_um,
+            "mask_fraction": self.mask_fraction,
+            "background_run_um": self.background_run_um,
+            "beside_vessel": self.beside_vessel,
+            "within_bridge_gate": self.within_bridge_gate,
+        }
+
+
+def _plain(value: Any) -> Any:
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def describe_drawn_support(
+    mask_fraction: float,
+    background_run_um: float,
+    beside_vessel: bool = False,
+    length_um: float | None = None,
+) -> str:
+    """What a drawn vessel's segmentation attributes say, in one clause:
+    ``all of it in the segmentation``; ``none of it in the segmentation (12
+    µm of background)``; or ``62% of it in the segmentation, 4.1 µm of
+    background in one run at most`` -- then ``, beside a vessel in the same
+    lumen`` when it is."""
+    fraction = float(mask_fraction)
+    if fraction >= 1.0 - 1e-9:
+        text = "all of it in the segmentation"
+    elif fraction <= 1e-9:
+        text = "none of it in the segmentation"
+        if length_um is not None:
+            text += f" ({float(length_um):.3g} µm of background)"
+    else:
+        text = (
+            f"{100.0 * fraction:.0f}% of it in the segmentation, "
+            f"{float(background_run_um):.3g} µm of background in one run at most"
+        )
+    if beside_vessel:
+        text += ", beside a vessel in the same lumen"
+    return text
+
+
+def _local_lumen_radius(support: Any, path: np.ndarray, pad_um: float = _LUMEN_RADIUS_PAD_UM):
+    """``radius_at(points_um) -> um``: the mask's distance to background at
+    each point's nearest voxel, read from a distance transform of the mask
+    cut round *path* with *pad_um* of margin -- exact for a radius up to the
+    margin, so the margin doubles while a radius along *path* reaches it --
+    rather than from the whole volume's surface, which graph building
+    builds once a run and a vessel drawn by hand has no need of. Points
+    outside the cut read 0."""
+    from scipy.ndimage import distance_transform_edt
+
+    from haemolynx.preprocessing.bridge_mask_support import _densify, _sample_step
+
+    scale = np.asarray(support.voxel_size_zyx, dtype=float)
+    shape = np.asarray(support.mask.shape)
+    samples = _densify(path, _sample_step(support.voxel_size_zyx))
+    pad = float(pad_um)
+    while True:
+        lo = np.maximum(np.floor((path.min(axis=0) - pad) / scale).astype(int), 0)
+        hi = np.minimum(np.ceil((path.max(axis=0) + pad) / scale).astype(int) + 1, shape)
+        crop = np.asarray(
+            support.mask[tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))], dtype=bool
+        )
+        if crop.any():
+            # Where the cut has no background at all, scipy measures to its
+            # edge: a radius of at least the margin, as it should read.
+            distance = distance_transform_edt(crop, sampling=scale)
+        else:
+            distance = np.zeros(crop.shape)
+
+        def radius_at(points_um, _lo=lo, _hi=hi, _distance=distance) -> np.ndarray:
+            index = np.rint(np.asarray(points_um, dtype=float).reshape(-1, 3) / scale).astype(int) - _lo
+            inside = np.all((index >= 0) & (index < _hi - _lo), axis=1)
+            out = np.zeros(len(index))
+            if inside.any():
+                out[inside] = _distance[tuple(index[inside].T)]
+            return out
+
+        whole = bool(np.all(lo == 0) and np.all(hi == shape))
+        if whole or float(radius_at(samples).max(initial=0.0)) < pad:
+            return radius_at
+        pad *= 2.0
+
+
+def _centreline_points_near(
+    G: nx.MultiGraph, path: np.ndarray, exclude: EdgeKey, reach_um: float
+) -> np.ndarray:
+    """Every other vessel's centreline, sampled at least every micron, that
+    comes within *reach_um* of *path*'s box: what a drawn vessel may run
+    beside. An edge is skipped on its ends alone when neither is within its
+    own length of the box."""
+    from haemolynx.preprocessing.bridge_mask_support import _densify
+
+    lo, hi = path.min(axis=0) - reach_um, path.max(axis=0) + reach_um
+    node_pos = {
+        n: np.asarray(d["pos"], dtype=float)[:3] for n, d in G.nodes(data=True) if "pos" in d
+    }
+    u0, v0, k0 = exclude
+    pieces = []
+    for u, v, key, data in G.edges(keys=True, data=True):
+        if key == k0 and {u, v} == {u0, v0}:
+            continue
+        if u not in node_pos or v not in node_pos:
+            continue
+        length = _optional_float(data.get("length"))
+        if length is not None:
+            ends = np.vstack([node_pos[u], node_pos[v]])
+            outside = np.maximum(lo - ends, 0.0) + np.maximum(ends - hi, 0.0)
+            if np.linalg.norm(outside, axis=1).min() > length:
+                continue
+        points = edge_sample_points(u, v, data, node_pos)
+        if np.any(points.max(axis=0) < lo) or np.any(points.min(axis=0) > hi):
+            continue
+        pieces.append(_densify(points, 1.0))
+    return np.vstack(pieces) if pieces else np.empty((0, 3))
+
+
+def record_drawn_vessel_support(
+    G: nx.MultiGraph, edges: Iterable[EdgeKey], support: Any
+) -> list[DrawnVesselSupport]:
+    """Write on each vessel of *edges* how it sits in the segmentation, and say.
+
+    *support* reads the run's segmentation mask
+    (``haemolynx.preprocessing.MaskSupport``, as graph building reads it for
+    every bridge it draws). Each vessel gets :data:`DRAWN_MASK_FRACTION` and
+    :data:`DRAWN_BACKGROUND_RUN_UM` from ``bridge_mask_support`` of its path,
+    and :data:`DRAWN_BESIDE_VESSEL` from ``path_shadows_existing_vessel``
+    against the other vessels' centrelines within reach, with the lumen
+    radius read from the mask round the vessel alone
+    (:func:`_local_lumen_radius`); each record says besides whether graph
+    building's bridge gate would have drawn it. A diagnostic: nothing is
+    refused or removed, whatever it says. A vessel no longer in *G* is
+    skipped.
+    """
+    from haemolynx.preprocessing.bridge_mask_support import (
+        SAME_LUMEN_MARGIN_UM,
+        _densify,
+        _sample_step,
+        path_shadows_existing_vessel,
+    )
+
+    step = _sample_step(support.voxel_size_zyx)
+    records: list[DrawnVesselSupport] = []
+    for edge in edges:
+        u, v, k = edge
+        if not G.has_edge(u, v, key=k):
+            continue
+        path = vessel_path(G, (u, v, k))
+        in_mask = support.support(path)
+        radius_at = _local_lumen_radius(support, path)
+        reach = (
+            2.0 * float(radius_at(_densify(path, step)).max(initial=0.0))
+            + SAME_LUMEN_MARGIN_UM + 1.0
+        )
+        existing = _centreline_points_near(G, path, (u, v, k), reach)
+        beside = bool(len(existing)) and bool(
+            path_shadows_existing_vessel(
+                path, None, existing, support.inside, radius_at,
+                step_um=step, judge_short_at_middle=True,
+            )
+        )
+        data = G.edges[u, v, k]
+        data[DRAWN_MASK_FRACTION] = float(in_mask.inside_fraction)
+        data[DRAWN_BACKGROUND_RUN_UM] = float(in_mask.longest_background_um)
+        data[DRAWN_BESIDE_VESSEL] = beside
+        records.append(
+            DrawnVesselSupport(
+                edge=(u, v, k),
+                length_um=float(in_mask.length_um),
+                mask_fraction=float(in_mask.inside_fraction),
+                background_run_um=float(in_mask.longest_background_um),
+                beside_vessel=beside,
+                within_bridge_gate=bool(support.accepts_support(in_mask)),
+            )
+        )
+    return records
+
+
 def prune_disconnected_branches(
     G: nx.MultiGraph,
     inlet_nodes: Sequence[Any],
     outlet_nodes: Sequence[Any],
+    *,
+    protected: Iterable[Any] = (),
 ) -> tuple[nx.MultiGraph, dict[str, Any]]:
-    """Drop every piece of *G* that has no inlet or no outlet.
+    """Drop every vessel of *G* that no inlet-to-outlet path runs along.
 
     What a deletion leaves behind when it cut the last vessel joining a
-    branch to the rest: a piece that blood cannot cross, which has no
-    boundary condition to solve with. The rule is
-    :func:`haemolynx.graph.remove_components_without_connected_io`'s; this
-    adds what was removed -- ``removed_vessels`` and ``removed_boundary_nodes``
-    (inlets or outlets that sat on a dropped piece) -- to its counts, and
-    refuses to drop everything.
+    branch to the rest -- a piece that blood cannot cross, which has no
+    boundary condition to solve with -- and every dead-end branch, tree or
+    loop that reaches no outlet. The rule is
+    :func:`haemolynx.graph.remove_vessels_off_inlet_outlet_paths`'s, the
+    one ``boundary_handling="remove_disconnected"`` applies; this adds
+    ``removed_nodes``, ``removed_vessels``, ``removed_edges`` (their
+    ``(u, v, key)`` in *G*) and ``removed_boundary_nodes`` (inlets or
+    outlets that sat on a dropped piece) to its counts, and refuses to drop
+    everything.
+
+    A junction the prune took a branch from and left with two vessels is no
+    junction any more: the two are merged into one vessel
+    (:func:`merge_pass_through`), marked for the ``post_process`` stage to
+    measure, as :func:`delete_vessels` merges one. Inlets, outlets and the
+    other *protected* (boundary) nodes are never merged; ``junctions_merged``
+    counts the rest.
+
+    The vessels leaving the image that the last solve gave a condition count
+    as inlets and outlets, as its flow marks and the Unsolved pieces list
+    count them: one it left closed is pruned with the rest.
     """
-    pruned, stats = remove_components_without_connected_io(
-        G, list(inlet_nodes), list(outlet_nodes)
+    from haemolynx.haemodynamics.open_ends import conditions_on_graph
+
+    opened = conditions_on_graph(G).nodes
+    pruned, stats = remove_vessels_off_inlet_outlet_paths(
+        G, [*inlet_nodes, *opened], [*outlet_nodes, *opened]
     )
     if G.number_of_edges() and not pruned.number_of_edges():
         raise ValueError(
@@ -1014,86 +1866,21 @@ def prune_disconnected_branches(
         )
     boundary = dict.fromkeys([*inlet_nodes, *outlet_nodes])
     stats = dict(stats)
+    stats["removed_nodes"] = G.number_of_nodes() - pruned.number_of_nodes()
     stats["removed_vessels"] = G.number_of_edges() - pruned.number_of_edges()
+    stats["removed_edges"] = [e for e in G.edges(keys=True) if not pruned.has_edge(*e)]
     stats["removed_boundary_nodes"] = [n for n in boundary if n in G and n not in pruned]
+    keep = {*protected, *boundary}
+    merged = []
+    for node in [n for n in pruned if pruned.degree(n) == 2 and G.degree(n) > 2 and n not in keep]:
+        edge = merge_pass_through(pruned, node, same=(NETWORK_PART,))
+        if edge is not None:
+            merged.append(edge)
+    stats["junctions_merged"] = len(merged)
     if stats["removed_vessels"] or G.graph.get(PENDING):
-        mark_edited(pruned)
+        mark_edited(
+            pruned,
+            [edge for edge in merged if pruned.has_edge(*edge)],
+            nodes=[node for node in pruned if pruned.degree(node) < G.degree(node)],
+        )
     return pruned, stats
-
-
-def dead_end_vessels(
-    G: nx.MultiGraph,
-    inlet_nodes: Sequence[Any],
-    outlet_nodes: Sequence[Any],
-) -> list[EdgeKey]:
-    """Vessels no inlet-to-outlet path runs through, in branchID order.
-
-    A vessel belongs to the network between the inlets and outlets when some
-    path from an inlet to an outlet, visiting no node twice, uses it: one of
-    its ends leads back to an inlet and the other on to an outlet, by
-    different vessels. Everything else carries no flow in the solve -- a
-    dead-end branch, a loop hanging off a single node, a self-loop, a piece
-    with no inlet or no outlet -- and is listed here.
-
-    It is the complement of :func:`haemolynx.graph.inlet_to_outlet_vessels`,
-    the one place the rule is written (the Export tab's "only vessels between
-    an inlet and an outlet" keeps exactly what this leaves).
-    """
-    inlets = [n for n in dict.fromkeys(inlet_nodes) if n in G]
-    outlets = [n for n in dict.fromkeys(outlet_nodes) if n in G]
-    if not inlets or not outlets:
-        raise ValueError(
-            "Finding dead-end vessels needs at least one inlet and one outlet in the network"
-        )
-    through = inlet_to_outlet_vessels(G, inlets, outlets)
-    return [edge for edge in G.edges(keys=True) if edge not in through]
-
-
-def delete_dead_end_vessels(
-    G: nx.MultiGraph,
-    inlet_nodes: Sequence[Any],
-    outlet_nodes: Sequence[Any],
-    edges: Iterable[EdgeKey] | None = None,
-    *,
-    protected: Iterable[Any] = (),
-) -> list[Any]:
-    """Remove dead-end vessels -- *edges*, or every one when None.
-
-    Each must be one :func:`dead_end_vessels` lists. Nodes are tidied as
-    :func:`delete_vessels` does, with one difference: a *protected* node
-    whose every vessel is being removed goes with them, since it sits on a
-    part of the network the solve never reaches (as
-    :func:`prune_disconnected_branches` drops a boundary node on a piece with
-    no inlet or no outlet). Protected nodes that keep a vessel, and inlets and
-    outlets always, are never merged. Refuses to remove every vessel.
-
-    Returns the protected nodes removed, in the order first touched.
-    """
-    dead = dead_end_vessels(G, inlet_nodes, outlet_nodes)
-    if edges is None:
-        selected = dead
-    else:
-        dead_set = set(dead)
-        selected = list(dict.fromkeys(tuple(edge) for edge in edges))
-        for edge in selected:
-            if edge not in dead_set:
-                raise ValueError(
-                    f"Vessel {edge!r} is not a dead end: an inlet-to-outlet path runs through it"
-                )
-    if not selected:
-        return []
-    if len(selected) >= G.number_of_edges():
-        raise ValueError(
-            "No vessel lies between an inlet and an outlet; deleting the dead ends "
-            "would remove every vessel"
-        )
-    protected_set = set(protected) | set(inlet_nodes) | set(outlet_nodes)
-    loss: Counter = Counter()
-    for u, v, _k in selected:
-        loss[u] += 1
-        loss[v] += 1
-    stranded = [
-        node for node in loss if node in protected_set and G.degree(node) - loss[node] <= 0
-    ]
-    delete_vessels(G, selected, protected=protected_set - set(stranded))
-    return stranded

@@ -15,12 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 
 from haemolynx import statistics
 from haemolynx.visualization.plot import (
+    new_figure,
     plot_node_degree_distribution,
     visualize_3d_plotly,
     visualize_edges_and_nodes,
@@ -171,7 +171,9 @@ def plot_sweep_curves(
 
     written: dict[str, str] = {}
     for column, (stem_prefix, y_label, y_title) in SWEEP_Y_METRICS.items():
-        figure, axes = plt.subplots(figsize=(8, 5))
+        # Only saved, so not pyplot's: a panel run draws these off the main thread.
+        figure = new_figure(False, figsize=(8, 5))
+        axes = figure.add_subplot()
         if axis.series_key is None:
             ordered = sorted(rows, key=lambda r: float(r[axis.x_key]))
             axes.plot(
@@ -203,7 +205,6 @@ def plot_sweep_curves(
         figure.tight_layout()
         path = output_dir / f"{stem_prefix}_{axis.stem_suffix}.png"
         figure.savefig(path, dpi=200)
-        plt.close(figure)
         written[f"{column}_plot_path"] = str(path)
 
     logger.info(
@@ -261,6 +262,7 @@ def export_non_sweep_perturbation_artifacts(
     statistics_kwargs: Mapping[str, Any] | None = None,
     voxel_size_zyx: tuple[float, float, float] | None = None,
     betweenness_and_communities: bool = False,
+    image_shape: Sequence[int] | None = None,
 ) -> list[Path]:
     """Pipeline-like plots and statistics CSVs for one non-sweep perturbation.
 
@@ -278,6 +280,9 @@ def export_non_sweep_perturbation_artifacts(
     *voxel_size_zyx* is the per-array-axis spacing the volume and density
     measures scale by. *betweenness_and_communities* also writes the three
     weighted betweenness/community JSON reports ``export_results`` writes.
+    *image_shape* is the voxel shape of the box the baseline's statistics
+    divide by; without it, the box the plots are drawn on (the image, or one
+    spanning the graph in 1 um voxels).
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -299,20 +304,28 @@ def export_non_sweep_perturbation_artifacts(
     # the baseline's ``statistics`` / ``visualize_results`` flags control the
     # published run, not these side-by-side arms.
     node_positions = nx.get_node_attributes(G, "pos")
-    stats = statistics.compute_comprehensive_vessel_statistics(
+    arguments = (
+        dict(statistics_kwargs)
+        if statistics_kwargs is not None
+        else {"statistics_mode": settings.get("statistics_mode", "fast")}
+    )
+    sections = statistics.compute_vessel_statistics_by_measure(
         G,
         node_positions=node_positions,
-        image_dimensions=plot_image.shape,
+        image_dimensions=plot_image.shape if image_shape is None else tuple(image_shape),
         voxel_size=voxel_size,
-        **(
-            dict(statistics_kwargs)
-            if statistics_kwargs is not None
-            else {"statistics_mode": settings.get("statistics_mode", "fast")}
-        ),
+        **arguments,
     )
+    mode = arguments.get("statistics_mode", "fast")
+    stats = statistics.flatten_statistics_sections(sections, mode)
     stats_csv = output_dir / f"{stem}_statistics.csv"
     statistics.export_statistics_to_csv(stats, stats_csv)
     written.append(stats_csv)
+    beds_csv = statistics.export_capillary_bed_joins_csv(
+        G, output_dir / f"{stem}_capillary_bed_joins.csv"
+    )
+    if beds_csv is not None:
+        written.append(beds_csv)
 
     branch_stats = statistics.compute_branch_order_statistics(
         G, node_positions=node_positions
@@ -324,8 +337,16 @@ def export_non_sweep_perturbation_artifacts(
     if betweenness_and_communities:
         # A perturbation always has resistances and a solved flow, so all
         # three weightings are computable -- the same report the baseline's
-        # export_results writes for a solved run.
-        weighted = statistics.compute_betweenness_and_community_measurements(G)
+        # export_results writes for a solved run, on the network the
+        # statistics measure: each bridge's two ends one node.
+        from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE, contract_bridges
+
+        measured = (
+            contract_bridges(G)[0]
+            if any(data.get(IS_ZERO_RESISTANCE) for *_e, data in G.edges(data=True))
+            else G
+        )
+        weighted = statistics.compute_betweenness_and_community_measurements(measured)
         for model_name, suffix in (
             ("edge_resistance", "resistance"),
             ("edge_length", "edge_length"),
@@ -334,6 +355,22 @@ def export_non_sweep_perturbation_artifacts(
             json_path = output_dir / f"{stem}_betweenness_communities_{suffix}.json"
             json_path.write_text(json.dumps(weighted[model_name], indent=2, default=str))
             written.append(json_path)
+
+    # What the panel's Statistics tab shows while this perturbation's network
+    # is: its own report, kept on its graph as export_results keeps the
+    # baseline's, naming the network it is of.
+    from haemolynx.pipeline.stages import (
+        BRANCH_ORDER_SECTION,
+        STATISTICS_REPORT,
+        WEIGHTED_MEASURES_SECTION,
+    )
+
+    report_sections = {**sections, BRANCH_ORDER_SECTION: branch_stats}
+    if betweenness_and_communities:
+        report_sections[WEIGHTED_MEASURES_SECTION] = weighted
+    G.graph[STATISTICS_REPORT] = {
+        "mode": mode, "csv": str(stats_csv), "sections": report_sections, "network": stem,
+    }
 
     degree_path = output_dir / "node_degree_distribution.png"
     plot_node_degree_distribution(

@@ -17,12 +17,20 @@ import re
 
 import numpy as np
 import networkx as nx
-from scipy.spatial.distance import euclidean
 
 from haemolynx.geometry import cumulative_lengths
-from haemolynx.graph.branch_order import BRANCH_ORDER_CATEGORY_SEQUENCE
+from haemolynx.graph.branch_order import (
+    BRANCH_ORDER_BASIS,
+    BRANCH_ORDER_CATEGORY_SEQUENCE,
+    OPEN_END_NEARER,
+    UNKNOWN_CAPILLARY,
+    UNKNOWN_LARGE_VESSEL,
+    UNKNOWN_SMALL_VESSEL,
+    VENOUS_SIDE,
+)
 from haemolynx.visualization.geometry import edge_polyline
 
+from ._contracted import contracted_for_statistics, vessel_span_um
 from .csv_export import _numeric_csv_text
 
 
@@ -73,14 +81,37 @@ _BRANCH_ORDER_SORT_GROUPS = {
 #: unrecognised) branch-order label.
 UNASSIGNED_CATEGORY = "unassigned"
 
+#: The categories of a run with global vessel masks besides its capillaries:
+#: a vessel's size is known, not which side of the capillary bed it is on.
+GLOBAL_MASK_CATEGORIES: tuple[str, ...] = ("large_vessel", "small_vessel")
+_GLOBAL_MASK_CATEGORY_BY_LABEL = {
+    UNKNOWN_LARGE_VESSEL: "large_vessel",
+    UNKNOWN_SMALL_VESSEL: "small_vessel",
+}
+
+#: Every category :func:`branch_order_category` returns, in the order a
+#: breakdown by vessel type lists them.
+VESSEL_CATEGORY_SEQUENCE: tuple[str, ...] = (
+    BRANCH_ORDER_CATEGORY_SEQUENCE + GLOBAL_MASK_CATEGORIES + (UNASSIGNED_CATEGORY,)
+)
+
 
 def branch_order_category(tag: Any) -> str:
     """The vessel type a branch-order label belongs to -- one of
-    ``BRANCH_ORDER_CATEGORY_SEQUENCE`` (large_arteriole, arteriole,
-    capillary, venule, large_venule), or :data:`UNASSIGNED_CATEGORY`."""
+    :data:`VESSEL_CATEGORY_SEQUENCE`: ``BRANCH_ORDER_CATEGORY_SEQUENCE``
+    (large_arteriole, arteriole, capillary, venule, large_venule), the global
+    masks' two, or :data:`UNASSIGNED_CATEGORY`. A run
+    with global vessel masks knows its vessels' sizes but not which side of
+    the bed they are on: ``Unknown_Cap`` is a capillary, ``Unknown_Large``
+    and ``Unknown_Small`` are :data:`GLOBAL_MASK_CATEGORIES` (large_vessel,
+    small_vessel), on neither the arterial nor the venous side."""
     normalized = _normalize_branch_order_tag(tag)
     if normalized is None:
         return UNASSIGNED_CATEGORY
+    if normalized == UNKNOWN_CAPILLARY:
+        return "capillary"
+    if normalized in _GLOBAL_MASK_CATEGORY_BY_LABEL:
+        return _GLOBAL_MASK_CATEGORY_BY_LABEL[normalized]
     m = re.match(r"^(large_art|large_ven|art|ven|bo)\s*\d+$", normalized, flags=re.IGNORECASE)
     return _CATEGORY_BY_PREFIX[m.group(1).lower()] if m else UNASSIGNED_CATEGORY
 
@@ -105,6 +136,38 @@ def _branch_order_sort_key(tag: str) -> tuple[int, int, str]:
     return (group, n, str(tag))
 
 
+#: How far a branch-order tier lies from the root of its own tree: the large
+#: tier at the inlet or outlet, the arteriole or venule tier, then the
+#: capillary bed. Both trees number their orders from their root (Large_Ven1
+#: at the outlet as Large_Art1 at the inlet; graph.branch_order).
+_TIER_DEPTH = {"large_art": 0, "large_ven": 0, "art": 1, "ven": 1, "bo": 2}
+#: The same for a run classed by size alone (global masks, the size
+#: convention), which has no orders, only these classes.
+_UNKNOWN_CLASS_DEPTH = {UNKNOWN_LARGE_VESSEL: 0, UNKNOWN_SMALL_VESSEL: 1, UNKNOWN_CAPILLARY: 2}
+
+
+def _parent_rank(tag: str, data: Optional[dict] = None) -> tuple:
+    """A vessel's place in its own tree, a junction's parent lowest: its
+    tier's depth from the tree's root, then its order, then the arterial
+    side before the venous where the two meet. Not the display order
+    (:func:`_branch_order_sort_key`), which runs Large_Art to Large_Ven and so
+    took a venous junction's smallest vessel for its parent. A run classed by
+    size ranks its classes the same way, largest first, and, having no
+    orders, the wider of two vessels of one class (*data*'s ``diameter_um``)
+    before the narrower: ranked by name, the capillary was the parent of the
+    large vessels it joined."""
+    if tag in _UNKNOWN_CLASS_DEPTH:
+        width = _positive_diameter_or_none((data or {}).get("diameter_um")) or 0.0
+        return (_UNKNOWN_CLASS_DEPTH[tag], 0, -width, str(tag))
+    m = re.match(
+        r"^(large_art|large_ven|art|ven|bo)\s*(\d+)$", str(tag), flags=re.IGNORECASE
+    )
+    if not m:
+        return (len(_TIER_DEPTH), 0, 0, str(tag))
+    prefix = m.group(1).lower()
+    return (_TIER_DEPTH[prefix], int(m.group(2)), int(prefix in ("ven", "large_ven")), str(tag))
+
+
 def _incident_edge_items(
     G: Union[nx.Graph, nx.MultiGraph], node: Any
 ) -> list[tuple[Any, Any, Any, dict]]:
@@ -117,12 +180,12 @@ def _incident_edge_items(
 def _iter_parent_daughter_junctions(
     G: Union[nx.Graph, nx.MultiGraph],
 ):
-    """Junctions with a unique lowest-branch-order-rank parent and >=1 daughter.
+    """Junctions with a unique parent (:func:`_parent_rank`) and >=1 daughter.
 
     Yields ``(node, parent_item, daughter_items)`` where each item is
     ``(u, v, key, data, tag)``. This is the same junction definition
     :func:`compute_emergence_angles_by_branch_order` uses (the unique
-    lowest-rank incident edge is the parent, every other labelled edge a
+    incident edge nearest its tree's root is the parent, every other labelled edge a
     daughter; tied ranks, unlabelled-only, or degree < 3 contribute
     nothing) -- shared here so a second and third junction-level statistic
     (Murray's law, daughter-daughter angle) do not each redefine "parent"
@@ -141,7 +204,7 @@ def _iter_parent_daughter_junctions(
             labelled.append((u, v, key, data, tag))
         if len(labelled) < 2:
             continue
-        ranks = [_branch_order_sort_key(item[4]) for item in labelled]
+        ranks = [_parent_rank(item[4], item[3]) for item in labelled]
         min_rank = min(ranks)
         parent_indices = [i for i, rank in enumerate(ranks) if rank == min_rank]
         if len(parent_indices) != 1:
@@ -211,10 +274,19 @@ def _angle_between_unit_vectors(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.degrees(np.arccos(cos_a)))
 
 
+#: The record's counts of the order's capillaries whose ``B`` counts from
+#: elsewhere than an arteriole in the image, by ``graph.BRANCH_ORDER_BASIS``.
+BASIS_COUNTS = {
+    VENOUS_SIDE: "Vessels Counted From The Venous Side",
+    OPEN_END_NEARER: "Vessels Nearer A Feeding Open End",
+}
+
+
 def _empty_branch_order_record(tag: str) -> Dict[str, Any]:
     return {
         "Branch Order": tag,
         "Edge Count": 0,
+        **{column: 0 for column in BASIS_COUNTS.values()},
         "Mean Length (microns)": 0.0,
         "Mean Tortuosity Index": "N/A (no position data)",
         "Tortuosity Sample Count": 0,
@@ -258,6 +330,39 @@ def compute_emergence_angles_by_branch_order(
     """
     sums: Dict[str, float] = {}
     counts: Dict[str, int] = {}
+    for _edge_id, tag, angle in _emergence_angles(G, tangent_length_um):
+        sums[tag] = sums.get(tag, 0.0) + angle
+        counts[tag] = counts.get(tag, 0) + 1
+
+    ordered: Dict[str, Dict[str, Any]] = {}
+    for tag in sorted(counts, key=_branch_order_sort_key):
+        n = counts[tag]
+        ordered[tag] = {
+            "Branch Order": tag,
+            "Mean Emergence Angle (degrees)": sums[tag] / n,
+            "Emergence Angle Sample Count": n,
+        }
+    return ordered
+
+
+def emergence_angle_by_edge(
+    G: Union[nx.Graph, nx.MultiGraph],
+    *,
+    tangent_length_um: float = 10.0,
+) -> Dict[tuple[frozenset, Any], float]:
+    """Each daughter edge's emergence angle in degrees, keyed
+    ``(frozenset({u, v}), key)`` (``key`` None on a plain graph): the angles
+    :func:`compute_emergence_angles_by_branch_order` averages per order, one
+    per edge. An edge that is no junction's daughter has none."""
+    return {
+        edge_id: angle for edge_id, _tag, angle in _emergence_angles(G, tangent_length_um)
+    }
+
+
+def _emergence_angles(G: Union[nx.Graph, nx.MultiGraph], tangent_length_um: float):
+    """``(edge id, daughter's order, angle)`` for each daughter edge, once, in
+    the order the junctions reach them (see
+    :func:`compute_emergence_angles_by_branch_order`)."""
     # An edge with neither endpoint the local minimum rank (a capillary
     # bridging two comparable-order neighbourhoods, not a strict parent ->
     # child step) is a "daughter" at both of its junctions. Each junction is
@@ -281,7 +386,7 @@ def compute_emergence_angles_by_branch_order(
             labelled.append((u, v, key, data, tag))
         if len(labelled) < 2:
             continue
-        ranks = [_branch_order_sort_key(item[4]) for item in labelled]
+        ranks = [_parent_rank(item[4], item[3]) for item in labelled]
         min_rank = min(ranks)
         parent_indices = [i for i, rank in enumerate(ranks) if rank == min_rank]
         if len(parent_indices) != 1:
@@ -305,20 +410,8 @@ def compute_emergence_angles_by_branch_order(
             )
             if daughter_out is None:
                 continue
-            angle = _angle_between_unit_vectors(parent_in, daughter_out)
-            sums[tag] = sums.get(tag, 0.0) + angle
-            counts[tag] = counts.get(tag, 0) + 1
             seen_daughters.add(edge_id)
-
-    ordered: Dict[str, Dict[str, Any]] = {}
-    for tag in sorted(counts, key=_branch_order_sort_key):
-        n = counts[tag]
-        ordered[tag] = {
-            "Branch Order": tag,
-            "Mean Emergence Angle (degrees)": sums[tag] / n,
-            "Emergence Angle Sample Count": n,
-        }
-    return ordered
+            yield edge_id, tag, _angle_between_unit_vectors(parent_in, daughter_out)
 
 
 def _positive_diameter_or_none(value: Any) -> Optional[float]:
@@ -387,8 +480,8 @@ def compute_murray_law_compliance(
     bifurcation; a ratio of 1.0 is ideal, and systematic deviation from it
     is a standard marker of abnormal (e.g. tumour) vasculature. Uses the
     same junction definition as :func:`compute_emergence_angles_by_branch_order`
-    (see :func:`_iter_parent_daughter_junctions`): the unique lowest-rank
-    incident edge is the parent, every other labelled edge a daughter.
+    (see :func:`_iter_parent_daughter_junctions`): the unique incident edge
+    nearest its tree's root is the parent, every other labelled edge a daughter.
 
     Only measured diameters count (see :func:`_measured_diameter_or_none`): a
     vessel given its branch order's table diameter says nothing about the
@@ -406,6 +499,7 @@ def compute_murray_law_compliance(
     """
     ratios: list[float] = []
     exponents: list[float] = []
+    tier_exponents: list[float] = []
     skipped = 0
     for _node, parent_item, daughter_items in _iter_parent_daughter_junctions(G):
         if not daughter_items:
@@ -419,6 +513,9 @@ def compute_murray_law_compliance(
         fitted = fitted_murray_exponent(parent_d, daughter_ds)
         if fitted is not None:
             exponents.append(fitted)
+            tier = _murray_tier(parent_item[4])
+            if tier is not None and all(_murray_tier(item[4]) == tier for item in daughter_items):
+                tier_exponents.append(fitted)
 
     result: Dict[str, Any] = {
         "Murray Ratio Sample Count": len(ratios),
@@ -442,7 +539,29 @@ def compute_murray_law_compliance(
         result["Median Fitted Murray Exponent"] = note
         result["Fitted Murray Exponent IQR Low"] = note
         result["Fitted Murray Exponent IQR High"] = note
+    # The same over the arteriole and venule tiers' own branchings alone,
+    # where Murray's law is the rule: the rows above also hold the capillary
+    # bed's junctions and the side branches a tier hands to it.
+    result["Tier Fitted Murray Exponent Sample Count"] = len(tier_exponents)
+    if tier_exponents:
+        low, median, high = np.percentile(tier_exponents, [25, 50, 75])
+        result["Median Tier Fitted Murray Exponent"] = float(median)
+        result["Tier Fitted Murray Exponent IQR Low"] = float(low)
+        result["Tier Fitted Murray Exponent IQR High"] = float(high)
+    else:
+        note = "N/A (no arteriole or venule branching of two or more narrower measured daughters)"
+        result["Median Tier Fitted Murray Exponent"] = note
+        result["Tier Fitted Murray Exponent IQR Low"] = note
+        result["Tier Fitted Murray Exponent IQR High"] = note
     return result
+
+
+def _murray_tier(tag: str) -> Optional[str]:
+    """``"art"`` or ``"ven"`` for a vessel of the arteriole or venule tier
+    (its normalised branch order), else None: the tiers whose branchings
+    Murray's law describes."""
+    m = re.match(r"^(art|ven)\s*\d+$", str(tag), flags=re.IGNORECASE)
+    return m.group(1).lower() if m else None
 
 
 def compute_daughter_daughter_angles(
@@ -498,7 +617,17 @@ def compute_branch_order_statistics(
     """Compute mean length, tortuosity, and emergence angle per branch order.
 
     Returns a dictionary keyed by branch-order label with a compact summary.
+    Each counts its vessels whose order counts from elsewhere than an
+    arteriole in the image (:data:`BASIS_COUNTS`): capillaries counted from the
+    venous side, and those an open end feeding through an image face reaches
+    in fewer steps. They are among its Edge Count, not apart from it.
+
+    Measured as the report's sections are, with each zero-resistance bridge's
+    two ends one node: a vessel opening into a thick vessel meets its
+    centreline there, a daughter with an emergence angle, and its tortuosity
+    spans its own two ends (:mod:`._contracted`).
     """
+    G, _became, own_ends = contracted_for_statistics(G)
     is_mg = isinstance(G, (nx.MultiGraph, nx.MultiDiGraph))
     edge_iter = G.edges(keys=True, data=True) if is_mg else G.edges(data=True)
 
@@ -523,15 +652,16 @@ def compute_branch_order_statistics(
         rec = by_tag[normalized_tag]
         rec["Edge Count"] += 1
         rec["Mean Length (microns)"] += length_f
+        basis = BASIS_COUNTS.get(data.get(BRANCH_ORDER_BASIS))
+        if basis is not None:
+            rec[basis] += 1
 
-        if (
-            node_positions is not None
-            and u in node_positions
-            and v in node_positions
-        ):
-            pos_u = np.array(node_positions[u], dtype=float)
-            pos_v = np.array(node_positions[v], dtype=float)
-            straight = euclidean(pos_u, pos_v)
+        straight = (
+            vessel_span_um(u, v, data, node_positions, own_ends)
+            if node_positions is not None
+            else None
+        )
+        if straight is not None:
             if straight > 0:
                 tort = length_f / straight
                 if rec["Mean Tortuosity Index"] == "N/A (no position data)":
@@ -545,7 +675,11 @@ def compute_branch_order_statistics(
         # not physically meaningful, so this aggregates magnitude -- "how
         # much of the network's total pressure loss happens in this order",
         # the classic answer being mostly small arterioles, not capillaries.
-        pressure_drop = data.get("pressure_drop")
+        # A vessel the solve's flow state says carries no flow (behind a dead
+        # end, or in a piece with no inlet and outlet) has a drop of exactly 0
+        # that is no loss at all, and is left out.
+        state = data.get("flow_state")
+        pressure_drop = data.get("pressure_drop") if state in (None, "solved") else None
         if pressure_drop is not None:
             try:
                 drop_abs = abs(float(pressure_drop))
@@ -647,13 +781,14 @@ def export_branch_order_statistics_to_csv(
             [
                 "Branch Order",
                 "Edge Count",
-                "Mean Length (microns)",
+                "Mean Length (um)",
                 "Mean Tortuosity Index",
                 "Mean Emergence Angle (degrees)",
                 "Mean Pressure Drop (Pa)",
                 "Total Pressure Drop (Pa)",
-                "Mean Diameter (microns)",
+                "Mean Diameter (um)",
                 "Diameter Coefficient of Variation",
+                *BASIS_COUNTS.values(),
                 "Notes",
             ]
         )
@@ -668,6 +803,7 @@ def export_branch_order_statistics_to_csv(
                 "",
                 "",
                 "",
+                *("" for _column in BASIS_COUNTS),
                 "Large_Art* first, then Art*, then BO*, then Ven*, then Large_Ven*.",
             ]
         )
@@ -731,6 +867,7 @@ def export_branch_order_statistics_to_csv(
                     total_drop_s,
                     mean_diam_s,
                     diam_cv_s,
+                    *(int(rec.get(column, 0)) for column in BASIS_COUNTS.values()),
                     " ".join(notes),
                 ]
             )

@@ -1,4 +1,4 @@
-"""Tests for io/automated_vessel_assignment.py — vessel-mask loading and validation.
+"""Tests for io/vessel_masks.py — vessel-mask loading and validation.
 
 Despite the module name this is I/O: it resolves mask paths, optionally runs
 ilastik, loads the masks and checks they line up with the main image. The checks
@@ -11,7 +11,9 @@ here — metadata is physical ``(x, y, z)``, dilation needs per-array-axis
 from __future__ import annotations
 
 import inspect
+import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +30,7 @@ from haemolynx.io import (
     load_large_vessel_masks,
     vessel_mask_arguments,
 )
-from haemolynx.io.automated_vessel_assignment import _assert_voxel_sizes_match_main_image
+from haemolynx.io.vessel_masks import _assert_voxel_sizes_match_main_image
 
 # Coarse z, fine x — the usual confocal case, and all three spacings differ.
 VOXEL_SIZE_XYZ = (0.4, 0.5, 2.0)
@@ -130,17 +132,33 @@ def test_a_mask_path_supplied_while_masks_are_disabled_is_an_error() -> None:
         load_large_vessel_masks(False, "arteriole.tif", None)
 
 
-def test_supplying_only_one_of_the_two_masks_is_an_error(tmp_path: Path) -> None:
-    """Arteriole-only would leave every terminal node an inflow with nowhere to drain."""
+def test_the_arteriole_mask_alone_comes_back_as_a_global_mask(tmp_path: Path) -> None:
+    """With no venule mask the arteriole/global row is one mask of every
+    vessel, so there is no venule mask or voxel size to return."""
     arteriole_path = tmp_path / "arteriole.tif"
-    _write_mask_tif(arteriole_path, (4, 5, 6))
+    volume = np.zeros((4, 5, 6), dtype=np.uint8)
+    volume[1, 2, 3] = 1
+    _write_mask_with_voxel_size(arteriole_path, volume)
 
-    with pytest.raises(ValueError, match="or provide neither"):
-        load_large_vessel_masks(True, arteriole_path, None)
+    mask, venule, mask_voxel, venule_voxel = load_large_vessel_masks(True, arteriole_path, None)
+
+    assert bool(mask[1, 2, 3]) and int(mask.sum()) == 1
+    assert venule is None and venule_voxel is None
+    assert mask_voxel == VOXEL_SIZE_XYZ
+
+
+def test_a_venule_mask_without_the_arteriole_global_one_is_an_error(tmp_path: Path) -> None:
+    """The global mask goes in the arteriole/global row; a venule mask alone
+    is most likely the arteriole one in the wrong row."""
+    venule_path = tmp_path / "venule.tif"
+    _write_mask_tif(venule_path, (4, 5, 6))
+
+    with pytest.raises(ValueError, match="arteriole/global mask path is missing"):
+        load_large_vessel_masks(True, None, venule_path)
 
 
 def test_enabling_masks_without_any_paths_is_an_error() -> None:
-    with pytest.raises(ValueError, match="mask paths are missing"):
+    with pytest.raises(ValueError, match="mask path is missing"):
         load_large_vessel_masks(True, None, None)
 
 
@@ -335,7 +353,7 @@ def test_loaded_masks_and_voxel_size_check_are_logged_for_every_role(
     _write_mask_tif(arteriole_path, shape)
     _write_mask_tif(venule_path, shape)
 
-    with caplog.at_level("INFO", logger="haemolynx.io.automated_vessel_assignment"):
+    with caplog.at_level("INFO", logger="haemolynx.io.vessel_masks"):
         load_and_validate_vessel_masks(
             mask_role=mask_role,
             enabled=True,
@@ -668,6 +686,35 @@ def test_the_large_role_picks_the_large_paths_and_the_dilation() -> None:
     assert arguments["voxel_size_policy"] == "override"
 
 
+def test_under_auto_masks_without_axis_labels_follow_the_segmented_image(tmp_path: Path) -> None:
+    """An ilastik HDF5 stored (x, y, z) says so in its axistags; the masks
+    beside it, written without labels, are read in its order."""
+    import json
+
+    h5py = pytest.importorskip("h5py")
+    image = tmp_path / "image.h5"
+    with h5py.File(image, "w") as handle:
+        dataset = handle.create_dataset("data", data=np.zeros((6, 5, 7), dtype=np.uint8))
+        dataset.attrs["axistags"] = json.dumps(
+            {"axes": [{"key": key, "typeFlags": 2, "resolution": 0, "description": ""}
+                      for key in "xyz"]}
+        )
+    settings = {**LARGE_SETTINGS, "image_axis_order": "auto", "input_path": image}
+    arguments = vessel_mask_arguments(settings, "large")
+    assert arguments["axis_order"] == "auto:xyz"
+
+    volume_xyz = np.zeros((6, 5, 7), dtype=np.uint8)
+    volume_xyz[5, 0, 3] = 1  # x = 5, y = 0, z = 3
+    arteriole_path, venule_path = tmp_path / "arteriole.tif", tmp_path / "venule.tif"
+    tifffile.imwrite(arteriole_path, volume_xyz)
+    tifffile.imwrite(venule_path, volume_xyz)
+    arteriole, _venule, _av, _vv = load_large_vessel_masks(
+        True, arteriole_path, venule_path, axis_order=arguments["axis_order"]
+    )
+    assert arteriole.shape == (7, 5, 6)
+    assert bool(arteriole[3, 0, 5])
+
+
 def test_the_small_role_picks_the_small_paths_and_has_no_dilation() -> None:
     """The small settings are not the large names with a prefix; mixing them up
     would dilate the boundary masks and load the wrong files."""
@@ -699,24 +746,25 @@ def test_an_unknown_mask_role_is_rejected() -> None:
 @pytest.mark.parametrize("reuse", [True, False])
 def test_vessel_mask_ilastik_runs_honour_the_reuse_setting(tmp_path, monkeypatch, reuse) -> None:
     """Both mask segmentations reuse a current output exactly as the main one does."""
-    from haemolynx.io import automated_vessel_assignment as module
+    from haemolynx.io import vessel_masks as module
 
     shape = (3, 4, 5)
     seen = []
 
     def fake_run(**kwargs):
-        seen.append(kwargs["reuse_existing"])
+        seen.append((kwargs["reuse_existing"], Path(kwargs["input_image_path"]).name, kwargs["channels"]))
         _write_mask_with_voxel_size(kwargs["output_path"], np.zeros(shape, dtype=np.uint8))
         return Path(kwargs["output_path"])
 
     monkeypatch.setattr(module, "run_ilastik_headless_segmentation", fake_run)
-    for name in ("art.tif", "ven.tif", "art.ilp", "ven.ilp"):
+    for name in ("raw.tif", "art.ilp", "ven.ilp"):
         (tmp_path / name).write_bytes(b"x")
     settings = {
         "use_large_vessel_masks": True,
         "use_ilastik_large_vessel_segmentation": True,
-        "ilastik_unsegmented_arteriole_image_path": tmp_path / "art.tif",
-        "ilastik_unsegmented_venule_image_path": tmp_path / "ven.tif",
+        "raw_image_path": tmp_path / "raw.tif",
+        "ilastik_arteriole_channels": (1, 2),
+        "ilastik_venule_channels": (2,),
         "ilastik_arteriole_classifier_path": tmp_path / "art.ilp",
         "ilastik_venule_classifier_path": tmp_path / "ven.ilp",
         "ilastik_output_dir": tmp_path / "seg",
@@ -733,4 +781,312 @@ def test_vessel_mask_ilastik_runs_honour_the_reuse_setting(tmp_path, monkeypatch
         image_shape=shape,
         main_voxel_size_xyz=VOXEL_SIZE_XYZ,
     )
-    assert seen == [reuse, reuse]
+    # Both classifiers segment the run's raw image, each its own channels.
+    assert seen == [(reuse, "raw.tif", (1, 2)), (reuse, "raw.tif", (2,))]
+
+
+def test_ilastik_vessel_masks_need_the_raw_image(tmp_path) -> None:
+    (tmp_path / "art.ilp").write_bytes(b"x")
+    with pytest.raises(ValueError, match="raw_image_path must be set"):
+        load_and_validate_vessel_masks(
+            mask_role="small", enabled=True, use_ilastik=True,
+            arteriole_mask_path=None, venule_mask_path=None,
+            image_shape=(3, 4, 5), main_voxel_size_xyz=VOXEL_SIZE_XYZ,
+            raw_image_path=None,
+            ilastik_arteriole_classifier_path=tmp_path / "art.ilp",
+            ilastik_output_dir=tmp_path,
+        )
+
+
+# --- ilastik outputs named by role ------------------------------------------------
+
+
+def test_the_two_classifiers_run_on_one_raw_stack_write_two_outputs(tmp_path, monkeypatch) -> None:
+    """Regression: both outputs were `{stem}_segmented`, so the venule run
+    overwrote the arteriole's and the masks loaded identical (or, reusing
+    existing output, the venule run read the arteriole's back)."""
+    from haemolynx.io import vessel_masks as module
+
+    shape = (3, 4, 5)
+    outputs: dict[str, Path] = {}
+
+    def fake_run(**kwargs):
+        outputs[Path(kwargs["classifier_path"]).stem] = Path(kwargs["output_path"])
+        _write_mask_with_voxel_size(kwargs["output_path"], np.zeros(shape, dtype=np.uint8))
+        return Path(kwargs["output_path"])
+
+    monkeypatch.setattr(module, "run_ilastik_headless_segmentation", fake_run)
+    for name in ("raw.tif", "art.ilp", "ven.ilp"):
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "seg").mkdir()
+    for mask_role in ("large", "small"):
+        load_and_validate_vessel_masks(
+            mask_role=mask_role, enabled=True, use_ilastik=True,
+            arteriole_mask_path=None, venule_mask_path=None,
+            image_shape=shape, main_voxel_size_xyz=VOXEL_SIZE_XYZ,
+            raw_image_path=tmp_path / "raw.tif",
+            ilastik_arteriole_classifier_path=tmp_path / "art.ilp",
+            ilastik_venule_classifier_path=tmp_path / "ven.ilp",
+            ilastik_output_dir=tmp_path / "seg",
+        )
+        assert outputs["art"].name == f"raw_{mask_role}_arteriole_segmented.tif"
+        assert outputs["ven"].name == f"raw_{mask_role}_venule_segmented.tif"
+    assert len({p.name for p in outputs.values()}) == 2
+
+
+# --- a mask without spacing takes the main image's --------------------------------
+
+
+def test_a_mask_without_voxel_metadata_takes_the_main_images_spacing(tmp_path: Path) -> None:
+    """An ilastik export carries no spacing; it used to run on (1, 1, 1) and
+    fail the alignment check against the very image it was segmented from."""
+    shape = (4, 5, 6)
+    _write_mask_tif(tmp_path / "arteriole.tif", shape)
+    _write_mask_tif(tmp_path / "venule.tif", shape)
+
+    _a, _v, arteriole_voxel, venule_voxel = load_and_validate_vessel_masks(
+        mask_role="large", enabled=True, use_ilastik=False,
+        arteriole_mask_path=tmp_path / "arteriole.tif", venule_mask_path=tmp_path / "venule.tif",
+        image_shape=shape, main_voxel_size_xyz=VOXEL_SIZE_XYZ,
+    )
+
+    assert arteriole_voxel == VOXEL_SIZE_XYZ
+    assert venule_voxel == VOXEL_SIZE_XYZ
+
+
+def test_metadata_only_policy_still_refuses_a_mask_without_spacing(tmp_path: Path) -> None:
+    shape = (4, 5, 6)
+    _write_mask_tif(tmp_path / "arteriole.tif", shape)
+    _write_mask_tif(tmp_path / "venule.tif", shape)
+
+    with pytest.raises(ValueError, match="complete metadata"):
+        load_and_validate_vessel_masks(
+            mask_role="large", enabled=True, use_ilastik=False,
+            arteriole_mask_path=tmp_path / "arteriole.tif", venule_mask_path=tmp_path / "venule.tif",
+            image_shape=shape, main_voxel_size_xyz=VOXEL_SIZE_XYZ,
+            voxel_size_policy="metadata_only",
+        )
+
+
+# --- the masks loaded last are reused ---------------------------------------------
+
+
+def _backdate(path: Path, seconds: float = 60) -> None:
+    """Stand in for a mask written long before the run that loads it: one
+    modified in the last few seconds is never remembered."""
+    mtime_ns = time.time_ns() - int(seconds * 1_000_000_000)
+    os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def _loader_call(tmp_path: Path, **options):
+    return dict(
+        mask_role="large", enabled=True, use_ilastik=False,
+        arteriole_mask_path=tmp_path / "arteriole.tif", venule_mask_path=tmp_path / "venule.tif",
+        image_shape=(4, 5, 6), main_voxel_size_xyz=VOXEL_SIZE_XYZ, **options,
+    )
+
+
+def test_the_same_files_and_settings_are_loaded_once_per_process(tmp_path: Path, monkeypatch) -> None:
+    """A run reads its masks in skeletonise (the thick-vessel restriction)
+    and again in build_network; the second read, and a repeated run, reuse
+    the cleaned masks."""
+    from haemolynx.io import vessel_masks as module
+    from haemolynx.io import clear_vessel_mask_cache
+
+    clear_vessel_mask_cache()
+    volume = np.zeros((4, 5, 6), dtype=np.uint8)
+    volume[1:3, 1:3, 1:3] = 1
+    _write_mask_with_voxel_size(tmp_path / "arteriole.tif", volume)
+    _write_mask_with_voxel_size(tmp_path / "venule.tif", np.zeros_like(volume))
+    _backdate(tmp_path / "arteriole.tif")
+    _backdate(tmp_path / "venule.tif")
+    loads = []
+    real = module._load_mask_image
+
+    def counted(path, **kwargs):
+        loads.append(Path(path).name)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(module, "_load_mask_image", counted)
+
+    first = load_and_validate_vessel_masks(**_loader_call(tmp_path))
+    second = load_and_validate_vessel_masks(**_loader_call(tmp_path))
+
+    assert loads == ["arteriole.tif", "venule.tif"], "the second call loaded nothing"
+    assert np.array_equal(first[0], second[0]) and first[2:] == second[2:]
+    assert second[0] is not first[0]
+    first[0][:] = True
+    assert not load_and_validate_vessel_masks(**_loader_call(tmp_path))[0].all(), "a fresh array each time"
+
+    load_and_validate_vessel_masks(**_loader_call(tmp_path, dilation_microns=1.0))
+    assert len(loads) == 4, "a cleanup setting changed: loaded again"
+    _write_mask_with_voxel_size(tmp_path / "arteriole.tif", np.zeros_like(volume))
+    _backdate(tmp_path / "arteriole.tif", seconds=30)  # a new mtime, past the window
+    load_and_validate_vessel_masks(**_loader_call(tmp_path, dilation_microns=1.0))
+    assert len(loads) == 6, "a file changed: loaded again"
+
+
+def test_a_mask_rewrite_that_keeps_mtime_and_size_returns_the_new_mask(tmp_path: Path) -> None:
+    """Regression (2026-10-15): ilastik re-run over its own output rewrites a
+    mask at the same size, and a rewrite in the same file-clock tick keeps the
+    mtime too (92 in 200 back-to-back TIFF writes on NTFS; FAT32 ticks every
+    2 s), so the (path, mtime, size) key handed back the old mask. Both writes
+    are pinned to one identical, recent mtime to make the collision certain."""
+    from haemolynx.io import clear_vessel_mask_cache
+
+    clear_vessel_mask_cache()
+    mtime_ns = time.time_ns()
+    old = np.zeros((4, 5, 6), dtype=np.uint8)
+    old[1:3, 1:3, 1:3] = 1
+    new = np.zeros_like(old)
+    new[0:2, 2:4, 3:5] = 1
+    venule = tmp_path / "venule.tif"
+    arteriole = tmp_path / "arteriole.tif"
+    _write_mask_with_voxel_size(venule, np.zeros_like(old))
+    _backdate(venule)
+
+    try:
+        _write_mask_with_voxel_size(arteriole, old)
+        os.utime(arteriole, ns=(mtime_ns, mtime_ns))
+        first = load_and_validate_vessel_masks(**_loader_call(tmp_path))[0]
+        size = arteriole.stat().st_size
+        _write_mask_with_voxel_size(arteriole, new)
+        os.utime(arteriole, ns=(mtime_ns, mtime_ns))
+        assert arteriole.stat().st_size == size, "the rewrite must keep the size to collide"
+        second = load_and_validate_vessel_masks(**_loader_call(tmp_path))[0]
+    finally:
+        clear_vessel_mask_cache()
+
+    assert np.array_equal(first, old.astype(bool))
+    assert np.array_equal(second, new.astype(bool))
+
+
+#: The masks every clean-up setting below changes, (z, y, x) voxels of
+#: VOXEL_SIZE_XYZ (2.0 x 0.5 x 0.4 um, 0.4 um3 each).
+CLEANUP_SHAPE = (6, 12, 16)
+
+
+def _write_masks_every_cleanup_changes(tmp_path: Path) -> None:
+    """An arteriole and a venule mask holding one case for each clean-up:
+    a speck (component volume), a two-voxel arteriole piece against the
+    venule (minority swap, opposite-attached removal), one a voxel short of
+    it (attach distance) and one lying inside a venule piece (overlap). No
+    voxel size of their own, so they take the image's, and a downsample's
+    source voxel size, under the auto policy."""
+    arteriole = np.zeros(CLEANUP_SHAPE, dtype=np.uint8)
+    venule = np.zeros(CLEANUP_SHAPE, dtype=np.uint8)
+    arteriole[0:3, 0:5, 0:6] = 1  # the arteriole, 90 voxels
+    arteriole[5, 11, 15] = 1  # a speck
+    venule[0:3, 6:12, 8:16] = 1  # the venule, 144 voxels
+    arteriole[1, 5, 10:12] = 1  # against the venule, 0.5 um from it
+    arteriole[1, 8, 6] = 1  # a voxel short of the venule, 0.8 um from it
+    venule[4:6, 0:3, 0:3] = 1  # a venule piece, 18 voxels
+    arteriole[4:6, 0:2, 0:2] = 1  # lying inside it
+    for name, volume in (("arteriole.tif", arteriole), ("venule.tif", venule)):
+        tifffile.imwrite(tmp_path / name, volume)
+        _backdate(tmp_path / name)
+
+
+def _cleanup_call(tmp_path: Path, **options):
+    return {**_loader_call(tmp_path), "image_shape": CLEANUP_SHAPE, **options}
+
+
+def _crop_box(start_x: int):
+    from haemolynx.io.crop import CropBox
+
+    return CropBox((0, 0, start_x), (6, 12, start_x + 8), CLEANUP_SHAPE)
+
+
+def _downsample_z(factor: int):
+    """Blocks of *factor* planes in z: 3 and 4 both reduce the 6 planes to 2,
+    on the image's grid of VOXEL_SIZE_XYZ either way, but group them apart."""
+    from haemolynx.io.downsample import Downsample
+
+    return Downsample(factor, (factor, 1, 1), CLEANUP_SHAPE, (2.0 / factor, 0.5, 0.4))
+
+
+_SWAP_ON = {"swap_minority_components": True}
+_OPPOSITE_ON = {
+    "remove_small_opposite_attached_components": True,
+    "opposite_attached_max_component_volume_um3": 5.0,
+}
+
+#: (setting, the settings it is changed from, its new value).
+CLEANUP_CHANGES = [
+    ("dilation_microns", {}, 1.0),
+    ("min_component_volume_um3", {}, 1.0),
+    ("swap_minority_components", {}, True),
+    ("swap_max_size_ratio", _SWAP_ON, 0.001),
+    ("swap_min_contact_fraction", _SWAP_ON, 0.99),
+    (
+        "remove_small_opposite_attached_components",
+        {"opposite_attached_max_component_volume_um3": 5.0},
+        True,
+    ),
+    ("opposite_attached_max_component_volume_um3", _OPPOSITE_ON, 1.0),
+    ("opposite_attached_max_distance_microns", _OPPOSITE_ON, 0.6),
+    ("exclude_smaller_overlapping_volumes", {}, True),
+    ("crop", {"crop": _crop_box(0), "image_shape": (6, 12, 8)}, _crop_box(8)),
+    ("downsample", {"downsample": _downsample_z(3), "image_shape": (2, 12, 16)}, _downsample_z(4)),
+]
+
+
+@pytest.mark.parametrize(
+    "name, base, changed", CLEANUP_CHANGES, ids=[name for name, _base, _changed in CLEANUP_CHANGES]
+)
+def test_a_changed_cleanup_setting_loads_the_masks_again(
+    tmp_path: Path, monkeypatch, name, base, changed
+) -> None:
+    """Every setting that changes the cleaned masks is in the cache key. One
+    left out hands back the masks cleaned the old way -- the same files, so
+    nothing else in the key differs -- and here each change alters the masks,
+    so that is a wrong answer, not only a load saved."""
+    from haemolynx.io import vessel_masks as module
+    from haemolynx.io import clear_vessel_mask_cache
+
+    _write_masks_every_cleanup_changes(tmp_path)
+    clear_vessel_mask_cache()
+    expected = load_and_validate_vessel_masks(**_cleanup_call(tmp_path, **{**base, name: changed}))
+    clear_vessel_mask_cache()
+    loads = []
+    real = module._load_mask_image
+
+    def counted(path, **kwargs):
+        loads.append(Path(path).name)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(module, "_load_mask_image", counted)
+    try:
+        first = load_and_validate_vessel_masks(**_cleanup_call(tmp_path, **base))
+        load_and_validate_vessel_masks(**_cleanup_call(tmp_path, **base))
+        assert len(loads) == 2, "the same settings again: served from the cache"
+        second = load_and_validate_vessel_masks(**_cleanup_call(tmp_path, **{**base, name: changed}))
+    finally:
+        clear_vessel_mask_cache()
+
+    assert len(loads) == 4, f"{name} changed: loaded again"
+    assert not (
+        np.array_equal(first[0], expected[0]) and np.array_equal(first[1], expected[1])
+    ), f"the change of {name} alters these masks"
+    assert np.array_equal(second[0], expected[0])
+    assert np.array_equal(second[1], expected[1])
+    assert second[2:] == expected[2:]
+
+
+def test_a_changed_voxel_size_override_is_not_served_from_the_cache(tmp_path: Path) -> None:
+    """The override is read before the masks are checked against the image:
+    masks said to be twice as coarse as it are refused, not handed back as
+    the ones remembered from a load without the override."""
+    from haemolynx.io import clear_vessel_mask_cache
+
+    _write_masks_every_cleanup_changes(tmp_path)
+    clear_vessel_mask_cache()
+    try:
+        first = load_and_validate_vessel_masks(**_cleanup_call(tmp_path))
+        assert first[2] == VOXEL_SIZE_XYZ, "no spacing of their own: the image's"
+        with pytest.raises(ValueError, match="Voxel-size mismatch"):
+            load_and_validate_vessel_masks(
+                **_cleanup_call(tmp_path, voxel_size_override_xyz=(0.8, 1.0, 4.0))
+            )
+    finally:
+        clear_vessel_mask_cache()

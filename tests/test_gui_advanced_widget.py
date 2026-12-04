@@ -74,24 +74,37 @@ def test_clicking_the_button_opens_it(panel):
     assert _shown(panel, "Skeletonise", panel._haemolynx_rows()["skeleton_bundle_scan_size"])
 
 
-def test_a_button_is_hidden_while_the_row_it_hangs_off_is_off(panel):
-    rows = panel._haemolynx_rows()
-    fwhm = panel._haemolynx_advanced["assign_diameters:use_fwhm_edge_diameters"]
+def _a_raw_image(tmp_path):
+    """A raw image for the Input tab: what reads it is greyed out without one."""
+    import numpy as np
+    import tifffile
 
-    rows["use_fwhm_edge_diameters"].value = False
+    path = tmp_path / "raw.tif"
+    tifffile.imwrite(path, np.zeros((2, 4, 4), dtype=np.uint8))
+    return str(path)
+
+
+def test_a_button_is_hidden_while_the_row_it_hangs_off_is_off(panel, tmp_path):
+    rows = panel._haemolynx_rows()
+    fwhm = panel._haemolynx_advanced["assign_diameters:measure_diameters_from_raw_image"]
+    rows["raw_image_path"].value = _a_raw_image(tmp_path)
+
+    rows["measure_diameters_from_raw_image"].value = False
     _process()
     assert not _shown(panel, "Diameters", fwhm.container)
 
-    rows["use_fwhm_edge_diameters"].value = True
+    rows["measure_diameters_from_raw_image"].value = True
     _process()
     assert _shown(panel, "Diameters", fwhm.container)
 
 
-def test_the_decoy_check_is_behind_a_button_under_do_fwhm_measurement(panel):
+def test_the_decoy_check_is_behind_a_button_under_do_fwhm_measurement(panel, tmp_path):
     rows = panel._haemolynx_rows()
     decoy = panel._haemolynx_advanced["assign_diameters:do_fwhm_measurement"]
-    fwhm = panel._haemolynx_advanced["assign_diameters:use_fwhm_edge_diameters"]
-    rows["use_fwhm_edge_diameters"].value = True
+    fwhm = panel._haemolynx_advanced["assign_diameters:measure_diameters_from_raw_image"]
+    rows["raw_image_path"].value = _a_raw_image(tmp_path)
+    rows["measure_diameters_from_raw_image"].value = True
+    rows["do_fwhm_measurement"].value = True
     _process()
 
     assert "fwhm_decoy_check" in decoy.names
@@ -114,9 +127,10 @@ def test_the_decoy_check_is_behind_a_button_under_do_fwhm_measurement(panel):
 def test_viscosity_law_is_an_ordinary_row(panel):
     rows = panel._haemolynx_rows()
     assert _shown(panel, "Haemodynamics", rows["viscosity_law"])
-    assert _shown(panel, "Diameters", rows["do_fwhm_measurement"]) is bool(
-        rows["use_fwhm_edge_diameters"].value
-    )
+    # The measure switch turns this on; the checkbox itself stays hidden.
+    rows["measure_diameters_from_raw_image"].value = True
+    _process()
+    assert not _shown(panel, "Diameters", rows["do_fwhm_measurement"])
 
 
 def test_the_count_says_how_many_hidden_settings_are_changed(panel):
@@ -166,14 +180,23 @@ def test_every_advanced_setting_the_panel_lays_out_is_behind_a_button(panel):
     assert missing == []
 
 
-def test_the_shared_ilastik_rows_move_with_their_own_button(panel):
+def test_the_shared_ilastik_rows_move_with_their_own_button(panel, tmp_path):
+    import numpy as np
+    import tifffile
+
     rows = panel._haemolynx_rows()
     block = panel._haemolynx_shared_ilastik_block
     advanced = panel._haemolynx_advanced["shared:ilastik"]
     assert set(advanced.names) == {n for n in SHARED_ILASTIK_SETTINGS if SCHEMA[n].advanced}
     assert {"ilastik_output_dir", "ilastik_output_suffix", "ilastik_timeout_seconds"} <= set(advanced.names)
 
+    # Ticked with no raw image they stay beside the main ilastik rows.
     rows["use_ilastik_segmentation"].value = True
+    _process()
+    assert _shown(panel, "Input", rows["ilastik_executable"])
+    raw = tmp_path / "raw.tif"
+    tifffile.imwrite(raw, np.zeros((4, 8, 8), dtype=np.uint8))
+    rows["raw_image_path"].value = raw
     _process()
     assert _page(panel, "Input").isAncestorOf(block.native)
     assert _shown(panel, "Input", rows["ilastik_executable"])

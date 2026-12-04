@@ -17,7 +17,7 @@ contract :mod:`.candidates` documents for the Skeletonise/Graph search.
 
 The one deliberate exception is the two exclusion-zone candidate functions'
 own safety cap: a candidate at or beyond
-:data:`haemolynx.haemodynamics.automated.MAX_EXCLUSION_FRACTION_OF_EDGE_LENGTH`
+:data:`haemolynx.haemodynamics.fwhm_diameter.MAX_EXCLUSION_FRACTION_OF_EDGE_LENGTH`
 of the sampled subgraph's own median edge length would be silently clamped
 right back down to that bound by
 ``measure_edge_diameters_fwhm_from_raw_tiff``'s own per-edge
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from haemolynx.haemodynamics.automated import MAX_EXCLUSION_FRACTION_OF_EDGE_LENGTH
+from haemolynx.haemodynamics.fwhm_diameter import MAX_EXCLUSION_FRACTION_OF_EDGE_LENGTH
 
 
 def _percentiles(values: np.ndarray, percentiles: tuple[float, ...]) -> list[float]:
@@ -46,6 +46,30 @@ def _sorted_with_none_first(values: set) -> list:
     module.
     """
     return sorted(values, key=lambda v: (0, 0.0) if v is None else (1, float(v)))
+
+
+# ---------------------------------------------------------------------------
+# Measurement model: what decides whether a width is right, so only judged on
+# vessels planted at a known width (see fwhm_search's own measurement_model)
+# ---------------------------------------------------------------------------
+def longitudinal_average_candidates(default: float = 4.0) -> list[float]:
+    """0 (one line per sample) and lengths either side of the schema
+    default -- averaging along a vessel trades noise for detail, and only the
+    image says which wins."""
+    candidates = {float(default)} | {0.0, 2.0, 4.0, 8.0}
+    return sorted(v for v in candidates if v >= 0.0) or [float(default)]
+
+
+def sample_spacing_candidates(default: float = 2.0) -> list[float]:
+    """Sample spacings either side of the schema default; a closer one
+    measures more samples per edge, at that much more cost per trial."""
+    candidates = {float(default)} | {1.0, 2.0, 4.0}
+    return sorted(v for v in candidates if v > 0.0) or [float(default)]
+
+
+def min_accepted_samples_candidates(default: int = 2) -> list[int]:
+    candidates = {int(default)} | {1, 2, 3}
+    return sorted(v for v in candidates if v >= 1) or [int(default)]
 
 
 # ---------------------------------------------------------------------------

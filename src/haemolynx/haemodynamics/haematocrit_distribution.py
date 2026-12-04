@@ -51,7 +51,9 @@ import networkx as nx
 import numpy as np
 
 from .resistance import (
+    FLOW_SOLVER_DENSE,
     build_conductance_matrix_from_graph,
+    repeated_pass_logs_at_debug,
     set_edge_flows,
     solve_flow_from_conductance_matrix,
 )
@@ -85,7 +87,8 @@ JUNCTION_RULES: tuple[str, ...] = (
 
 #: Below this |flow_signed|, an edge is treated as carrying no RBC transport
 #: (direction is undefined and haematocrit cannot meaningfully propagate
-#: through it) rather than as a genuine bifurcation branch.
+#: through it) rather than as a genuine bifurcation branch. Flows behind dead
+#: ends are exactly 0 already (:func:`iterate_flow_and_haematocrit`).
 _FLOW_EPSILON = 1e-30
 
 #: Under-relaxation of each pass's haematocrit update in
@@ -458,6 +461,10 @@ def iterate_flow_and_haematocrit(
     max_iterations: int,
     tolerance: float,
     junction_rule: str = JUNCTION_RULE_NO_SEPARATION,
+    solver: str = FLOW_SOLVER_DENSE,
+    final_solve: bool = True,
+    open_ends=None,
+    on_pass: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Solve flow and distribute haematocrit together, to a fixed point.
 
@@ -482,11 +489,18 @@ def iterate_flow_and_haematocrit(
     *recompute_resistances* runs on every pass, including the one that
     converges: ``resistance``/``conductance`` on *G* always end up derived
     from the ``discharge_haematocrit`` this function is reporting, not from
-    one pass behind it. The unavoidable residual is on the other side of
-    that recompute instead -- the *flow* this returns was solved from the
-    previous pass's resistance, so it is very slightly stale relative to
-    the resistance now on the graph, bounded by the same *tolerance* rather
-    than a full haematocrit update.
+    one pass behind it. With *final_solve* (the default) flow is then solved
+    once more from those resistances, so every vessel's pressure drop is its
+    flow times the resistance on the graph -- without it, the flows came from
+    the previous pass's resistances: within *tolerance* of them when the loop
+    converged, a whole update out when it stopped at *max_iterations*, the
+    case that matters. The haematocrit stays the one the last pass
+    distributed. A caller that solves again itself (a perturbation, a sweep's
+    unit solve) passes ``final_solve=False``.
+
+    *solver* is ``haemodynamics_solver``: ``"sparse"`` builds and solves a
+    sparse matrix on every pass, ``"dense"`` (the default) reuses one N x N
+    array.
 
     *G* must already carry an initial resistance/conductance on every edge
     (the uniform-haematocrit baseline) before the first call -- this
@@ -494,15 +508,35 @@ def iterate_flow_and_haematocrit(
     *junction_rule* is handed to every
     :func:`distribute_discharge_haematocrit` pass.
 
+    *open_ends* (:class:`~haemolynx.haemodynamics.open_ends.OpenEndConditions`)
+    are the conditions the run put on vessels leaving the image; every solve
+    takes them. An open end feeding the network has no inflow along a vessel,
+    so the distribution seeds it at *inlet_haematocrit*, as any source.
+
+    Every solve sets the flows behind dead ends to exactly 0
+    (:func:`haemolynx.graph.zero_flows_behind_dead_ends`, by the flow states
+    the caller marked on *G*: the solve stage marks them before the loop, a
+    perturbation's or sweep's copy carries the baseline's). Left as the
+    pressure solve gives them -- rounding, up to about 1e-20 m^3/s either
+    way -- a blind stub at a bifurcation counted as a third outflow, and the
+    junction was mixed rather than divided by the phase-separation law.
+
+    *on_pass* is called with ``(pass, max_iterations)`` as each pass ends:
+    the solve stage reports progress through it, and a run asked to stop is
+    stopped there, between passes, rather than at the end of the stage.
+
     Returns a dict with ``pressure``, ``node_list`` (matching
     :func:`~haemolynx.haemodynamics.resistance.solve_flow_from_conductance_matrix`'s
-    own return shape), plus ``converged`` (bool), ``iterations`` (how many
-    solves ran), ``max_delta`` (largest unrelaxed per-edge haematocrit change
+    own return shape), ``node_to_idx``, ``conductance_matrix`` (the matrix the
+    returned pressure was solved from -- current with *G* after a final
+    solve), plus ``converged`` (bool), ``iterations`` (how many passes ran,
+    not counting the final solve), ``max_delta`` (largest unrelaxed per-edge haematocrit change
     on the final pass), and the last :func:`distribute_discharge_haematocrit`
     diagnostic's ``dead_edges``/``compound_junctions``/
     ``non_bifurcation_junctions``/``unresolved_edges``.
     """
-    max_iterations = max(1, int(max_iterations))
+    # The first pass has nothing to compare with, so one alone never converges.
+    max_iterations = max(2, int(max_iterations))
     tolerance = float(tolerance)
     previous: dict[tuple, float] | None = None
     relaxation = 1.0
@@ -519,22 +553,49 @@ def iterate_flow_and_haematocrit(
     # node_to_idx rebuild on every outer iteration.
     node_list = list(G.nodes())
     node_to_idx = {node_id: idx for idx, node_id in enumerate(node_list)}
-    conductance_matrix = np.zeros((len(node_list), len(node_list)), dtype=float)
+    dense = solver == FLOW_SOLVER_DENSE
+    conductance_matrix = (
+        np.zeros((len(node_list), len(node_list)), dtype=float) if dense else None
+    )
 
-    for iteration in range(1, max_iterations + 1):
-        conductance, node_list = build_conductance_matrix_from_graph(
+    def build_matrix():
+        return build_conductance_matrix_from_graph(
             G, node_list=node_list, node_to_idx=node_to_idx, out=conductance_matrix,
+            solver=solver,
         )
-        flow = solve_flow_from_conductance_matrix(
-            conductance,
-            node_list,
+
+    from haemolynx.graph.prune import zero_flows_behind_dead_ends
+
+    from .open_ends import augment
+
+    def solve_and_set(conductance) -> dict[str, Any]:
+        """Solve with the open ends' ghosts, keep the graph's own nodes, and
+        set the flows behind dead ends to exactly 0."""
+        matrix, names, index, extra_in, extra_out = augment(
+            conductance, node_list, open_ends, node_to_idx=node_to_idx
+        )
+        solved = solve_flow_from_conductance_matrix(
+            matrix,
+            names,
             inlet_p_bc=inlet_p_bc,
             outlet_p_bc=outlet_p_bc,
-            inlet_nodes=inlet_nodes,
-            outlet_nodes=outlet_nodes,
-            node_to_idx=node_to_idx,
+            inlet_nodes=[*inlet_nodes, *extra_in],
+            outlet_nodes=[*outlet_nodes, *extra_out],
+            node_to_idx=index,
         )
-        set_edge_flows(G, node_list, flow["pressure"], node_to_idx=node_to_idx)
+        pressure = solved["pressure"][: len(node_list)]
+        set_edge_flows(G, node_list, pressure, node_to_idx=node_to_idx)
+        zero_flows_behind_dead_ends(G)
+        return {"node_list": node_list, "pressure": pressure}
+
+    for iteration in range(1, max_iterations + 1):
+        conductance, node_list = build_matrix()
+        if iteration == 1:
+            flow = solve_and_set(conductance)
+        else:
+            # What the first solve logged, every later one would log again.
+            with repeated_pass_logs_at_debug():
+                flow = solve_and_set(conductance)
         diagnostics = distribute_discharge_haematocrit(
             G, inlet_haematocrit=inlet_haematocrit, junction_rule=junction_rule,
         )
@@ -565,13 +626,17 @@ def iterate_flow_and_haematocrit(
         # discharge_haematocrit just distributed, on the converging (or
         # final) pass as much as any other. See this function's own
         # docstring for what stays very slightly stale instead.
-        recompute_resistances()
+        # The model built before the loop logged the same resistances.
+        with repeated_pass_logs_at_debug():
+            recompute_resistances()
+        if on_pass is not None:
+            on_pass(iteration, max_iterations)
 
         if has_converged:
             converged = True
             break
 
-    if not converged and max_iterations > 1:
+    if not converged:
         logger.warning(
             "[haematocrit-distribution] did not converge within %d "
             "iteration(s); largest remaining per-edge change was %.4g "
@@ -579,6 +644,11 @@ def iterate_flow_and_haematocrit(
             "haematocrit_distribution_max_iterations.",
             max_iterations, max_delta, tolerance,
         )
+
+    if final_solve:
+        conductance, node_list = build_matrix()
+        with repeated_pass_logs_at_debug():
+            flow = solve_and_set(conductance)
 
     return {
         "pressure": flow["pressure"],
@@ -590,9 +660,9 @@ def iterate_flow_and_haematocrit(
         # instead of paying the node_to_idx rebuild and the (n, n)
         # allocation a second time.
         "node_to_idx": node_to_idx,
-        "conductance_matrix": conductance_matrix,
+        "conductance_matrix": conductance,
         "converged": converged,
         "iterations": iteration,
-        "max_delta": 0.0 if max_delta == float("inf") else max_delta,
+        "max_delta": max_delta,
         **diagnostics,
     }

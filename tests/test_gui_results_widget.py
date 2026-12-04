@@ -11,6 +11,7 @@ unnoticed.
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import networkx as nx
@@ -25,7 +26,9 @@ from pytestqt.exceptions import capture_exceptions  # noqa: E402
 from haemolynx.gui._widget import (  # noqa: E402
     _add_or_update,
     _apply_layers,
+    _apply_z_filter,
     _clear_our_layers,
+    _colormap_name,
     _process_pending_qt_events,
     _run_in_background,
 )
@@ -36,6 +39,7 @@ from haemolynx.gui.results import (  # noqa: E402
     FLOW_DIRECTION,
     IMAGE,
     NODES,
+    POINTS_PROJECTION,
     SKELETON,
     VESSEL_TUBES,
     VESSELS,
@@ -43,6 +47,7 @@ from haemolynx.gui.results import (  # noqa: E402
     ResultLayers,
     StageLayers,
     perturbation_layer_names,
+    with_projection_mode,
 )
 from test_gui_results import a_graph, network, spec_named  # noqa: E402
 
@@ -94,24 +99,24 @@ def test_a_stage_becomes_layers_of_the_right_type_and_scale(viewer):
     assert by_name[VESSEL_TUBES].visible is True
 
 
-def test_the_tubes_start_flat_shaded_and_keep_the_users_shading(viewer):
-    """Flat shading lights each face on its own, so a tube reads as 3D; with
-    no shading every face is one flat colour. It is only the starting value:
-    a later stage redrawing the tubes must not undo the user's choice."""
+def test_the_tubes_start_smooth_shaded_and_keep_the_users_shading(viewer):
+    """Smooth shading lights the tube round, so it reads as one vessel; flat
+    shows its facets. It is only the starting value: a later stage redrawing
+    the tubes must not undo the user's choice."""
     from haemolynx.gui._widget import _sync_vessel_tubes
     from haemolynx.gui.vessel_tubes import TUBE_SHADING
 
     for group in a_run():
         _apply_layers(viewer, group)
     tubes = viewer.layers[VESSEL_TUBES]
-    assert TUBE_SHADING == "flat"
-    assert str(tubes.shading) == "flat"
+    assert TUBE_SHADING == "smooth"
+    assert str(tubes.shading) == "smooth"
 
-    tubes.shading = "smooth"
+    tubes.shading = "flat"
     _sync_vessel_tubes(viewer)
 
     assert viewer.layers[VESSEL_TUBES] is tubes
-    assert str(tubes.shading) == "smooth"
+    assert str(tubes.shading) == "flat"
 
 
 def test_colouring_vessels_retints_the_tube_mesh(viewer):
@@ -188,7 +193,6 @@ def test_vessel_mask_volumes_land_as_coloured_image_layers(viewer):
     assert isinstance(art_layer, napari.layers.Image)
     assert isinstance(ven_layer, napari.layers.Image)
     assert tuple(art_layer.scale) == voxel_size_zyx
-    assert art_layer.visible is True
     assert art_layer.rendering == "mip"
     assert art_layer.blending == "translucent"
     # Colormap stops: transparent at 0, role colour at 1.
@@ -196,6 +200,131 @@ def test_vessel_mask_volumes_land_as_coloured_image_layers(viewer):
     ven_high = tuple(float(c) for c in ven_layer.colormap.colors[-1])
     assert art_high == pytest.approx(MASK_COLOURS["large_arteriole_mask"], abs=1e-5)
     assert ven_high == pytest.approx(MASK_COLOURS["small_venule_mask"], abs=1e-5)
+
+
+def test_the_network_is_first_shown_without_the_volumes_round_it(viewer):
+    """A saved Batch E run opened as the segmented image and two arteriole masks
+    in dark red, every vessel tube behind them. The network's first view
+    hides them; a later stage leaves them as the user sets them."""
+    from haemolynx.gui.results import MASK_LAYERS
+
+    results = ResultLayers()
+    art = np.zeros((4, 4, 4), dtype=bool)
+    art[2, 2, 2] = True
+    _apply_layers(viewer, results.stage_finished("skeletonise", SimpleNamespace(
+        image=np.zeros((4, 4, 4), dtype=np.uint8), skeleton=np.zeros((4, 4, 4), dtype=bool),
+        voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0),
+    )))
+    assert viewer.layers[IMAGE].visible is True, "before the network, the image is all there is"
+
+    _apply_layers(viewer, results.stage_finished(
+        "build_network", network(a_graph(), large_arteriole_mask=art)
+    ))
+    mask = viewer.layers[MASK_LAYERS["large_arteriole_mask"]]
+    assert viewer.layers[IMAGE].visible is False
+    assert mask.visible is False
+    assert viewer.layers[VESSEL_TUBES].visible is True
+
+    boundaries = SimpleNamespace(
+        inlet_nodes=[0], outlet_nodes=[3], arteriole_boundary_nodes=[],
+        venule_boundary_nodes=[], graph=a_graph(), large_arteriole_mask=art,
+    )
+    _apply_layers(viewer, results.stage_finished("assign_boundaries", boundaries))
+    assert mask.visible is False, "a later stage's spec keeps it hidden"
+
+    mask.visible = True
+    viewer.layers[IMAGE].visible = True
+    _apply_layers(viewer, results.stage_finished("assign_boundaries", boundaries))
+    assert mask.visible is True and viewer.layers[IMAGE].visible is True, "and shown"
+
+
+def test_a_loaded_run_opens_on_the_network_without_volumes_or_nodes(viewer):
+    """Load run replays the stages merged; it is the network's first view too,
+    and the nodes, hidden when the network is built, stay hidden."""
+    from haemolynx.gui._widget import _apply_layer_groups
+    from haemolynx.gui.results import MASK_LAYERS
+
+    results = ResultLayers()
+    art = np.zeros((4, 4, 4), dtype=bool)
+    art[2, 2, 2] = True
+    groups = [
+        results.stage_finished("skeletonise", SimpleNamespace(
+            image=np.zeros((4, 4, 4), dtype=np.uint8), skeleton=np.zeros((4, 4, 4), dtype=bool),
+            voxel_size_xyz=(1.0, 1.0, 1.0), voxel_size_zyx=(1.0, 1.0, 1.0),
+        )),
+        results.stage_finished("build_network", network(a_graph(), large_arteriole_mask=art)),
+        results.stage_finished("assign_boundaries", SimpleNamespace(
+            inlet_nodes=[0], outlet_nodes=[3], arteriole_boundary_nodes=[],
+            venule_boundary_nodes=[], graph=a_graph(), large_arteriole_mask=art,
+        )),
+    ]
+    _apply_layer_groups(viewer, groups)
+
+    assert viewer.layers[IMAGE].visible is False
+    assert viewer.layers[MASK_LAYERS["large_arteriole_mask"]].visible is False
+    assert viewer.layers[NODES].visible is False
+    assert viewer.layers[VESSEL_TUBES].visible is True
+
+
+def boundaries_of(results):
+    return results.stage_finished("assign_boundaries", SimpleNamespace(
+        inlet_nodes=[0], outlet_nodes=[3], arteriole_boundary_nodes=[],
+        venule_boundary_nodes=[], resistance_node_pair=None))
+
+
+def drawn_on_top(viewer, name=BOUNDARY_NODES) -> bool:
+    layer = viewer.layers[name]
+    return (
+        viewer.layers[-1] is layer
+        and str(layer.blending) == "translucent_no_depth"
+        and np.allclose(np.asarray(layer.border_color), (1.0, 1.0, 1.0, 1.0))
+    )
+
+
+def test_the_terminal_nodes_are_drawn_over_tubes_added_after_them(viewer):
+    """With config.yaml every terminal node is a large-vessel stump, inside a
+    thick vessel: depth-tested and drawn before the tubes, the tubes hid all
+    three of Stack A's. A run saved before holds them drawn that way, so the
+    panel puts it right itself rather than trusting the spec."""
+    results = ResultLayers()
+    built = results.stage_finished("build_network", network(a_graph()))
+    saved = replace(spec_named(boundaries_of(results), BOUNDARY_NODES),
+                    options={"size": 6.0, "out_of_slice_display": True})
+    _add_or_update(viewer, saved)
+    assert str(viewer.layers[BOUNDARY_NODES].blending) == "translucent"
+    # Its out_of_slice_display, deprecated by napari 0.9, reaches napari as
+    # the projection mode it stands for (the suite errors on the old name).
+    assert str(viewer.layers[BOUNDARY_NODES].projection_mode) == POINTS_PROJECTION
+
+    _apply_layers(viewer, built)
+
+    assert VESSEL_TUBES in viewer.layers
+    assert drawn_on_top(viewer)
+
+
+@pytest.mark.parametrize("kind", ["points", "vectors"])
+def test_the_projection_modes_are_what_napari_makes_of_out_of_slice_display(kind):
+    """A saved run's out_of_slice_display=True draws as it did: the mode we
+    pass in its place is the one napari itself turns it into."""
+    data = np.zeros((1, 3)) if kind == "points" else np.zeros((1, 2, 3))
+    with pytest.warns(FutureWarning, match="out_of_slice_display"):
+        layer = getattr(napari.layers, kind.capitalize())(data, out_of_slice_display=True)
+    ours = with_projection_mode(kind, {"out_of_slice_display": True})["projection_mode"]
+    assert str(layer.projection_mode) == ours
+
+
+def test_the_terminal_nodes_stay_on_top_through_the_z_depth_filter(viewer):
+    """A window that drops a terminal node rebuilds the layer, which carries
+    over its size and colours but not how it is drawn."""
+    results = ResultLayers()
+    _apply_layers(viewer, results.stage_finished("build_network", network(a_graph())))
+    _apply_layers(viewer, boundaries_of(results))
+    assert drawn_on_top(viewer)
+
+    _apply_z_filter(viewer, 0.0, 15.0, z_extent=30.0)
+
+    assert len(viewer.layers[BOUNDARY_NODES].data) == 1
+    assert drawn_on_top(viewer)
 
 
 # --- a second run ------------------------------------------------------------
@@ -2116,7 +2245,7 @@ def test_the_vessels_and_nodes_get_a_colormap_dropdown(make_napari_viewer):
     assert set(offered) <= set(colormap_choices())
     assert vessel_maps.shown is True
     assert node_maps.shown is True
-    assert vessels.edge_colormap.name == "viridis"
+    assert _colormap_name(vessels) == "viridis"
     assert vessel_maps.native.currentText() == "viridis"
 
 
@@ -2127,7 +2256,7 @@ def test_vessel_colormap_combo_changes_the_layer_lut(make_napari_viewer):
     chooser = _layer_controls(viewer, vessels)._haemolynx_colormap
     before = np.array(vessels.edge_color, copy=True)
     chooser.native.setCurrentText("plasma")
-    assert vessels.edge_colormap.name == "plasma"
+    assert _colormap_name(vessels) == "plasma"
     assert not np.allclose(before, np.asarray(vessels.edge_color))
 
 
@@ -2304,9 +2433,14 @@ def test_the_vessels_colour_by_branch_order_from_the_dropdown_as_tubes_and_lines
         assert values == expected
         assert len(set(colour_per_order().values())) == 3
         tube_colours_follow_the_lines()
-    # Signed: a diverging map, centred on the capillary bed.
-    assert vessels.edge_colormap.name == "coolwarm"
+    # Signed: a diverging map, centred on the capillary bed, the arterial side
+    # red and the venous blue, as the vessel masks are drawn (coolwarm had
+    # them the other way round).
+    assert _colormap_name(vessels) == "RdBu"
     assert tuple(vessels.edge_contrast_limits) == (-1.0, 1.0)
+    signed_colours = colour_per_order()
+    art, ven = signed_colours["Art1"], signed_colours["Ven1"]
+    assert art[0] > art[2] and ven[2] > ven[0]
 
     chooser.native.setCurrentText("branch_order")
     assert _active_column(vessels) == "branch_order"
@@ -2430,3 +2564,96 @@ def test_user_arrow_length_survives_layer_refresh(make_napari_viewer):
 
     _apply_layers(viewer, group)
     assert viewer.layers[FLOW_DIRECTION].length == pytest.approx(4.2)
+
+
+# --- drawing a stage without redoing what has not changed ---------------------
+
+
+def test_recolouring_the_tubes_keeps_their_mesh_normals(viewer):
+    """A recolour changes colours only. Through napari's data path it had vispy
+    recompute every vertex normal, 0.4-0.8 s a time on a real network, several
+    times a stage."""
+    from haemolynx.gui._widget import _colour_layer
+
+    for group in a_run():
+        _apply_layers(viewer, group)
+    assert viewer.dims.ndisplay == 3
+    tubes = viewer.layers[VESSEL_TUBES]
+    mesh = viewer.window._qt_viewer.layer_to_visual[tubes].node.mesh_data
+    normals = mesh.get_vertex_normals(indexed="faces")
+
+    _colour_layer(viewer.layers[VESSELS], "none")
+
+    assert mesh.get_vertex_normals(indexed="faces") is normals, "no recompute"
+    edge = np.asarray(viewer.layers[VESSELS].edge_color)
+    np.testing.assert_allclose(mesh.get_vertex_colors()[0, :3], edge[0, :3], atol=0.05)
+    np.testing.assert_allclose(np.asarray(tubes.vertex_colors)[0, :3], edge[0, :3], atol=0.05)
+
+
+def test_a_stage_that_leaves_the_vessels_alone_keeps_the_tube_mesh(viewer, monkeypatch):
+    """Every stage ended by rebuilding the tubes, even one drawing nothing."""
+    from haemolynx.gui import _widget as widget_mod
+
+    for group in a_run():
+        _apply_layers(viewer, group)
+    built = []
+    real = widget_mod.vessel_tube_mesh
+    monkeypatch.setattr(widget_mod, "vessel_tube_mesh",
+                        lambda *a, **k: built.append(1) or real(*a, **k))
+    vertices = np.asarray(viewer.layers[VESSEL_TUBES].vertices).copy()
+
+    _apply_layers(viewer, StageLayers(stage="post_process", title="7. Post processing"))
+    assert built == []
+    np.testing.assert_array_equal(viewer.layers[VESSEL_TUBES].vertices, vertices)
+
+    # New widths are a new mesh.
+    vessels = viewer.layers[VESSELS]
+    features = dict(vessels.features)
+    features["diameter_um"] = np.full(len(vessels.data), 9.0)
+    vessels.features = features
+    _apply_layers(viewer, StageLayers(stage="solve", title="Solve"))
+    assert built == [1]
+
+
+def test_a_full_range_depth_filter_leaves_fresh_layers_alone(viewer, monkeypatch):
+    """At full range the filter is the identity, yet it rewrote every graph
+    layer and rebuilt the tubes after each stage."""
+    from haemolynx.gui import _widget as widget_mod
+
+    for group in a_run():
+        _apply_layers(viewer, group)
+    rewrites = []
+    real = widget_mod._set_z_filtered_layer_data
+    monkeypatch.setattr(widget_mod, "_set_z_filtered_layer_data",
+                        lambda viewer, layer, *a: rewrites.append(layer.name) or real(viewer, layer, *a))
+
+    widget_mod._apply_z_filter(viewer, 0.0, 100.0, z_extent=100.0)
+    assert rewrites == []
+
+    widget_mod._apply_z_filter(viewer, 0.0, 15.0, z_extent=100.0)
+    assert VESSELS in rewrites
+    narrowed = len(viewer.layers[VESSELS].data)
+    rewrites.clear()
+    widget_mod._apply_z_filter(viewer, 0.0, 100.0, z_extent=100.0)
+    assert VESSELS in rewrites, "back to full range puts the rest back"
+    assert len(viewer.layers[VESSELS].data) > narrowed
+
+
+def test_an_unchanged_volume_is_not_sent_again(viewer):
+    """Most stages hand back the image as it was; setting it again re-sliced
+    and re-uploaded the whole volume."""
+    image = np.zeros((4, 4, 4), dtype=np.uint8)
+    image[1, 1, 1] = 1
+    spec = LayerSpec(kind="image", name=IMAGE, data=image, scale=(1.0, 1.0, 1.0))
+    _add_or_update(viewer, spec)
+    sent = []
+    viewer.layers[IMAGE].events.data.connect(lambda *_: sent.append(1))
+
+    _add_or_update(viewer, LayerSpec(kind="image", name=IMAGE, data=image.copy(),
+                                     scale=(1.0, 1.0, 1.0)))
+    assert sent == []
+    changed = image.copy()
+    changed[2, 2, 2] = 1
+    _add_or_update(viewer, LayerSpec(kind="image", name=IMAGE, data=changed,
+                                     scale=(1.0, 1.0, 1.0)))
+    assert sent and int(viewer.layers[IMAGE].data[2, 2, 2]) == 1

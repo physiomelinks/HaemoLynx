@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import logging
 import re
-import warnings
 
 import numpy as np
 import networkx as nx
 
 logger = logging.getLogger(__name__)
+
+#: ``graph.UNKNOWN_VESSEL_CLASSES`` (large, small, capillary), spelled here so
+#: the diameter table does not import the graph package; a test pins the two.
+UNKNOWN_VESSEL_CLASS_LABELS = ("Unknown_Large", "Unknown_Small", "Unknown_Cap")
 
 
 def edge_selection(edges) -> set[tuple[frozenset, object]] | None:
@@ -31,7 +34,10 @@ def build_diameter_by_branch_order(
     manual_large_arteriole_diameter_by_branch_order: dict[str, float] | None = None,
     manual_large_venule_diameter_by_branch_order: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Build diameter mapping for Bxx, Artx, Venx, Large_Artx, Large_Venx labels."""
+    """Build diameter mapping for Bxx, Artx, Venx, Large_Artx, Large_Venx labels,
+    and the unknown classes a run with global vessel masks gives instead
+    (``graph.UNKNOWN_VESSEL_CLASSES``): a capillary at *default_diameter*, a
+    small vessel at the small vessels' default, a large one as Large_Art's."""
     if max_branch_order < 1:
         raise ValueError(
             f"max_branch_order must be >= 1, got {max_branch_order}."
@@ -55,6 +61,8 @@ def build_diameter_by_branch_order(
             diameter_by_branch_order[f"Ven{i}"] = default_diameter
             diameter_by_branch_order[f"Large_Art{i}"] = default_diameter
             diameter_by_branch_order[f"Large_Ven{i}"] = default_diameter
+        for label in UNKNOWN_VESSEL_CLASS_LABELS:
+            diameter_by_branch_order[label] = default_diameter
         return diameter_by_branch_order
 
     for i in range(1, max_branch_order + 1):
@@ -97,6 +105,10 @@ def build_diameter_by_branch_order(
             large_ven_key,
             default_diameter,
         )
+    unknown_large, unknown_small, unknown_capillary = UNKNOWN_VESSEL_CLASS_LABELS
+    diameter_by_branch_order[unknown_large] = default_diameter
+    diameter_by_branch_order[unknown_small] = default_small_vessel_diameter
+    diameter_by_branch_order[unknown_capillary] = default_diameter
     return diameter_by_branch_order
 
 
@@ -104,8 +116,8 @@ def build_diameter_by_branch_order(
 #: fit; ``raw_section`` is the raw image's own cross-section, fitted where
 #: FWHM failed when ``use_raw_section_fallback`` is on (see
 #: ``haemolynx.haemodynamics.raw_section``); ``endothelial`` is the internal
-#: diameter inside the endothelial wall, the run's alternative to FWHM when
-#: ``use_endothelial_diameters`` is on (see
+#: diameter inside the endothelial wall, what a run measures in place of FWHM
+#: when its raw image is an endothelial stain (see
 #: ``haemolynx.haemodynamics.endothelial``); ``edt_mask`` is the segmentation
 #: mask's own width estimate, used only when both of those failed for that
 #: edge and ``use_edt_fallback`` is on (see
@@ -120,6 +132,13 @@ DIAMETER_SOURCE_EDT = "edt_mask"
 DIAMETER_SOURCE_CLASS_MEDIAN = "class_median"
 DIAMETER_SOURCE_TABLE = "table"
 DIAMETER_SOURCE_OVERRIDE = "override"
+#: A width a synthetic network was drawn with (``haemolynx.synthetic``): the
+#: vessel's own, kept like a measurement.
+DIAMETER_SOURCE_SYNTHETIC = "synthetic"
+#: A width the template run gave its own vessel, kept on that vessel inside
+#: a synthetic network drawn round it (``synthetic.surround``): the run's own
+#: source is on the edge as ``image_diameter_source``.
+DIAMETER_SOURCE_IMAGE_RUN = "image_run"
 DIAMETER_SOURCES = frozenset(
     {
         DIAMETER_SOURCE_MEASURED,
@@ -129,6 +148,8 @@ DIAMETER_SOURCES = frozenset(
         DIAMETER_SOURCE_CLASS_MEDIAN,
         DIAMETER_SOURCE_TABLE,
         DIAMETER_SOURCE_OVERRIDE,
+        DIAMETER_SOURCE_SYNTHETIC,
+        DIAMETER_SOURCE_IMAGE_RUN,
     }
 )
 
@@ -140,6 +161,8 @@ _MEASURED_DIAMETER_SOURCES = frozenset(
         DIAMETER_SOURCE_RAW_SECTION,
         DIAMETER_SOURCE_ENDOTHELIAL,
         DIAMETER_SOURCE_EDT,
+        DIAMETER_SOURCE_SYNTHETIC,
+        DIAMETER_SOURCE_IMAGE_RUN,
     }
 )
 
@@ -154,6 +177,8 @@ _KEPT_DIAMETER_SOURCES = frozenset(
         DIAMETER_SOURCE_ENDOTHELIAL,
         DIAMETER_SOURCE_EDT,
         DIAMETER_SOURCE_OVERRIDE,
+        DIAMETER_SOURCE_SYNTHETIC,
+        DIAMETER_SOURCE_IMAGE_RUN,
     }
 )
 
@@ -192,18 +217,31 @@ def table_diameter_for_order(diameter_by_branch_order: dict, branch_order: objec
 
 #: A vessel's own ``diameter_basis`` edge attribute, when a measurement knows
 #: which diameter it read -- an endothelial internal diameter runs wall to
-#: wall (``anatomical``) whatever the run's ``diameter_basis`` says about the
-#: rest. Read wherever a vessel's viscosity is computed, so one network can
-#: hold both, each through its own form of the law.
+#: wall (``endothelial``; ``anatomical`` before), FWHM across a plasma label
+#: reads the plasma column -- whatever the run's ``diameter_basis`` (the
+#: segmentation's, ``segmentation_source``) says about the rest. Read wherever
+#: a vessel's viscosity is computed, so one network can hold both, each
+#: through its own form of the law.
 EDGE_DIAMETER_BASIS = "diameter_basis"
+
+#: The basis each raw-image measurement reads, by ``diameter_source``: FWHM
+#: and the raw-section fit run across a luminal (plasma) label, so they read
+#: the plasma column; the endothelial fit reads inside the wall ring, wall to
+#: wall. A source not listed here -- the mask's own width, the table, a hand
+#: value -- is on the run's basis, what the segmentation measures.
+MEASUREMENT_DIAMETER_BASIS: dict[str, str] = {
+    DIAMETER_SOURCE_MEASURED: "plasma_column",
+    DIAMETER_SOURCE_RAW_SECTION: "plasma_column",
+    DIAMETER_SOURCE_ENDOTHELIAL: "endothelial",
+}
 
 
 def edge_diameter_basis(data: dict, default: str) -> str:
     """The diameter basis *data*'s diameter was measured on: its own
     :data:`EDGE_DIAMETER_BASIS` when it names a known one, else *default*
     (the run's)."""
-    basis = data.get(EDGE_DIAMETER_BASIS)
-    return basis if basis in DIAMETER_BASES else default
+    basis = normalise_diameter_basis(data.get(EDGE_DIAMETER_BASIS))
+    return basis if basis in DIAMETER_BASES else normalise_diameter_basis(default)
 
 
 def positive_diameter_um(value: object) -> float | None:
@@ -278,6 +316,45 @@ def set_edge_diameter_override(data: dict, diameter_um: float) -> None:
     data.pop(EDGE_DIAMETER_BASIS, None)  # a human value is on the run's basis
 
 
+#: What an edge was measured as: every width and its flags, and the
+#: resistance built on them.
+MEASUREMENT_PREFIXES = ("fwhm_", "edt_", "raw_section_", "endothelial_")
+MEASUREMENT_ATTRIBUTES = (
+    "diameter_um",
+    "diameter_source",
+    EDGE_DIAMETER_BASIS,
+    "resistance",
+    "conductance",
+)
+
+
+def clear_edge_measurements(data: dict, *, keep_prefixes: tuple[str, ...] = ()) -> None:
+    """Delete what *data* was measured as (:data:`MEASUREMENT_PREFIXES`,
+    :data:`MEASUREMENT_ATTRIBUTES`), but the attributes named with one of
+    *keep_prefixes*."""
+    stale = [
+        name
+        for name in data
+        if (name in MEASUREMENT_ATTRIBUTES or str(name).startswith(MEASUREMENT_PREFIXES))
+        and not str(name).startswith(keep_prefixes)
+    ]
+    for name in stale:
+        del data[name]
+
+
+def start_measurement_afresh(data: dict) -> None:
+    """Clear what *data* was measured as, keeping its diameter as provisional.
+
+    The provisional diameter is what the edit gave it -- its neighbours' mean
+    for a vessel drawn by hand, the cut vessel's for each half -- held as an
+    override: a measurement replaces it, the branch-order table does not.
+    """
+    provisional = positive_diameter_um(data.get("diameter_um"))
+    clear_edge_measurements(data)
+    if provisional is not None:
+        set_edge_diameter_override(data, provisional)
+
+
 def scale_stored_edge_diameters(data: dict, scale: float) -> bool:
     """Multiply ``fwhm_diameter_um`` and ``diameter_um`` when they are set.
 
@@ -348,6 +425,7 @@ def stamp_edge_diameters(
     use_endothelial: bool = False,
     class_median_min_edges: int = 0,
     fresh_edges=None,
+    before_fallbacks=None,
 ) -> dict[str, int]:
     """Write ``diameter_um`` and ``diameter_source`` on every edge that can.
 
@@ -377,28 +455,40 @@ def stamp_edge_diameters(
     vessel whose mask was too thin to give a width has no ``edt_diameter_um``
     and so takes the class median or the table's.
 
-    An endothelial diameter runs wall to wall, so its edge is marked
-    :data:`EDGE_DIAMETER_BASIS` ``"anatomical"`` and its viscosity takes that
-    form of the law (see :func:`edge_diameter_basis`); every other source
-    is the run's own basis, and clears the mark. A class median carries the
-    basis of the widths it was taken over.
+    A diameter read from the raw image is marked with the basis that
+    measurement reads (:data:`MEASUREMENT_DIAMETER_BASIS`): an endothelial
+    diameter runs wall to wall, so its edge carries :data:`EDGE_DIAMETER_BASIS`
+    ``"endothelial"``, and FWHM's or the raw section's the plasma column; its
+    viscosity takes that form of the law (see :func:`edge_diameter_basis`)
+    whatever the segmentation's vessels are. Every other source -- the mask's
+    width, the table -- is on the run's own basis, and clears the mark. A
+    class median carries the basis of the widths it was taken over.
+
+    *before_fallbacks*, when given, is called once every edge with a width of
+    its own has it, before a class median or the table fills the rest:
+    ``before_fallbacks(G, waiting)``, *waiting* the ``(u, v, key)`` of the
+    edges still to be filled. The size convention classes the vessels there,
+    so the branch orders the fallbacks read follow from the widths
+    (``graph.tag_vessels_by_size``).
     """
     table = diameter_by_branch_order or {}
     counts = {
         "measured": 0, "raw_section": 0, "endothelial": 0, "edt_mask": 0,
-        "class_median": 0, "table": 0, "override": 0, "unset": 0,
+        "class_median": 0, "table": 0, "override": 0, "synthetic": 0, "image_run": 0, "unset": 0,
     }
 
-    def stamp(data: dict, diameter: float, source: str, *, anatomical: bool = False) -> None:
+    def stamp(data: dict, diameter: float, source: str, *, basis: str | None = None) -> None:
         data["diameter_um"] = diameter
         data["diameter_source"] = source
-        if anatomical or source == DIAMETER_SOURCE_ENDOTHELIAL:
-            data[EDGE_DIAMETER_BASIS] = "anatomical"
-        else:
+        basis = MEASUREMENT_DIAMETER_BASIS.get(source, basis)
+        if basis is None:
             data.pop(EDGE_DIAMETER_BASIS, None)
+        else:
+            data[EDGE_DIAMETER_BASIS] = basis
         counts[source] += 1
 
     unmeasured: list[dict] = []
+    waiting: list[tuple] = []
     fresh = edge_selection(fresh_edges) or set()
 
     for u, v, key, data in G.edges(keys=True, data=True):
@@ -415,10 +505,18 @@ def stamp_edge_diameters(
                 continue
         if keep:
             measured = positive_diameter_um(data.get("fwhm_diameter_um"))
-            if measured is not None:
+            if measured is not None and fwhm_demotion_reason(data) is None:
                 stamp(data, measured, DIAMETER_SOURCE_MEASURED)
                 continue
 
+        # The template run's own vessels inside a surround keep the widths that
+        # run gave them, ahead of the readings it left on them: this run's
+        # chain would read them by its own settings, not that run's.
+        if source == DIAMETER_SOURCE_IMAGE_RUN:
+            kept = positive_diameter_um(data.get("diameter_um"))
+            if kept is not None:
+                counts["image_run"] += 1
+                continue
         if use_endothelial:
             endothelial = positive_diameter_um(data.get("endothelial_diameter_um"))
             if endothelial is not None:
@@ -438,6 +536,13 @@ def stamp_edge_diameters(
             if edt is not None:
                 stamp(data, edt, DIAMETER_SOURCE_EDT)
                 continue
+        # A synthetic network's vessels were drawn at their widths: those are
+        # the measurement, never replaced by a class median or the table.
+        if source == DIAMETER_SOURCE_SYNTHETIC:
+            drawn = positive_diameter_um(data.get("diameter_um"))
+            if drawn is not None:
+                counts["synthetic"] += 1
+                continue
         # A human diameter beats the generic table (a vessel drawn by hand in
         # the post-processing tab carries one); a measurement above still
         # replaces it, as a fresh FWHM run always has.
@@ -447,14 +552,17 @@ def stamp_edge_diameters(
                 counts["override"] += 1
                 continue
         unmeasured.append(data)
+        waiting.append((u, v, key))
 
+    if before_fallbacks is not None:
+        before_fallbacks(G, waiting)
     medians = class_median_diameters(G, min_edges=class_median_min_edges)
     for data in unmeasured:
         order = data.get("branch_order")
         median = medians.get(str(order)) if order is not None else None
         if median is not None:
-            diameter, anatomical = median
-            stamp(data, diameter, DIAMETER_SOURCE_CLASS_MEDIAN, anatomical=anatomical)
+            diameter, basis = median
+            stamp(data, diameter, DIAMETER_SOURCE_CLASS_MEDIAN, basis=basis)
             continue
         table_diameter = positive_diameter_um(
             table_diameter_for_order(table, data.get("branch_order"))
@@ -468,18 +576,18 @@ def stamp_edge_diameters(
 
 def class_median_diameters(
     G: nx.MultiGraph, *, min_edges: int
-) -> dict[str, tuple[float, bool]]:
-    """``{branch_order label: (median diameter, anatomical)}`` over the edges
+) -> dict[str, tuple[float, str | None]]:
+    """``{branch_order label: (median diameter, basis)}`` over the edges
     whose ``diameter_source`` is one of this run's measurements, for each label
     with at least *min_edges* of them (none when *min_edges* is 0).
 
-    Taken over the label's edges of the basis most of them have -- wall to wall
-    (``anatomical``, the endothelial measurement) or the run's own -- so one
-    median never mixes the two.
+    Taken over the label's edges of the basis most of them have -- the one
+    their :data:`EDGE_DIAMETER_BASIS` mark names, or None for the run's own
+    (unmarked) -- so one median never mixes two; on a tie the run's own.
     """
     if int(min_edges) <= 0:
         return {}
-    by_label: dict[str, dict[bool, list[float]]] = {}
+    by_label: dict[str, dict[str | None, list[float]]] = {}
     for _u, _v, _key, data in G.edges(keys=True, data=True):
         if data.get("diameter_source") not in _MEASURED_DIAMETER_SOURCES:
             continue
@@ -487,15 +595,17 @@ def class_median_diameters(
         diameter = positive_diameter_um(data.get("diameter_um"))
         if order is None or diameter is None:
             continue
-        anatomical = data.get(EDGE_DIAMETER_BASIS) == "anatomical"
-        by_label.setdefault(str(order), {}).setdefault(anatomical, []).append(diameter)
-    medians: dict[str, tuple[float, bool]] = {}
+        basis = normalise_diameter_basis(data.get(EDGE_DIAMETER_BASIS))
+        if basis not in DIAMETER_BASES:
+            basis = None
+        by_label.setdefault(str(order), {}).setdefault(basis, []).append(diameter)
+    medians: dict[str, tuple[float, str | None]] = {}
     for label, by_basis in by_label.items():
-        anatomical, diameters = max(
-            by_basis.items(), key=lambda item: (len(item[1]), not item[0])
+        basis, diameters = max(
+            by_basis.items(), key=lambda item: (len(item[1]), item[0] is None)
         )
         if len(diameters) >= int(min_edges):
-            medians[label] = (float(np.median(diameters)), anatomical)
+            medians[label] = (float(np.median(diameters)), basis)
     return medians
 
 
@@ -533,11 +643,12 @@ def flag_fwhm_edt_disagreement(G: nx.MultiGraph, *, warn_ratio: float) -> int:
 # resistance a run produces and the laws do not agree. They live in
 # `viscosity.py` with their validity ranges; the names are re-exported here
 # because this is where callers have always found them.
-from .viscosity import (  # noqa: E402  (re-export, must follow the docstring)
+from .viscosity import (  # noqa: E402, F401  (re-export, must follow the docstring)
     CAPILLARY_REGIME_MAX_DIAMETER_UM,
     DEFAULT_HAEMATOCRIT,
     DIAMETER_BASES,
     LARGE_VESSEL_VISCOSITY_PA_S,
+    normalise_diameter_basis,
     PLACEHOLDER_REGIME_MAX_DIAMETER_UM,
     PLASMA_VISCOSITY_PA_S,
     PRIES_MAX_DIAMETER_UM,
@@ -548,6 +659,7 @@ from .viscosity import (  # noqa: E402  (re-export, must follow the docstring)
     VISCOSITY_LAWS,
     PlaceholderViscosityWarning,
     describe_law,
+    reads_in_vivo_1994,
     validity_range_um,
     viscosity_for,
 )
@@ -595,6 +707,7 @@ class PoiseuilleModel:
                 f"Unknown viscosity_law {viscosity_law!r}. Fix: choose one of "
                 f"{', '.join(VISCOSITY_LAWS)}."
             )
+        diameter_basis = normalise_diameter_basis(diameter_basis)
         if diameter_basis not in DIAMETER_BASES:
             raise ValueError(
                 f"Unknown diameter_basis {diameter_basis!r}. Fix: choose one "
@@ -625,6 +738,21 @@ class PoiseuilleModel:
             return d2 + (d1 - d2) * ((phase - 30) / 10)
         return d1
 
+    def constriction_centres(self, length: float) -> list[float]:
+        """The middle of each constriction :meth:`get_diameter_at_position`
+        puts on a vessel *length* um long: one every ``constriction_spacing``
+        from ``constriction_length / 2``, as far as the vessel's end -- the
+        same sites the probabilistic strategy places before drawing which are
+        active."""
+        if length <= 0 or self.constriction_length <= 0 or self.constriction_spacing <= 0:
+            return []
+        centres: list[float] = []
+        centre = float(self.constriction_length) / 2.0
+        while centre <= float(length):
+            centres.append(centre)
+            centre += float(self.constriction_spacing)
+        return centres
+
     def calculate_viscosity(
         self,
         diameter: float,
@@ -644,12 +772,24 @@ class PoiseuilleModel:
         overrides ``self.diameter_basis`` the same way, for a vessel whose
         diameter was measured on another basis (see :func:`edge_diameter_basis`).
         """
+        basis = self.diameter_basis if diameter_basis is None else diameter_basis
+        if self.reads_below_fitted_floor(diameter, basis):
+            # The 1994 in vivo form is singular at 1.1 um: read a narrower
+            # vessel's viscosity at the law's fitted floor. Its own width
+            # still sets the d^4 of its resistance.
+            diameter = PRIES_MIN_DIAMETER_UM
         return viscosity_for(
             diameter,
             law=self.viscosity_law,
             haematocrit=self.haematocrit if haematocrit is None else float(haematocrit),
-            diameter_basis=self.diameter_basis if diameter_basis is None else diameter_basis,
+            diameter_basis=basis,
         )
+
+    def reads_below_fitted_floor(self, diameter: float, diameter_basis: str | None = None) -> bool:
+        """Whether a vessel *diameter* um wide has its viscosity read at the
+        1994 in vivo form's fitted floor (:func:`viscosity.reads_in_vivo_1994`)."""
+        basis = self.diameter_basis if diameter_basis is None else diameter_basis
+        return 0 < float(diameter) < PRIES_MIN_DIAMETER_UM and reads_in_vivo_1994(self.viscosity_law, basis)
 
     def describe_viscosity_law(self) -> str:
         """The law and its range, for a run's metadata."""
@@ -770,9 +910,10 @@ class PoiseuilleModel:
         --------
         dict : Summary of resistance assignments
         """
-        import numpy as np
+        from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
 
-        PI = np.pi
+        from .resistance import pass_log_level
+
         results = {
             'edges_set': 0,
             'missing_branch_order': [],
@@ -782,20 +923,24 @@ class PoiseuilleModel:
             'invalid_diameter': [],
             'viscosity_calculations': {},  # Track viscosity for each diameter
             'used_fwhm_edge_diameter': 0,
+            'zero_resistance_bridges': 0,
+            'viscosity_at_fitted_floor': 0,
         }
 
-        logger.info("=== Poiseuille Resistance Calculation (Branch Order Based) ===")
-        logger.info("Formula: resistance = (128 * viscosity * length) / (pi * diameter^4)")
+        # Inside the haematocrit loop, which repeats this every pass, at DEBUG.
+        info, warning = pass_log_level(logging.INFO), pass_log_level(logging.WARNING)
+        logger.log(info, "=== Poiseuille Resistance Calculation (Branch Order Based) ===")
+        logger.log(info, "Formula: resistance = (128 * viscosity * length) / (pi * diameter^4)")
         # The law is a setting, so the log has to name the one that actually
         # ran: reading a fixed formula here made every run look identical.
-        logger.info(f"Viscosity: {self.describe_viscosity_law()}")
-        logger.info("Units: diameter and length in um; resistance in Pa.s/m^3")
+        logger.log(info, f"Viscosity: {self.describe_viscosity_law()}")
+        logger.log(info, "Units: diameter and length in um; resistance in Pa.s/m^3")
 
         # Pre-calculate viscosities for each diameter to avoid redundant calculations
         diameter_viscosity_map = {}
         for branch_order, diameter in diameter_by_branch_order.items():
             if diameter <= 0:
-                logger.warning(f"Invalid diameter {diameter} for {branch_order}")
+                logger.log(warning, f"Invalid diameter {diameter} for {branch_order}")
                 continue
             viscosity = self.calculate_viscosity(diameter)
             diameter_viscosity_map[diameter] = viscosity
@@ -803,11 +948,16 @@ class PoiseuilleModel:
                 'diameter': diameter,
                 'viscosity': viscosity
             }
-            logger.info(
+            logger.log(info,
                 f"{branch_order}: diameter={diameter}um, calculated viscosity={viscosity:.6f}"
             )
 
         for u, v, key, data in G.edges(keys=True, data=True):
+            if data.get(IS_ZERO_RESISTANCE):
+                # A thick-vessel bridge has no branch order and is no vessel:
+                # apply_final_resistance_overrides gives it its resistance.
+                results['zero_resistance_bridges'] += 1
+                continue
             # Check for branch order
             branch_order = data.get('branch_order', None)
             if branch_order is None:
@@ -851,6 +1001,8 @@ class PoiseuilleModel:
             # pays no extra cost.
             edge_haematocrit = data.get("discharge_haematocrit")
             basis = edge_diameter_basis(data, self.diameter_basis)
+            if self.reads_below_fitted_floor(diameter, basis):
+                results['viscosity_at_fitted_floor'] += 1
             if basis != self.diameter_basis:
                 # Its own basis: the precalculated map assumed the run's.
                 viscosity = self.calculate_viscosity(
@@ -881,30 +1033,35 @@ class PoiseuilleModel:
                         f"resistance={resistance:.3e} Pa.s/m^3")
 
         # Log summary
-        logger.info("=== Summary ===")
-        logger.info(f"Edges assigned resistance: {results['edges_set']}")
+        logger.log(info, "=== Summary ===")
+        logger.log(info, f"Edges assigned resistance: {results['edges_set']}")
         if prefer_edge_fwhm_diameter:
-            logger.info(
+            logger.log(info,
                 f"Edges using per-edge fwhm_diameter_um: "
                 f"{results.get('used_fwhm_edge_diameter', 0)}"
             )
         # Every count below is an edge that was skipped, so it left the graph
         # without a resistance: a problem the run recovered from, not progress.
         if results['missing_branch_order']:
-            logger.warning(
+            logger.log(warning,
                 f"Edges missing branch_order: {len(results['missing_branch_order'])}"
             )
         if results['missing_length']:
-            logger.warning(f"Edges missing length: {len(results['missing_length'])}")
+            logger.log(warning, f"Edges missing length: {len(results['missing_length'])}")
         if results['unknown_branch_order']:
-            logger.warning(
+            logger.log(warning,
                 f"Edges with unknown branch_order: {len(results['unknown_branch_order'])}"
             )
         if results['invalid_length']:
-            logger.warning(f"Edges with invalid length: {len(results['invalid_length'])}")
+            logger.log(warning, f"Edges with invalid length: {len(results['invalid_length'])}")
         if results['invalid_diameter']:
-            logger.warning(
+            logger.log(warning,
                 f"Edges with invalid diameter: {len(results['invalid_diameter'])}"
+            )
+        if results['viscosity_at_fitted_floor']:
+            logger.log(warning,
+                f"Edges narrower than {PRIES_MIN_DIAMETER_UM} um, the in vivo law's fitted floor, "
+                f"with their viscosity read at it: {results['viscosity_at_fitted_floor']}"
             )
 
         return G, results
@@ -960,9 +1117,20 @@ class PoiseuilleModel:
                     "prefer_edge_fwhm_baseline=True."
                 )
         constr_map = constriction_factor_by_branch_order
+        from haemolynx.graph.prune import flow_is_undefined
+        from haemolynx.graph.thick_vessel_junctions import IS_ZERO_RESISTANCE
 
         for u, v, key, data in G.edges(keys=True, data=True):
+            if data.get(IS_ZERO_RESISTANCE):
+                # A thick-vessel bridge has no branch order and is no vessel:
+                # apply_final_resistance_overrides gives it its resistance.
+                continue
             branch_order = data.get("branch_order")
+            if branch_order is None and flow_is_undefined(data):
+                # In a piece no inlet and outlet reach: branch orders are
+                # assigned from the inlets, and no flow runs whatever its
+                # resistance (set_poiseuille_resistances skips it too).
+                continue
             if branch_order is None:
                 raise ValueError(
                     f"Edge ({u}, {v}, {key}) missing required 'branch_order' attribute."
@@ -1025,6 +1193,13 @@ class PoiseuilleModel:
                 results["edges_set"] += 1
             except Exception as e:
                 raise ValueError(f"Resistance calculation failed for edge ({u}, {v}, {key}): {e}")
+            # Where the pattern narrows this vessel, recorded the way
+            # `constriction.apply_constriction_sites` records its sites, so the
+            # viewer can draw this strategy's pericytes too. An edge whose
+            # factor leaves d2 == d1 has a pattern that changes nothing.
+            centres = self.constriction_centres(float(length)) if d2 != d1 else []
+            G[u][v][key]["pericyte_count_assigned"] = len(centres)
+            G[u][v][key]["pericyte_centers_um"] = centres
         return G, results
 
     def set_poiseuille_edge_resistances(

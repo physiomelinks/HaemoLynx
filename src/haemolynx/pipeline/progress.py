@@ -13,7 +13,7 @@ The callback is a plain function taking one event, so what "showing progress"
 means is the consumer's decision: nothing here imports napari, Qt or tqdm, and
 nothing here writes to the console unless asked to (:func:`log_progress`).
 
-Graph building reports a second, finer level -- the eleven topology steps of
+Graph building reports a second, finer level -- the thirteen topology steps of
 :func:`haemolynx.graph.build_graph_from_skeleton` -- through the same callback,
 so a consumer that only cares about stages can ignore ``kind == "step"``.
 
@@ -25,6 +25,7 @@ missed by everything that reports it.
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Iterator, Optional, Sequence
@@ -81,15 +82,18 @@ _HAEMATOCRIT_DISTRIBUTION_SETTINGS_ON_HAEMODYNAMICS_TAB: tuple[str, ...] = (
     "haematocrit_distribution_tolerance",
 )
 
-#: The viscosity law and the uniform haematocrit it can read. Stay in the
+#: The viscosity law, its Pries override, the uniform haematocrit it can read
+#: and the red-cell volume the flux statistic counts cells by. Stay in the
 #: Diameters schema section (apply.py's section_values still finds them
 #: there), but claimed here so their rows sit on Haemodynamics beside the
-#: model that actually consumes them (build_haemodynamic_model). Only
-#: diameter_basis -- which diameter a segmented vessel measures -- stays on
-#: Diameters: that is a property of the dataset, not the blood model.
+#: model that actually consumes them (build_haemodynamic_model). Which
+#: diameter a segmented vessel measures (segmentation_source) is a property
+#: of the dataset, not the blood model, and sits with the image on Input.
 _VISCOSITY_SETTINGS_ON_HAEMODYNAMICS_TAB: tuple[str, ...] = (
     "viscosity_law",
+    "pries_viscosity_form",
     "haematocrit",
+    "red_cell_volume_fl",
 )
 
 
@@ -134,9 +138,10 @@ STAGES: tuple[Stage, ...] = (
             "skeleton_thick_vessel_max_bridge_radius_multiple",
             "skeleton_thick_vessel_max_bridge_distance_um",
             "skeleton_thick_vessel_bridge_radius_smoothing_um",
+            "skeleton_thick_vessel_large_stack_tree",
             # Declared under Vessel masks (they name which masks), but it is
             # this stage's thickness gate that reads them -- see
-            # stages._thick_vessel_restriction_mask -- so their rows sit
+            # stages.thick_vessel_restriction_mask -- so their rows sit
             # beside the thick-vessel settings they change.
             "skeleton_thick_vessel_restrict_to_mask",
             "skeleton_thick_vessel_restrict_to_mask_warn_below",
@@ -155,6 +160,10 @@ STAGES: tuple[Stage, ...] = (
             "skeleton_bridge_weight_by_segmentation",
             "skeleton_bridge_z_distance_weight",
             "skeleton_bridge_min_facing_cosine",
+            # Graph building's reconnects read them too.
+            "bridge_require_mask_support",
+            "bridge_max_background_gap_um",
+            "bridge_min_mask_fraction",
             "skeleton_component_connectivity",
             "skeleton_min_component_percent",
             "skeleton_bundle_scan_size",
@@ -182,6 +191,28 @@ STAGES: tuple[Stage, ...] = (
             "cluster_collapse_persistence_search_multiple",
             "min_stub_length",
             "min_stub_length_radius_multiple",
+            "recover_uncovered_mask_vessels",
+            "recovery_min_region_volume_um3",
+            "recovery_min_length_um",
+            "facing_dead_end_max_gap_um",
+            "remove_short_loops_under_um",
+            "lumen_cleanup_max_rounds",
+            "short_loop_keep_hole_over_um",
+            "lumen_cleanup_rewire_pairs",
+            "lumen_cleanup_guard_rejoins",
+            "retrace_lost_skeleton",
+            # Read by the thick-vessel split, graph building's last step.
+            "thick_vessel_fill_centreline_gaps",
+            "thick_vessel_extend_centreline_ends",
+            "thick_bridge_centreline_tolerance_um",
+            "extend_dead_ends_to_faces",
+            "trace_on_dead_ends",
+            "join_dead_ends_to_vessel_sides",
+            "stub_face_protection",
+            "remove_pieces_without_junction",
+            "remove_interior_dead_ends",
+            "recovery_short_loop_keep_hole_over_um",
+            "remove_interior_dead_ends_and_merge",
             "save_step_artifacts",
             # Centreline smoothing is the last thing graph building does.
             "smooth_centrelines",
@@ -233,20 +264,8 @@ STAGES: tuple[Stage, ...] = (
         ),
     ),
     Stage(
-        # Hand edits to the network, between the diameters and the flow they
-        # set: the panel can pause a run here (mid_run_postprocessing, on
-        # Input). The stage brings the edits in line with the rest of the
-        # network; it has no settings, and its tab lays out its own page.
-        call="post_process",
-        title="6. Post processing",
-        summary=(
-            "Fix the network by hand before haemodynamics: junctions where four "
-            "or more vessels meet, and vessels to add or delete."
-        ),
-    ),
-    Stage(
         call="build_haemodynamic_model",
-        title="7. Haemodynamics",
+        title="6. Haemodynamics",
         summary=(
             "Whether to solve the flow, the blood model it solves with, and "
             "the pressures to solve it at."
@@ -268,10 +287,26 @@ STAGES: tuple[Stage, ...] = (
         settings=(
             "inlet_p_bc",
             "outlet_p_bc",
+            "haemodynamics_solver",
             "do_equiv_resistance_calculation",
+            "equivalent_resistance_solver",
             *_HAEMATOCRIT_DISTRIBUTION_SETTINGS_ON_HAEMODYNAMICS_TAB,
         ),
-        tab="7. Haemodynamics",
+        tab="6. Haemodynamics",
+    ),
+    Stage(
+        # Hand edits to the solved network, with its flows on screen: the
+        # panel can pause a run here (mid_run_postprocessing, on Input). The
+        # stage brings the edits in line with the rest of the network and
+        # solves its haemodynamics again; it has no settings, and its tab
+        # lays out its own page.
+        call="post_process",
+        title="7. Post processing",
+        summary=(
+            "Fix the solved network by hand: junctions where four or more "
+            "vessels meet, and vessels to add or delete; then solve its "
+            "haemodynamics again."
+        ),
     ),
     Stage(
         call="run_perturbations",
@@ -301,11 +336,12 @@ STAGES: tuple[Stage, ...] = (
         call=None,
         title="9. Additional measurements",
         summary=(
-            "Global vessel statistics, 3D distance to a cell mask, and "
-            "vascular communities for colouring the vessels."
+            "Global vessel statistics, 3D distance to a cell mask, measurements "
+            "around pericytes, and vascular communities for colouring the vessels."
         ),
         sections=(
             "Statistics and measurements",
+            "Pericyte measurements",
             "Connectivity/Network Analysis",
             "Vascular communities",
         ),
@@ -314,7 +350,7 @@ STAGES: tuple[Stage, ...] = (
         call="export_results",
         title="10. Export",
         summary="VTK and plots.",
-        settings=("vtk_output_prefix", "base_plot_dir", "verbose_logging"),
+        settings=("base_plot_dir", "verbose_logging"),
         sections=("Solver and output",),
     ),
 )
@@ -360,8 +396,14 @@ class ProgressEvent:
     step_index: Optional[int] = None
     #: For ``STEP``: how many steps the stage has, when it knows.
     step_total: Optional[int] = None
+    #: For ``STEP``: the step now running, when the stage knows it -- what a
+    #: watcher should be shown until the next event, rather than ``step``.
+    next_step: Optional[str] = None
     #: For ``STAGE_FAILED``: what was raised.
     error: Optional[BaseException] = None
+    #: For ``STAGE_FINISHED`` and ``STAGE_FAILED``: how long the stage ran,
+    #: wall-clock seconds.
+    seconds: Optional[float] = None
 
     @property
     def completed(self) -> int:
@@ -393,13 +435,19 @@ class StageProgress:
         """How many steps this stage has reported so far."""
         return self._done
 
-    def step(self, label: str, total: Optional[int] = None) -> None:
+    def step(
+        self, label: str, total: Optional[int] = None, next_step: Optional[str] = None
+    ) -> None:
         """Report that the step named *label* has just finished.
 
         *total* is how many steps the stage will report in all; it is passed on
         every call because the caller usually has the list to hand, and the
         most recent value is the one reported. Without it a consumer gets a
         step count but no end point, and should show an indeterminate bar.
+
+        *next_step* names the step starting now. A watcher shown only *label*
+        reads the step just finished as the one running, and blames it for
+        however long the next one takes.
         """
         if total is not None:
             self._total = total
@@ -413,9 +461,27 @@ class StageProgress:
                 step=label,
                 step_index=self._done,
                 step_total=self._total,
+                next_step=next_step,
             )
         )
         self._done += 1
+
+    def fraction(self, label: str, done: int, total: int) -> None:
+        """Report how far one long step has got: *done* of *total* of its
+        parts, as the step bar shows them, *label* saying what it is doing
+        (and how long is left). Not counted as a step finished."""
+        self._run.emit(
+            ProgressEvent(
+                kind=STEP,
+                stage=self._stage.call or "",
+                title=self._stage.title,
+                index=self._index,
+                total=self._run.total,
+                step=label,
+                step_index=max(0, int(done) - 1),
+                step_total=int(total),
+            )
+        )
 
     def alive(self) -> None:
         """Report that the stage is still working, with nothing new to show.
@@ -448,10 +514,14 @@ class RunProgress:
         self,
         callback: Optional[ProgressCallback] = None,
         stages: Sequence[Stage] = STAGES,
+        checks: Optional[dict] = None,
     ) -> None:
         self._callback = callback
         #: Only stages the pipeline actually runs; a panel-only tab is not one.
         self._stages = tuple(stage for stage in stages if stage.call)
+        #: What the run's read-only checks found, by name, for its record
+        #: (``pipeline.provenance``: the manifest's ``checks``).
+        self.checks: dict = checks if checks is not None else {}
 
     @property
     def total(self) -> int:
@@ -495,12 +565,50 @@ class RunProgress:
             )
 
         self.emit(event(STAGE_STARTED))
+        started = time.perf_counter()
         try:
             yield reporter
         except BaseException as error:
-            self.emit(event(STAGE_FAILED, error=error))
+            self.emit(event(STAGE_FAILED, error=error, seconds=time.perf_counter() - started))
             raise
-        self.emit(event(STAGE_FINISHED))
+        self.emit(event(STAGE_FINISHED, seconds=time.perf_counter() - started))
+
+
+def segmentation_progress_text(progress) -> str:
+    """What a classifier segmentation is doing, for a progress bar or a
+    status line, from its ``classifier.SegmentProgress``."""
+    if progress.writing:
+        return "Writing the masks"
+    this, passes = progress.passes
+    text = "Classifying the raw image"
+    if passes > 1:
+        text += f" (pass {this} of {passes})"
+    if progress.start_plane:
+        text += f", taken up at plane {progress.start_plane}"
+    return f"{text}, {time_left(progress.remaining)}"
+
+
+def time_left(seconds: Optional[float]) -> str:
+    """About how long is left, as a person says it: ``about 2 h 05 min left``,
+    ``about 7 min left``, ``under a minute left``; None while it cannot be told."""
+    if seconds is None:
+        return "working out the time left"
+    if seconds < 60:
+        return "under a minute left"
+    minutes = int(round(seconds / 60.0))
+    if minutes < 60:
+        return f"about {minutes} min left"
+    return f"about {minutes // 60} h {minutes % 60:02d} min left"
+
+
+def format_seconds(seconds: float) -> str:
+    """A stage's wall time as a person reads it: ``0.4 s``, ``2 min 05 s``, ``1 h 02 min``."""
+    if seconds < 60:
+        return f"{seconds:.1f} s"
+    whole = int(round(seconds))
+    if whole < 3600:
+        return f"{whole // 60} min {whole % 60:02d} s"
+    return f"{whole // 3600} h {whole % 3600 // 60:02d} min"
 
 
 def log_progress(event: ProgressEvent) -> None:
@@ -515,11 +623,15 @@ def log_progress(event: ProgressEvent) -> None:
     if event.kind == STAGE_STARTED:
         logger.info(f"Stage {position}: {event.title}")
     elif event.kind == STAGE_FINISHED:
-        logger.info(f"Stage {position} done: {event.title}")
+        took = "" if event.seconds is None else f" ({format_seconds(event.seconds)})"
+        logger.info(f"Stage {position} done: {event.title}{took}")
     elif event.kind == STAGE_FAILED:
-        logger.error(f"Stage {position} failed: {event.title}: {event.error}")
+        after = "" if event.seconds is None else f" after {format_seconds(event.seconds)}"
+        logger.error(f"Stage {position} failed{after}: {event.title}: {event.error}")
     elif event.kind == STEP:
         of_total = f"/{event.step_total}" if event.step_total else ""
+        running = f"; now {event.next_step}" if event.next_step else ""
         logger.debug(
-            f"Stage {position} step {(event.step_index or 0) + 1}{of_total}: {event.step}"
+            f"Stage {position} step {(event.step_index or 0) + 1}{of_total}: "
+            f"{event.step} done{running}"
         )

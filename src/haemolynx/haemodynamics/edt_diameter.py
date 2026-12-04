@@ -1,6 +1,6 @@
 """Per-edge vessel diameter from the segmentation mask's own inscribed radius.
 
-A genuinely different technique from :mod:`haemolynx.haemodynamics.automated`'s
+A genuinely different technique from :mod:`haemolynx.haemodynamics.fwhm_diameter`'s
 FWHM fit: instead of fitting a Gaussian to a transverse intensity profile,
 this samples the mask's own Euclidean-distance-transform (EDT) inscribed
 radius (:func:`haemolynx.preprocessing.thick_vessels.inscribed_radius_map`,
@@ -15,10 +15,10 @@ disagrees strongly with the mask's own local radius (see
 the ``fwhm_edt_disagreement_ratio``/``fwhm_low_confidence_vs_edt`` attributes
 it stamps independently of that fallback).
 
-Reuses :mod:`haemolynx.haemodynamics.automated`'s own centerline-sampling
+Reuses :mod:`haemolynx.haemodynamics.fwhm_diameter`'s own centerline-sampling
 helpers (``_arc_length_parameterize``, ``_interpolate_centerline``,
 ``physical_points_to_continuous_indices``) and
-:func:`haemolynx.haemodynamics.automated._aggregate_edge_diameter` (the same
+:func:`haemolynx.haemodynamics.fwhm_diameter._aggregate_edge_diameter` (the same
 median-by-default aggregation FWHM uses) rather than re-deriving either --
 one centerline sampler and one aggregation policy for both techniques.
 
@@ -75,15 +75,16 @@ nearby: from a centreline near its wall, that is the larger vessel.
 """
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import numpy as np
 from scipy.ndimage import map_coordinates
 
+from haemolynx.preprocessing.bridge_mask_support import PackedMask
 from haemolynx.preprocessing.pointwise_distance import FeatureDistance
 from haemolynx.preprocessing.thick_vessels import inscribed_radius_map
 
-from .automated import (
+from .fwhm_diameter import (
     _aggregate_edge_diameter,
     _arc_length_parameterize,
     _interpolate_centerline,
@@ -171,8 +172,88 @@ _EDGE_ATTRIBUTES = (
 __all__ = [
     "EDT_DIAMETER_METHODS",
     "MIN_RESOLVABLE_DIAMETER_UM",
+    "mask_diameters_at_points",
     "measure_edge_diameters_from_binary_mask",
 ]
+
+
+def mask_diameters_at_points(
+    binary_mask: np.ndarray,
+    voxel_size_zyx: tuple[float, float, float],
+    groups: Sequence[tuple[np.ndarray, np.ndarray]],
+    *,
+    workers: int = 1,
+    memmap_directory=None,
+) -> list[tuple[np.ndarray, list[str]]]:
+    """The mask's width at points of its own choosing rather than an edge's
+    regular samples: *groups* is ``(points_um, tangents)`` pairs, physical
+    ``(z, y, x)`` microns on centrelines running along *tangents*, and each
+    point is read as :func:`measure_edge_diameters_from_binary_mask` reads a
+    sample -- the area-equivalent diameter of its cross-section, else twice
+    the inscribed radius (a point just off its own mask looking for it within
+    :data:`OFF_CENTRELINE_SEARCH_UM`).
+
+    Returns, per group, the diameters (NaN where neither reads) and each
+    point's ``"cross_section"``, ``"inscribed_radius"`` or ``""``. Nothing is
+    dropped as unresolved: the caller decides what a reading under
+    :data:`MIN_RESOLVABLE_DIAMETER_UM` means. The sections are read in
+    *workers* processes as the edges' are (one group a task), with the same
+    answers however many."""
+    from . import sections as sections_module  # it imports this module
+
+    packed = PackedMask.from_mask(binary_mask) if isinstance(binary_mask, np.memmap) else None
+    sample_radius = _pointwise_radius_sampler(binary_mask, voxel_size_zyx, packed=packed)
+    if sample_radius is None:
+        radius_map = inscribed_radius_map(np.asarray(binary_mask, dtype=bool), voxel_size_zyx)
+
+        def sample_radius(idx: np.ndarray) -> np.ndarray:
+            return map_coordinates(radius_map, idx.T, order=1, mode="constant", cval=0.0)
+
+    spacing = tuple(float(x) for x in voxel_size_zyx)
+    shape = tuple(int(n) for n in binary_mask.shape)
+    readable: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    payloads: list[tuple] = []
+    for points_um, tangents in groups:
+        points = np.asarray(points_um, dtype=float).reshape(-1, 3)
+        directions = np.asarray(tangents, dtype=float).reshape(-1, 3)
+        radii = np.zeros(len(points))
+        if len(points):
+            idx = physical_points_to_continuous_indices(points, voxel_size_zyx)
+            radii = np.asarray(sample_radius(idx), dtype=float)
+            off_mask = ~(np.isfinite(radii) & (radii > 0))
+            if np.any(off_mask):
+                radii[off_mask] = _nearby_radius(
+                    sample_radius, idx[off_mask], voxel_size_zyx, OFF_CENTRELINE_SEARCH_UM,
+                    directions[off_mask],
+                )
+        found = np.isfinite(radii) & (radii > 0)
+        readable.append((radii, found, np.flatnonzero(found)))
+        payloads.append((points[found], directions[found], radii[found], spacing, shape))
+
+    in_workers = int(workers) > 1 and len(payloads) >= sections_module.MIN_EDGES_FOR_WORKERS
+    if in_workers and packed is None:
+        packed = PackedMask.from_mask(binary_mask)
+    if _single_plane(binary_mask):
+        # No section across a vessel in a 2D image (see
+        # measure_edge_diameters_from_binary_mask): the inscribed radius reads it.
+        section_readings = [[float("nan")] * len(payload[0]) for payload in payloads]
+    else:
+        section_readings = sections_module.run_edge_tasks(
+            _edge_sections, payloads, volume=packed.bits if packed is not None else binary_mask,
+            workers=int(workers), memmap_directory=memmap_directory,
+        )
+
+    results: list[tuple[np.ndarray, list[str]]] = []
+    for (radii, found, rows), sections in zip(readable, section_readings):
+        diameters = np.full(len(radii), np.nan)
+        methods = [""] * len(radii)
+        for row, section in zip(rows, sections):
+            if np.isfinite(section) and section > 0:
+                diameters[row], methods[row] = float(section), "cross_section"
+            else:
+                diameters[row], methods[row] = 2.0 * float(radii[row]), "inscribed_radius"
+        results.append((diameters, methods))
+    return results
 
 
 def measure_edge_diameters_from_binary_mask(
@@ -187,6 +268,8 @@ def measure_edge_diameters_from_binary_mask(
     method: Literal["cross_section", "inscribed_radius"] = "cross_section",
     min_resolvable_diameter_um: float = MIN_RESOLVABLE_DIAMETER_UM,
     edges: Any = None,
+    workers: int = 1,
+    memmap_directory=None,
 ) -> dict[str, Any]:
     """Measure per-edge diameters (µm) from *binary_mask*.
 
@@ -195,7 +278,7 @@ def measure_edge_diameters_from_binary_mask(
     cross-section there; with ``"inscribed_radius"`` it is ``2 * radius``,
     *radius* being the mask's EDT inscribed radius at that point, trilinearly
     interpolated the same way
-    :func:`haemolynx.haemodynamics.automated.measure_edge_diameters_fwhm_from_raw_tiff`
+    :func:`haemolynx.haemodynamics.fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff`
     samples its own intensity volume. See the module docstring for how
     they compare.
 
@@ -218,7 +301,7 @@ def measure_edge_diameters_from_binary_mask(
     aggregation :
         How to collapse one edge's accepted per-sample diameters into one
         value -- ``median`` (default) or ``mean``. Shares
-        :func:`haemolynx.haemodynamics.automated._aggregate_edge_diameter`
+        :func:`haemolynx.haemodynamics.fwhm_diameter._aggregate_edge_diameter`
         with the FWHM path, so both techniques resolve outliers the same way.
     use_memmap :
         The low-RAM option. Instead of transforming the whole mask, reads the
@@ -226,7 +309,10 @@ def measure_edge_diameters_from_binary_mask(
         touches (see :mod:`haemolynx.preprocessing.pointwise_distance`), and
         never converts *binary_mask* to a whole-volume boolean copy. Same
         diameters, bar a last-bit difference where two background voxels are
-        exactly equidistant under a non-representable voxel spacing.
+        exactly equidistant under a non-representable voxel spacing. It, or
+        a memmapped *binary_mask*, also has the mask read voxel by voxel from
+        a packed copy in RAM (``preprocessing.PackedMask``, an eighth of its
+        bytes): the same answers.
     min_resolvable_diameter_um :
         Readings narrower than this (see :data:`MIN_RESOLVABLE_DIAMETER_UM`)
         are left out of the edge's median; an edge with none left is skipped
@@ -235,14 +321,22 @@ def measure_edge_diameters_from_binary_mask(
     edges :
         Measure only these ``(u, v, key)`` edges (either way round); every
         other edge keeps what it has. ``None`` (default) measures them all.
+    workers :
+        Processes the edges' cross-sections are read in (see
+        :func:`~haemolynx.haemodynamics.sections.run_edge_tasks`: only with
+        enough edges to repay starting them), sharing the mask as packed
+        bits written under *memmap_directory*. The widths are the same
+        however many.
 
     Returns
     -------
     A summary shaped like
-    :func:`haemolynx.haemodynamics.automated.measure_edge_diameters_fwhm_from_raw_tiff`'s
+    :func:`haemolynx.haemodynamics.fwhm_diameter.measure_edge_diameters_fwhm_from_raw_tiff`'s
     own: ``edges_measured``, ``edges_skipped`` (list of
     ``(u, v, key, reason)``), ``per_edge``.
     """
+    from . import sections as sections_module  # it imports this module
+
     if sample_spacing_along_edge_um <= 0:
         raise ValueError("sample_spacing_along_edge_um must be positive.")
     if min_resolvable_diameter_um < 0:
@@ -250,11 +344,22 @@ def measure_edge_diameters_from_binary_mask(
     min_resolvable = float(min_resolvable_diameter_um)
     if method not in EDT_DIAMETER_METHODS:
         raise ValueError(f"method must be one of {EDT_DIAMETER_METHODS}; got {method!r}.")
+    if _single_plane(binary_mask):
+        # A 2D image has no section across a vessel: the plane normal to it
+        # is a line one voxel deep, whose area-equivalent circle reads a 10 um
+        # vessel 3.6 um. The in-plane inscribed radius is its half-width.
+        method = "inscribed_radius"
 
     # The inscribed radius only at the voxels the samples read: the same
     # values as transforming the whole mask, and on a real 287 x 512 x 512
     # stack 89 s -> 32 s for 300 edges, 298 s -> 263 s for all 3,191.
-    sample_radius = _pointwise_radius_sampler(binary_mask, voxel_size_zyx)
+    # A disk-backed mask is read as bits from RAM (an eighth of its bytes):
+    # every sample's section plane and radius read it voxel by voxel, which
+    # on a memmap is a page of the disk at random once it is out of cache.
+    packed = (
+        PackedMask.from_mask(binary_mask) if use_memmap or isinstance(binary_mask, np.memmap) else None
+    )
+    sample_radius = _pointwise_radius_sampler(binary_mask, voxel_size_zyx, packed=packed)
     if sample_radius is None:
         mask = np.asarray(binary_mask, dtype=bool)
         radius_map = inscribed_radius_map(mask, voxel_size_zyx)
@@ -270,19 +375,26 @@ def measure_edge_diameters_from_binary_mask(
         "per_edge": [],
     }
 
+    # Each edge in turn: a skip reason, or its inscribed radii and, for the
+    # cross-section method, the payload its sections are read from. The
+    # sections are most of the time (95% of Stack A's 150 s in one process),
+    # so they go to worker processes; the edges are then finished in this
+    # order, so the summary is the same however many there were.
+    pending: list[tuple] = []
+    payloads: list[tuple] = []
     chosen = edge_selection(edges)
     for u, v, key, data in G.edges(keys=True, data=True):
         if chosen is not None and (frozenset((u, v)), key) not in chosen:
             continue
         vox = data.get("voxels")
         if not vox or len(vox) < 2:
-            summary["edges_skipped"].append((u, v, key, "no_voxels"))
+            pending.append((u, v, key, "no_voxels"))
             continue
 
         poly = np.asarray(vox, dtype=float)
         s, total_len = _arc_length_parameterize(poly)
         if total_len <= 0:
-            summary["edges_skipped"].append((u, v, key, "zero_length"))
+            pending.append((u, v, key, "zero_length"))
             continue
 
         for stale in _EDGE_ATTRIBUTES:
@@ -310,20 +422,37 @@ def measure_edge_diameters_from_binary_mask(
             data["edt_off_centreline_samples"] = int(np.count_nonzero(off_mask))
         radii = [float(value) for value in values if np.isfinite(value) and value > 0]
         if not radii:
-            summary["edges_skipped"].append((u, v, key, "edt_failed"))
+            pending.append((u, v, key, "edt_failed"))
             continue
+        section_index = None
+        if method == "cross_section":
+            section_index = len(payloads)
+            payloads.append((
+                np.asarray(sample_points, dtype=float), tangents,
+                np.where(np.isfinite(values), values, 0.0),
+                tuple(float(x) for x in voxel_size_zyx), tuple(int(n) for n in binary_mask.shape),
+            ))
+        pending.append((u, v, key, (data, radii, section_index)))
 
+    # Workers read the mask from its packed bits, an eighth of its bytes.
+    in_workers = int(workers) > 1 and len(payloads) >= sections_module.MIN_EDGES_FOR_WORKERS
+    if in_workers and packed is None:
+        packed = PackedMask.from_mask(binary_mask)
+    section_volume = packed.bits if packed is not None else binary_mask
+    section_readings = sections_module.run_edge_tasks(
+        _edge_sections, payloads, volume=section_volume, workers=int(workers),
+        memmap_directory=memmap_directory,
+    )
+
+    for u, v, key, outcome in pending:
+        if isinstance(outcome, str):
+            summary["edges_skipped"].append((u, v, key, outcome))
+            continue
+        data, radii, section_index = outcome
         diameters = [2.0 * radius for radius in radii]
         used = "inscribed_radius"
-        if method == "cross_section":
-            sections = [
-                _cross_section_diameter(
-                    binary_mask, point, tangent, voxel_size_zyx,
-                    guide_radius_um=float(radius) if np.isfinite(radius) else 0.0,
-                )
-                for point, tangent, radius in zip(sample_points, tangents, values)
-            ]
-            closed = [d for d in sections if np.isfinite(d) and d > 0]
+        if section_index is not None:
+            closed = [d for d in section_readings[section_index] if np.isfinite(d) and d > 0]
             if closed:
                 diameters = closed
                 used = "cross_section"
@@ -357,6 +486,25 @@ def measure_edge_diameters_from_binary_mask(
     return summary
 
 
+def _single_plane(mask) -> bool:
+    """Whether *mask* is a 2D image read as a single plane, ``(1, y, x)``."""
+    return len(getattr(mask, "shape", ())) == 3 and int(mask.shape[0]) == 1
+
+
+def _edge_sections(volume: np.ndarray, payload: tuple) -> list[float]:
+    """One edge's :func:`_cross_section_diameter` readings. *volume* is the
+    mask, or its packed bits (one-dimensional), which the payload's shape
+    turns back into a ``PackedMask`` -- a module-level function, so worker
+    processes can run it (see
+    :func:`~haemolynx.haemodynamics.sections.run_edge_tasks`)."""
+    points, tangents, guide_radii, voxel_size_zyx, shape = payload
+    mask = PackedMask(volume, shape) if volume.ndim == 1 else volume
+    return [
+        _cross_section_diameter(mask, point, tangent, voxel_size_zyx, guide_radius_um=float(radius))
+        for point, tangent, radius in zip(points, tangents, guide_radii)
+    ]
+
+
 def _centreline_tangents(poly: np.ndarray, s: np.ndarray, total: float, at: np.ndarray) -> np.ndarray:
     """Unit direction of the centreline at arc lengths *at*, over a short window."""
     ahead = _interpolate_centerline(poly, s, np.clip(at + TANGENT_HALF_WINDOW_UM, 0.0, total))
@@ -366,16 +514,20 @@ def _centreline_tangents(poly: np.ndarray, s: np.ndarray, total: float, at: np.n
     return tangents / np.where(norms > 0, norms, 1.0)
 
 
-def _nearest_mask_values(mask: np.ndarray, idx: np.ndarray) -> np.ndarray:
+def _nearest_mask_values(mask: np.ndarray | PackedMask, idx: np.ndarray) -> np.ndarray:
     """Whether the voxel nearest each continuous index is foreground; False
-    outside the volume. Reads only those voxels, so a memmap stays on disk."""
+    outside the volume. Reads only those voxels, so a memmap stays on disk;
+    *mask* may be a ``PackedMask`` of it."""
     nearest = np.rint(np.asarray(idx, dtype=float)).astype(np.intp)
     shape = np.asarray(mask.shape)
     inside = np.all((nearest >= 0) & (nearest < shape), axis=1)
     values = np.zeros(len(nearest), dtype=bool)
     if np.any(inside):
         within = nearest[inside]
-        values[inside] = np.asarray(mask[within[:, 0], within[:, 1], within[:, 2]]) != 0
+        if isinstance(mask, PackedMask):
+            values[inside] = mask.contains(within)
+        else:
+            values[inside] = np.asarray(mask[within[:, 0], within[:, 1], within[:, 2]]) != 0
     return values
 
 
@@ -590,7 +742,7 @@ def _nearby_radius(
     return radius
 
 
-def _pointwise_radius_sampler(binary_mask: np.ndarray, voxel_size_zyx):
+def _pointwise_radius_sampler(binary_mask: np.ndarray, voxel_size_zyx, *, packed: PackedMask | None = None):
     """``map_coordinates(inscribed_radius_map(mask), idx.T, order=1,
     mode="constant")`` without the map, or ``None`` when the mask is all
     foreground (where scipy's transform is not a distance, so only the
@@ -598,13 +750,15 @@ def _pointwise_radius_sampler(binary_mask: np.ndarray, voxel_size_zyx):
 
     Each point is interpolated over the 2x2x2 box of voxels it reads, clipped
     to the volume the same way the whole map is, so scipy's own interpolation
-    runs on the same values with the same edge handling.
+    runs on the same values with the same edge handling. *packed*, the mask
+    as bits, is read in place of it voxel by voxel.
     """
     shape = np.asarray(binary_mask.shape)
     if not np.any(binary_mask):
         return lambda idx: np.zeros(len(idx), dtype=np.float64)
     distances = FeatureDistance(
-        binary_mask, feature_value=False, sampling=tuple(float(v) for v in voxel_size_zyx)
+        binary_mask, feature_value=False, sampling=tuple(float(v) for v in voxel_size_zyx),
+        packed=packed,
     )
     if not distances.has_surface:
         return None

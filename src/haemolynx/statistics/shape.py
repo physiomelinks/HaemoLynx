@@ -6,10 +6,10 @@ from typing import Any, Dict, Optional, Union
 import numpy as np
 import networkx as nx
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import euclidean
 
 from haemolynx.visualization.geometry import edge_polyline
 
+from ._contracted import vessel_span_um
 from ._sampling import REPRODUCIBILITY_SEED
 
 #: Above this many unique node pairs, path efficiency is estimated from a
@@ -17,13 +17,34 @@ from ._sampling import REPRODUCIBILITY_SEED
 #: quadratic in node count on a large network.
 DEFAULT_PATH_EFFICIENCY_MAX_PAIRS = 5000
 
+#: A density over a volume of 0 (a network of one point, no tissue found):
+#: not 0, which would read as no vessels.
+_NO_VOLUME = "N/A (no volume to divide by)"
+
+
+def node_box_volume_um3(positions: np.ndarray, voxel_size) -> float:
+    """The volume (um^3) of the box *positions* (``(z, y, x)`` um) span. An
+    axis they do not spread along -- a 2D image's z, a network lying in one
+    plane -- is one voxel deep (*voxel_size*, ``(z, y, x)``), as the whole
+    image's volume has it, so a flat network's density divides by a slab of
+    one voxel rather than by nothing. Points that all coincide span 0."""
+    extent = positions.max(axis=0) - positions.min(axis=0)
+    if not np.any(extent > 0):
+        return 0.0
+    spacing = np.asarray(voxel_size if voxel_size is not None else (1.0, 1.0, 1.0), dtype=float)
+    return float(np.prod(np.where(extent > 0, extent, spacing)))
+
 
 def compute_tortuosity_measures(
     G: Union[nx.Graph, nx.MultiGraph],
     node_positions: Optional[dict],
     is_multigraph: bool,
+    *,
+    own_ends: Optional[dict] = None,
 ) -> Dict[str, Any]:
-    """Compute tortuosity index and curvature."""
+    """Compute tortuosity index and curvature: each vessel's length over the
+    straight distance between its own two ends (*own_ends* where contracting
+    the bridges moved one, see :mod:`._contracted`)."""
     if node_positions is None:
         return {
             "Average Tortuosity Index": "N/A (no position data)",
@@ -35,10 +56,8 @@ def compute_tortuosity_measures(
     for item in it:
         u, v = item[0], item[1]
         edge_data = item[-1]
-        if u in node_positions and v in node_positions:
-            pos_u = np.array(node_positions[u])
-            pos_v = np.array(node_positions[v])
-            straight = euclidean(pos_u, pos_v)
+        straight = vessel_span_um(u, v, edge_data, node_positions, own_ends)
+        if straight is not None:
             path_length = edge_data.get("length", straight)
             if straight > 0:
                 tortuosity_indices.append(path_length / straight)
@@ -175,7 +194,9 @@ def _centreline_points(
 
 def _fractal_entries(name: str, fit: Dict[str, Any]) -> Dict[str, Any]:
     if not np.isfinite(fit["r_squared"]):
-        return {name: fit["dimension"], f"{name} R^2": "N/A (no scaling range to fit)"}
+        # No line was fitted: a dimension of 0 would read as a measurement.
+        unfitted = "N/A (no scaling range to fit)"
+        return {name: unfitted, f"{name} R^2": unfitted}
     return {
         name: fit["dimension"],
         f"{name} R^2": fit["r_squared"],
@@ -264,7 +285,9 @@ def compute_path_efficiency(
         G_s = G
 
     # Efficiency is undefined for disconnected graphs because some node pairs
-    # have infinite path length.
+    # have infinite path length, and for no network at all (networkx raises).
+    if G_s.number_of_nodes() == 0:
+        return {"Path Efficiency": "N/A (no vessels)"}
     if not nx.is_connected(G_s):
         return {"Path Efficiency": "N/A (disconnected graph)"}
 
@@ -424,11 +447,9 @@ def compute_vessel_density(
             [node_positions[n] for n in G.nodes() if n in node_positions]
         )
         if len(positions) > 0:
-            vol = np.prod(
-                positions.max(axis=0) - positions.min(axis=0)
-            )
+            vol = node_box_volume_um3(positions, voxel_size)
             out["Vessel Density in Tissue (microns/micron³)"] = (
-                total_length / vol if vol > 0 else 0
+                total_length / vol if vol > 0 else _NO_VOLUME
             )
             out["Vessel-Occupied Volume (micron³)"] = vol
         else:
@@ -441,13 +462,13 @@ def compute_vessel_density(
         tissue_volume = float(tissue_volume_um3)
         out["Tissue Volume (micron³)"] = tissue_volume
         out["Vessel Density in Tissue (microns/micron³)"] = (
-            total_length / tissue_volume if tissue_volume > 0 else 0
+            total_length / tissue_volume if tissue_volume > 0 else _NO_VOLUME
         )
         out["Tissue Volume Source"] = "tissue surface measured from the raw image"
         if vessel_volume_um3 is not None:
             out["Vessel Volume in Tissue (micron³)"] = float(vessel_volume_um3)
             out["Vascular Volume Fraction in Tissue"] = (
-                float(vessel_volume_um3) / tissue_volume if tissue_volume > 0 else 0
+                float(vessel_volume_um3) / tissue_volume if tissue_volume > 0 else _NO_VOLUME
             )
     elif "Vessel-Occupied Volume (micron³)" in out:
         out["Tissue Volume Source"] = "bounding box of the network's nodes"
@@ -457,7 +478,7 @@ def compute_vessel_density(
             [d * v for d, v in zip(image_dimensions, voxel_size)]
         )
         out["Vessel Density in Whole Image (microns/micron³)"] = (
-            total_length / img_vol if img_vol > 0 else 0
+            total_length / img_vol if img_vol > 0 else _NO_VOLUME
         )
         out["Total Image Volume (micron³)"] = img_vol
     else:
@@ -493,6 +514,14 @@ def compute_intercapillary_distance(
     input to Krogh-cylinder oxygen-diffusion modelling: how far the tissue
     between two vessels reaches.
 
+    With a solved flow, the same spacing over the vessels carrying flow alone
+    (:func:`~haemolynx.statistics.flux_heterogeneity.is_carrying`: the solve
+    reached the vessel and its flow is above the carrying floor), each flowing
+    vessel's nearest unrelated *flowing* vessel -- how far the tissue between
+    perfused vessels reaches once stalled and unperfused ones drop out --
+    beside the rows over every vessel, with the ratio of the two medians
+    (``Flowing Over All Median Intercapillary Distance``).
+
     The median along the vessel, not its closest approach: a vessel's nearest
     unrelated neighbour is usually a vessel two junctions away, met right at
     the junction, so the closest approach ran low for almost every vessel.
@@ -501,15 +530,18 @@ def compute_intercapillary_distance(
     """
     from haemolynx.geometry import resample_at_step
 
+    from .flux_heterogeneity import carrying_floor, is_carrying
+
     is_mg = isinstance(G, (nx.MultiGraph, nx.MultiDiGraph))
     raw_edges = (
         list(G.edges(keys=True, data=True))
         if is_mg
         else [(u, v, 0, d) for u, v, d in G.edges(data=True)]
     )
+    has_flow = any(_is_finite_number(d.get("flow_abs")) for _u, _v, _k, d in raw_edges)
+    floor = carrying_floor(G) if has_flow else 0.0
 
     edge_points: list = []
-    incident: Dict[Any, set] = {}
     for u, v, _key, data in raw_edges:
         try:
             points = np.asarray(edge_polyline(G, u, v, data), dtype=float)
@@ -517,31 +549,77 @@ def compute_intercapillary_distance(
             continue
         if points.ndim != 2 or points.shape[0] == 0:
             continue
-        idx = len(edge_points)
-        edge_points.append((resample_at_step(points, sample_step_um), u, v))
+        carrying = has_flow and is_carrying(data, floor)
+        edge_points.append((resample_at_step(points, sample_step_um), u, v, carrying))
+
+    result = _intercapillary_rows(edge_points, "", "fewer than two edges")
+    flowing_names = _INTERCAPILLARY_FLOWING_NAMES
+    if not has_flow:
+        reason = "N/A (needs a solved flow (run haemodynamics))"
+        result[flowing_names[0]] = reason
+        result[flowing_names[1]] = reason
+        result[flowing_names[2]] = 0
+        result[_INTERCAPILLARY_FLOWING_RATIO] = reason
+        return result
+    flowing = [entry for entry in edge_points if entry[3]]
+    result.update(
+        _intercapillary_rows(flowing, "Between Flowing Vessels", "fewer than two vessels carry flow")
+    )
+    median_all = result["Median Intercapillary Distance (microns)"]
+    median_flowing = result[flowing_names[1]]
+    if isinstance(median_all, float) and isinstance(median_flowing, float):
+        result[_INTERCAPILLARY_FLOWING_RATIO] = (
+            median_flowing / median_all if median_all > 0 else np.nan
+        )
+    else:
+        result[_INTERCAPILLARY_FLOWING_RATIO] = (
+            median_flowing if isinstance(median_flowing, str) else median_all
+        )
+    return result
+
+
+def _is_finite_number(value: Any) -> bool:
+    try:
+        return bool(np.isfinite(float(value)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _intercapillary_names(qualifier: str) -> tuple[str, str, str]:
+    """(mean, median, sample count) row names; *qualifier* follows
+    "Intercapillary Distance" ("Between Flowing Vessels"), or is empty."""
+    what = f"Intercapillary Distance {qualifier}".strip()
+    return (f"Mean {what} (microns)", f"Median {what} (microns)", f"{what} Sample Count")
+
+
+_INTERCAPILLARY_FLOWING_NAMES = _intercapillary_names("Between Flowing Vessels")
+#: The flowing vessels' median spacing over every vessel's.
+_INTERCAPILLARY_FLOWING_RATIO = "Flowing Over All Median Intercapillary Distance"
+
+
+def _intercapillary_rows(edge_points: list, qualifier: str, too_few: str) -> Dict[str, Any]:
+    """The spacing rows over *edge_points* (``(points, u, v, ...)`` per
+    edge): each edge's median distance along it to the nearest point of
+    another edge in the list sharing no node with it, as the mean and median
+    over edges and how many edges found one."""
+    mean_name, median_name, count_name = _intercapillary_names(qualifier)
+    if len(edge_points) < 2:
+        return {mean_name: f"N/A ({too_few})", median_name: f"N/A ({too_few})", count_name: 0}
+
+    incident: Dict[Any, set] = {}
+    for idx, (_pts, u, v, *_rest) in enumerate(edge_points):
         incident.setdefault(u, set()).add(idx)
         incident.setdefault(v, set()).add(idx)
-
-    if len(edge_points) < 2:
-        return {
-            "Mean Intercapillary Distance (microns)": "N/A (fewer than two edges)",
-            "Median Intercapillary Distance (microns)": "N/A (fewer than two edges)",
-            "Intercapillary Distance Sample Count": 0,
-        }
-
-    all_points = np.concatenate([pts for pts, _u, _v in edge_points], axis=0)
+    all_points = np.concatenate([entry[0] for entry in edge_points], axis=0)
     point_edge_idx = np.concatenate(
-        [
-            np.full(pts.shape[0], i, dtype=np.intp)
-            for i, (pts, _u, _v) in enumerate(edge_points)
-        ]
+        [np.full(entry[0].shape[0], i, dtype=np.intp) for i, entry in enumerate(edge_points)]
     )
     tree = cKDTree(all_points)
     neighbour_counts = [k for k in _INTERCAPILLARY_NEIGHBOUR_COUNTS if k < all_points.shape[0]]
     neighbour_counts.append(all_points.shape[0])
 
     distances: list[float] = []
-    for i, (points, u, v) in enumerate(edge_points):
+    for i, (points, u, v, *_rest) in enumerate(edge_points):
         forbidden = np.fromiter(
             {i} | incident.get(u, set()) | incident.get(v, set()), dtype=np.intp
         )
@@ -563,17 +641,10 @@ def compute_intercapillary_distance(
             distances.append(float(np.nanmedian(nearest)))
 
     if not distances:
-        return {
-            "Mean Intercapillary Distance (microns)": (
-                "N/A (no edge found an unrelated neighbour)"
-            ),
-            "Median Intercapillary Distance (microns)": (
-                "N/A (no edge found an unrelated neighbour)"
-            ),
-            "Intercapillary Distance Sample Count": 0,
-        }
+        reason = "N/A (no edge found an unrelated neighbour)"
+        return {mean_name: reason, median_name: reason, count_name: 0}
     return {
-        "Mean Intercapillary Distance (microns)": float(np.mean(distances)),
-        "Median Intercapillary Distance (microns)": float(np.median(distances)),
-        "Intercapillary Distance Sample Count": len(distances),
+        mean_name: float(np.mean(distances)),
+        median_name: float(np.median(distances)),
+        count_name: len(distances),
     }

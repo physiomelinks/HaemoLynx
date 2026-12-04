@@ -144,6 +144,40 @@ def test_remove_small_opposite_attached_large_vessel_components():
     assert int(stats["venule"]["removed_component_count"]) == 1
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_two_small_pieces_touching_only_each_other_both_stay(tmp_path, low_memory):
+    """Regression: a small arteriole piece and a small venule piece touching
+    only each other each counted as attached to the other class, and both
+    were removed, leaving a gap where a vessel ran. A small piece against the
+    other class's real vessel still goes, and the other way round as well."""
+    arteriole = np.zeros((20, 20, 40), dtype=bool)
+    venule = np.zeros_like(arteriole)
+    arteriole[8:10, 8:10, 2:4] = True   # small, touching only the small venule piece
+    venule[8:10, 8:10, 4:6] = True
+    arteriole[5:15, 5:15, 20:30] = True  # a real arteriole...
+    venule[8:10, 8:10, 30:32] = True     # ...with a small venule piece against it
+    venule[5:15, 5:15, 34:40] = True     # a real venule...
+    arteriole[8:10, 8:10, 32:34] = True  # ...with a small arteriole piece against it
+
+    cleaned_arteriole, cleaned_venule, stats = remove_small_opposite_attached_large_vessel_components(
+        arteriole,
+        venule,
+        voxel_size_xyz=(1.0, 1.0, 1.0),
+        max_component_volume_um3=20.0,
+        max_attach_distance_microns=1.0,
+        low_memory=low_memory,
+        memmap_directory=tmp_path,
+    )
+
+    cleaned_arteriole, cleaned_venule = np.asarray(cleaned_arteriole), np.asarray(cleaned_venule)
+    assert cleaned_arteriole[8:10, 8:10, 2:4].all() and cleaned_venule[8:10, 8:10, 4:6].all()
+    assert not cleaned_venule[8:10, 8:10, 30:32].any()
+    assert not cleaned_arteriole[8:10, 8:10, 32:34].any()
+    assert cleaned_arteriole[5:15, 5:15, 20:30].all() and cleaned_venule[5:15, 5:15, 34:40].all()
+    assert int(stats["arteriole"]["removed_component_count"]) == 1
+    assert int(stats["venule"]["removed_component_count"]) == 1
+
+
 def test_vessel_mask_volume_settings_exist_with_historical_defaults():
     schema = default_schema()
     assert schema["large_vessel_min_component_volume_um3"].default == 200.0
@@ -185,3 +219,32 @@ def test_vessel_mask_volume_settings_are_not_skeleton_min_settings():
     assert schema["skeleton_min_component_percent"].section != "Vessel masks"
     assert schema["large_vessel_min_component_volume_um3"].section == "Vessel masks"
     assert schema["small_vessel_min_component_volume_um3"].section == "Vessel masks"
+
+
+def test_opposite_attached_distances_match_a_whole_volume_transform():
+    """The cleanup now reads each component's distance to the other mask at
+    its surface voxels; that minimum is what a whole-volume distance
+    transform gives, on anisotropic voxels too."""
+    from scipy.ndimage import distance_transform_edt, label
+
+    from haemolynx.graph.large_vessels import _component_distances_to_mask
+
+    rng = np.random.default_rng(3)
+    shape = (12, 20, 20)
+    zz, yy, xx = np.indices(shape)
+    mask = np.zeros(shape, dtype=bool)
+    other = np.zeros(shape, dtype=bool)
+    for target, count in ((mask, 6), (other, 3)):
+        for _ in range(count):
+            c = [rng.integers(0, s) for s in shape]
+            target |= (zz - c[0]) ** 2 + (yy - c[1]) ** 2 + (xx - c[2]) ** 2 <= int(rng.integers(1, 4)) ** 2
+    mask &= ~other
+    labels, count = label(mask, structure=np.ones((3, 3, 3)))
+    sampling = (2.0, 0.5, 0.5)
+
+    got = _component_distances_to_mask(labels, count, other, sampling_zyx=sampling)
+
+    reference = distance_transform_edt(~other, sampling=sampling)
+    for component in range(1, count + 1):
+        assert got[component] == pytest.approx(reference[labels == component].min())
+    assert np.isinf(_component_distances_to_mask(labels, count, np.zeros(shape, bool), sampling_zyx=sampling)[1:]).all()

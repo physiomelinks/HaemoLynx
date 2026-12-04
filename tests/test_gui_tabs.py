@@ -160,7 +160,6 @@ def test_the_haemodynamics_still_gets_its_whole_section():
         "do_pericyte_construction",
         "use_pericyte_mask_constriction",
         "viscosity_law",
-        "diameter_basis",
         "haematocrit",
         "diameter_by_branch_order",
         "pericyte_constriction_factor",
@@ -203,7 +202,7 @@ def test_the_whole_section_is_on_the_stage_that_hands_it_over():
     for name in retabbed_to_perturbations:
         assert owner[name] == "8. Perturbations", name
     for name in retabbed_to_haemodynamics:
-        assert owner[name] == "7. Haemodynamics", name
+        assert owner[name] == "6. Haemodynamics", name
 
 
 # --- the stages themselves ---------------------------------------------------
@@ -220,9 +219,9 @@ def test_the_tabs_are_the_pipeline_stages_in_order():
         "build_network",
         "assign_boundaries",
         "assign_diameters",
-        "post_process",
         "build_haemodynamic_model",
         "solve",
+        "post_process",
         "run_perturbations",
         "export_results",
     ]
@@ -249,10 +248,10 @@ def test_the_tabs_read_in_pipeline_order():
         "3. Graph",
         "4. Boundaries",
         "5. Diameters",
-        "6. Post processing",
-        "7. Haemodynamics",
+        "6. Haemodynamics",
         # `solve` renders its rows onto the haemodynamics tab rather than
         # opening one of its own.
+        "7. Post processing",
         "8. Perturbations",
         "9. Additional measurements",
         "10. Export",
@@ -382,33 +381,63 @@ def test_a_tab_carries_the_rows_for_its_settings():
     handling -- which runs at the start of `build_haemodynamic_model`.
     """
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
-    haemodynamics = tabs["7. Haemodynamics"]
+    haemodynamics = tabs["6. Haemodynamics"]
     assert {field.name for field in haemodynamics.fields} == {
         "run_haemodynamics",
         "viscosity_law",
+        "pries_viscosity_form",
         "haematocrit",
+        "red_cell_volume_fl",
         "inlet_p_bc",
         "outlet_p_bc",
         "do_equiv_resistance_calculation",
+        "haemodynamics_solver",
+        "equivalent_resistance_solver",
         "haematocrit_model",
         "haematocrit_junction_rule",
         "haematocrit_split_connector_length_um",
         "haematocrit_distribution_max_iterations",
         "haematocrit_distribution_tolerance",
-        "remove_disconnected_io_components_after_final_assignment",
         "boundary_handling",
+        "open_end_model",
+        "open_end_terminal_resistance_multiple",
+        "open_end_estimate_shear_weight",
+        "open_end_estimate_pressure_target_pa",
+        "open_end_estimate_shear_target_pa",
     }
 
 
-def test_diameter_basis_stays_on_the_diameters_tab():
-    """Which diameter a segmented vessel measures is a dataset property, not
-    a choice of blood model -- unlike viscosity_law/haematocrit, it stays
-    with the baseline diameter table."""
+def test_the_raw_image_and_its_stain_are_on_the_input_tab():
+    """What the raw image stains is a property of the dataset, set once with
+    the image on Input; the Diameters tab only says whether to measure from
+    it, and the stain chooses how."""
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
-    shown = {field.name for field in tabs["5. Diameters"].fields}
-    assert "diameter_basis" in shown
-    assert "viscosity_law" not in shown
-    assert "haematocrit" not in shown
+    on_input = {field.name for field in tabs["1. Input"].fields}
+    on_diameters = {field.name for field in tabs["5. Diameters"].fields}
+    for name in ("raw_image_path", "raw_image_channel", "raw_image_stain"):
+        assert name in on_input, name
+        assert name not in on_diameters, name
+    assert "measure_diameters_from_raw_image" in on_diameters
+    assert "diameter_basis" not in on_diameters
+    assert "viscosity_law" not in on_diameters
+    assert "haematocrit" not in on_diameters
+
+
+def test_the_segmentation_source_sits_with_the_segmented_image_on_input():
+    """What the segmented vessels are -- a plasma column or the wall, which
+    decides the form of the viscosity law every diameter the segmentation
+    gave is read through -- is a property of the dataset, set once on Input
+    right under the segmented image, not a Diameters or Haemodynamics knob."""
+    from haemolynx.gui.layout import TAB_BOXES
+
+    tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
+    on_input = [field.name for field in tabs["1. Input"].fields]
+    assert "segmentation_source" in on_input
+    assert on_input.index("input_path") < on_input.index("segmentation_source") < on_input.index("raw_image_path")
+    for title in ("5. Diameters", "6. Haemodynamics"):
+        assert "segmentation_source" not in {field.name for field in tabs[title].fields}, title
+    input_box = next(box for box in TAB_BOXES["segment"] if box.key == "segmented_input")
+    assert input_box.names.index("segmentation_source") == input_box.names.index("input_path") + 1
 
 
 def test_legacy_and_comparison_settings_are_not_on_the_diameters_tab():
@@ -493,7 +522,7 @@ def test_the_perturbations_tab_shows_only_the_always_on_run_settings():
 
 def test_supplied_values_reach_the_right_tab():
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA, {"inlet_p_bc": 1234.0})}
-    row = next(f for f in tabs["7. Haemodynamics"].fields if f.name == "inlet_p_bc")
+    row = next(f for f in tabs["6. Haemodynamics"].fields if f.name == "inlet_p_bc")
     assert row.value == 1234.0
 
 
@@ -550,6 +579,15 @@ def test_vessel_mask_settings_live_on_boundaries_not_graph():
     ) < boundaries.index("small_vessel_boundary_assignment_fast_mode")
 
 
+#: The size convention's rows (graph.vessel_classes_by_size), declared under
+#: Vessel masks as their alternative.
+SIZE_CONVENTION_ROWS = (
+    "classify_vessels_by_size",
+    "vessel_size_mid_min_diameter_um",
+    "vessel_size_wide_min_diameter_um",
+)
+
+
 def test_vessel_mask_fields_on_boundaries_declare_hide_when_unmet():
     """Every gated Vessel masks row is marked to hide, not merely grey out."""
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
@@ -557,8 +595,19 @@ def test_vessel_mask_fields_on_boundaries_declare_hide_when_unmet():
         if field.section != "Vessel masks":
             continue
         if field.name == "automated_vessel_assignment":
-            assert not field.hide_when_unmet
+            # Hides only under a synthetic network, which has no image for a mask.
+            assert field.hide_when_unmet
             assert field.is_visible({})
+            assert not field.is_visible({"network_source": "synthetic"})
+        elif field.name in SIZE_CONVENTION_ROWS:
+            # The masks' alternative: hidden while the masks are on.
+            assert field.hide_when_unmet, field.name
+            assert not field.is_visible(
+                {"automated_vessel_assignment": True, "classify_vessels_by_size": True}
+            ), field.name
+            assert field.is_visible(
+                {"automated_vessel_assignment": False, "classify_vessels_by_size": True}
+            ), field.name
         else:
             assert field.hide_when_unmet, field.name
             assert not field.is_visible({"automated_vessel_assignment": False}), field.name
@@ -571,7 +620,10 @@ def test_input_ilastik_fields_declare_hide_when_unmet():
 
     assert not fields["use_ilastik_segmentation"].hide_when_unmet
     assert fields["input_path"].hide_when_unmet
-    assert fields["ilastik_unsegmented_image_path"].hide_when_unmet
+    # The raw image hides only under a synthetic network (no image at all).
+    assert fields["raw_image_path"].hide_when_unmet
+    assert fields["raw_image_path"].is_visible({})
+    assert not fields["raw_image_path"].is_visible({"network_source": "synthetic"})
     assert fields["ilastik_classifier_path"].hide_when_unmet
     assert fields["ilastik_executable"].hide_when_unmet
     assert fields["ilastik_output_dir"].hide_when_unmet
@@ -580,7 +632,7 @@ def test_input_ilastik_fields_declare_hide_when_unmet():
 
     off = {"use_ilastik_segmentation": False}
     assert fields["input_path"].is_visible(off)
-    assert not fields["ilastik_unsegmented_image_path"].is_visible(off)
+    assert fields["raw_image_path"].is_visible(off)
     assert not fields["ilastik_classifier_path"].is_visible(off)
     assert not fields["ilastik_executable"].is_visible(off)
     assert not fields["ilastik_output_dir"].is_visible(off)
@@ -589,7 +641,7 @@ def test_input_ilastik_fields_declare_hide_when_unmet():
 
     on = {"use_ilastik_segmentation": True}
     assert not fields["input_path"].is_visible(on)
-    assert fields["ilastik_unsegmented_image_path"].is_visible(on)
+    assert fields["raw_image_path"].is_visible(on)
     assert fields["ilastik_classifier_path"].is_visible(on)
     assert fields["ilastik_executable"].is_visible(on)
     assert fields["ilastik_output_dir"].is_visible(on)
@@ -615,7 +667,10 @@ def test_segmentation_cleanup_fields_are_on_input_and_declare_hide_when_unmet():
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
     fields = {field.name: field for field in tabs["1. Input"].fields}
 
-    assert not fields["segmentation_cleanup"].hide_when_unmet
+    # The cleanup switch hides only under a synthetic network (no image to clean).
+    assert fields["segmentation_cleanup"].hide_when_unmet
+    assert fields["segmentation_cleanup"].is_visible({})
+    assert not fields["segmentation_cleanup"].is_visible({"network_source": "synthetic"})
 
     toggles_and_children = {
         "segmentation_cleanup_fill_cavities": (),
@@ -710,7 +765,9 @@ def test_thick_vessel_fields_on_skeletonise_declare_hide_when_unmet():
     assert "use_thick_vessel_skeletonisation" in fields
     assert not fields["use_thick_vessel_skeletonisation"].hide_when_unmet
     assert SCHEMA["use_thick_vessel_skeletonisation"].default is False
-    assert SCHEMA["use_thick_vessel_skeletonisation"].requires == ("do_skeletonize",)
+    # Graph building splits a loaded skeleton's thick vessels too
+    # (PLAN_bridging.md Phase 3), so the toggle needs no do_skeletonize.
+    assert SCHEMA["use_thick_vessel_skeletonisation"].requires == ()
 
     off = {"do_skeletonize": True, "use_thick_vessel_skeletonisation": False}
     on = {"do_skeletonize": True, "use_thick_vessel_skeletonisation": True}
@@ -725,7 +782,10 @@ def test_thick_vessel_fields_on_skeletonise_declare_hide_when_unmet():
 
 
 def test_cartwheel_hub_fields_on_graph_declare_hide_when_unmet():
-    """The cartwheel hub guard's own knobs hide until its toggle is on."""
+    """The cartwheel hub guard's own knob hides until its toggle is on; the two
+    direction-aware merging reads too stay on the Graph tab either way. Like
+    every Graph-tab row they need a segmented image, which both their readers
+    do: a synthetic network reads none of them."""
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
     fields = {field.name: field for field in tabs["3. Graph"].fields}
 
@@ -733,17 +793,20 @@ def test_cartwheel_hub_fields_on_graph_declare_hide_when_unmet():
     assert not fields["detect_cartwheel_hub_artifacts"].hide_when_unmet
     assert SCHEMA["detect_cartwheel_hub_artifacts"].default is False
 
-    off = {"detect_cartwheel_hub_artifacts": False}
-    on = {"detect_cartwheel_hub_artifacts": True}
-    for name in (
-        "cartwheel_hub_min_degree",
-        "cartwheel_hub_max_radial_dispersion",
-        "cartwheel_hub_tangent_length_um",
-    ):
-        assert fields[name].hide_when_unmet, name
-        assert SCHEMA[name].requires == ("detect_cartwheel_hub_artifacts",), name
-        assert not fields[name].is_visible(off), name
-        assert fields[name].is_visible(on), name
+    image = {"network_source": "segmented_image"}
+    off = {**image, "detect_cartwheel_hub_artifacts": False}
+    on = {**image, "detect_cartwheel_hub_artifacts": True}
+    guard_only = fields["cartwheel_hub_max_radial_dispersion"]
+    assert guard_only.hide_when_unmet
+    assert not guard_only.is_visible(off)
+    assert guard_only.is_visible(on)
+    for name in ("cartwheel_hub_min_degree", "cartwheel_hub_tangent_length_um"):
+        # Neither reader gates them: only the image both readers need.
+        assert SCHEMA[name].requires == ("network_source=segmented_image",), name
+        assert fields[name].is_visible(off) and fields[name].is_visible(on), name
+        for direction_aware in (False, True):
+            values = {**off, "cluster_collapse_method": "direction_aware" if direction_aware else "distance_only"}
+            assert fields[name].is_visible(values), (name, direction_aware)
 
 
 def test_perturbation_output_dir_field_on_perturbations_declares_hide_when_unmet():
@@ -785,19 +848,26 @@ def test_diameter_fields_on_diameters_declare_hide_when_unmet():
             assert SCHEMA[field.name].requires == ("!all_diams_const",), field.name
             assert not field.is_visible({"all_diams_const": True}), field.name
             assert field.is_visible({"all_diams_const": False}), field.name
-        elif field.name == "use_fwhm_edge_diameters":
+        elif field.name == "measure_diameters_from_raw_image":
             assert not field.is_visible({"run_haemodynamics": False}), field.name
             assert field.is_visible({"run_haemodynamics": True}), field.name
         elif field.name == "do_fwhm_measurement":
             assert not field.is_visible(
-                {"run_haemodynamics": True, "use_fwhm_edge_diameters": False}
+                {"run_haemodynamics": True, "measure_diameters_from_raw_image": False}
             ), field.name
             assert field.is_visible(
-                {"run_haemodynamics": True, "use_fwhm_edge_diameters": True}
+                {"run_haemodynamics": True, "measure_diameters_from_raw_image": True}
             ), field.name
+        elif field.name in ("fwhm_sample_spacing_along_edge_um", "fwhm_edge_diameter_aggregation"):
+            # The mask's widths read these too: shown with FWHM off, on any
+            # segmented image, and hidden for a synthetic network.
+            assert field.is_visible(
+                {"run_haemodynamics": True, "measure_diameters_from_raw_image": False}
+            ), field.name
+            assert not field.is_visible({"network_source": "synthetic"}), field.name
         elif field.name.startswith("fwhm_"):
             assert not field.is_visible(
-                {"run_haemodynamics": True, "use_fwhm_edge_diameters": False}
+                {"run_haemodynamics": True, "measure_diameters_from_raw_image": False}
             ), field.name
         elif "run_haemodynamics" in field.enabled_by:
             assert not field.is_visible({"run_haemodynamics": False}), field.name
@@ -809,8 +879,6 @@ _MEASUREMENT_3D_CHILDREN = (
     "cell_mask_h5_dataset_name",
     "measurement_3d_vessel_mask_path",
     "measurement_3d_vessel_mask_h5_dataset_name",
-    "measurement_3d_reference_image_path",
-    "measurement_3d_reference_h5_dataset_name",
 )
 
 
@@ -845,21 +913,25 @@ def test_measurement_3d_fields_on_export_declare_hide_when_unmet():
         if field.section in ("Statistics and measurements", "Connectivity/Network Analysis")
     }
 
-    assert not fields["measurement_3d_to_cell_mask"].hide_when_unmet
+    # Lined up with the run's image, so gone for a synthetic network
+    # (preflight refused it there after showing it); in view otherwise.
+    assert fields["measurement_3d_to_cell_mask"].hide_when_unmet
+    assert SCHEMA["measurement_3d_to_cell_mask"].requires == ("network_source=segmented_image",)
     assert fields["measurement_3d_to_cell_mask"].is_visible({})
+    assert not fields["measurement_3d_to_cell_mask"].is_visible({"network_source": "synthetic"})
     assert not fields["statistics"].hide_when_unmet
 
     # HDF5 files, so the dataset-name rows have a dataset to name and show too.
     h5_paths = {
         "cell_mask_path": "cells.h5",
         "measurement_3d_vessel_mask_path": "vessels.h5",
-        "measurement_3d_reference_image_path": "reference.h5",
     }
     off = {"measurement_3d_to_cell_mask": False, "statistics": False, **h5_paths}
     on = {"measurement_3d_to_cell_mask": True, "statistics": False, **h5_paths}
     for name in _MEASUREMENT_3D_CHILDREN:
         assert fields[name].hide_when_unmet, name
-        assert SCHEMA[name].requires == ("measurement_3d_to_cell_mask",), name
+        assert SCHEMA[name].requires[0] == "measurement_3d_to_cell_mask", name
+        assert all(gate.startswith("!use_pixel_classifier_") for gate in SCHEMA[name].requires[1:]), name
         assert not fields[name].is_visible(off), name
         assert fields[name].is_visible(on), name
 
@@ -879,21 +951,27 @@ def test_measurement_3d_fields_on_export_declare_hide_when_unmet():
     )
 
 
-def test_automated_assignment_documents_that_it_overrides_manual_methods():
+def test_the_masks_choose_inlets_outlets_only_while_that_switch_is_on():
+    """Large-vessel masks and choosing the inlets/outlets are separate switches.
+
+    automated_vessel_assignment used to lock the manual Inlet/Outlet methods
+    (``requires=("!automated_vessel_assignment",)``), so keeping the masks for
+    the large-vessel treatment meant never setting an inlet by hand.
+    """
     from haemolynx.gui.boundary_picking import AUTOMATED_OVERRIDES_MANUAL_NOTE
 
-    help_text = SCHEMA["automated_vessel_assignment"].help.lower()
-    assert "override" in help_text
-    assert "manual" in help_text
-    assert "override" in AUTOMATED_OVERRIDES_MANUAL_NOTE.lower()
-    assert "manual" in AUTOMATED_OVERRIDES_MANUAL_NOTE.lower()
-    assert SCHEMA["inlet_node_selection_method"].requires == (
-        "!automated_vessel_assignment",
-    )
-    assert SCHEMA["outlet_node_selection_method"].requires == (
-        "!automated_vessel_assignment",
-    )
-
+    note = AUTOMATED_OVERRIDES_MANUAL_NOTE.lower()
+    assert "override" in note and "manual" in note
+    assert "inlets outlets from vessel masks" in note
+    switch = SCHEMA["inlets_outlets_from_vessel_masks"]
+    assert switch.kind == "bool" and switch.default is True
+    # It reads the large masks, so it hides with them.
+    assert switch.requires == ("use_large_vessel_masks", "automated_vessel_assignment")
+    assert "inlets_outlets_from_vessel_masks" in SCHEMA["automated_vessel_assignment"].help
+    # The manual methods apply unless the masks choose: no `requires` can say
+    # that, so they carry none and preflight warns instead.
+    assert SCHEMA["inlet_node_selection_method"].requires == ()
+    assert SCHEMA["outlet_node_selection_method"].requires == ()
 
 @pytest.mark.parametrize("title", tab_titles())
 def test_every_tab_starts_with_a_number_so_the_order_is_visible(title):
@@ -906,7 +984,7 @@ def test_every_tab_starts_with_a_number_so_the_order_is_visible(title):
 
 def test_the_haemodynamics_tab_titles_its_blood_model_box_blood_model():
     """The viscosity/haematocrit rows are declared in "Diameters and
-    pericytes", but on "7. Haemodynamics" that name describes another tab."""
+    pericytes", but on "6. Haemodynamics" that name describes another tab."""
     from haemolynx.gui.tabs import section_box_title, tabs_for
 
     haemodynamics = next(t for t in tabs_for(SCHEMA) if t.stage.call == "build_haemodynamic_model")
@@ -946,6 +1024,6 @@ def test_the_3d_object_mask_measurement_comes_before_statistics():
     tabs = {tab.stage.title: tab for tab in tabs_for(SCHEMA)}
     measurements = [field.name for field in tabs["9. Additional measurements"].fields]
     assert measurements.index("measurement_3d_to_cell_mask") < measurements.index("statistics")
-    assert measurements.index("measurement_3d_reference_h5_dataset_name") < measurements.index(
+    assert measurements.index("measurement_3d_vessel_mask_h5_dataset_name") < measurements.index(
         "statistics"
     )

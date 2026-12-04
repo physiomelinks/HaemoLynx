@@ -7,8 +7,8 @@ settings steer each -- are :data:`haemolynx.pipeline.progress.STAGES`, which is
 also what a progress bar counts through; this module only turns them into tabs.
 
 The schema groups settings by *section*, which is close but not the same: a
-section can span stages (`Pipeline stages` holds the skeleton thresholds, the
-graph thresholds and the output prefix), and a stage can span sections
+section can span stages (`Pipeline stages` holds the skeleton thresholds and
+the graph thresholds), and a stage can span sections
 (`assign_boundaries` reads the boundary section plus toggles from elsewhere).
 So the split is declared rather than derived -- but it was *built* from which
 stage function actually reads which setting, and :mod:`tests.test_gui_tabs`
@@ -49,7 +49,7 @@ __all__ = [
 
 #: What the panel titles a section's group box on one tab, where the schema's
 #: section name reads wrong there. Keyed by (stage call, section) because a
-#: section's settings can be split across tabs: "7. Haemodynamics" shows the
+#: section's settings can be split across tabs: "6. Haemodynamics" shows the
 #: viscosity and haematocrit settings, which are declared in "Diameters and
 #: pericytes" -- a name that describes the Diameters tab, not these. Only the
 #: title changes; the section name is what settings, configs and
