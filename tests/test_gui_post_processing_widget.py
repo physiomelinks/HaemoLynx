@@ -2387,3 +2387,65 @@ def test_the_bridging_vessels_list_makes_its_bridge_a_vessel_and_records_it(make
     (decision,) = c.state.review_decisions
     assert decision.decision == "unbridged" and decision.kind == "bridges"
     assert (tmp_path / "run_bridges_review.csv").is_file()
+
+
+def test_vessel_count_and_showing_only_vessels_on_an_inlet_to_outlet_path(make_napari_viewer):
+    """The count reads the network on screen before and after a scan and a
+    prune; the checkbox hides the dead end 1 -> 5 without removing it."""
+    viewer = make_napari_viewer()
+    results = ResultLayers()
+    _apply_layers(viewer, results.stage_finished("build_network", network(_four_way_network())))
+    c = _post_processing_controls(
+        viewer, SimpleNamespace(value=""), results=lambda: results,
+        boundary_roles=lambda: {"inlet": (0,), "outlet": (4,)},
+        regenerate=lambda graph: None, running=lambda: False,
+    )
+    c.refresh()
+    assert c.vessel_count.text() == "6 vessels in the network; 5 on an inlet-to-outlet path."
+
+    c.on_path_check.setChecked(True)  # nothing scanned to recolour yet
+    assert not c.on_path_check.isChecked()
+    assert "Scan the network first" in c.status.text()
+
+    c.scan_button.click()
+    c.on_path_check.setChecked(True)
+    vessels = viewer.layers[VESSELS]
+    edge_index = np.asarray(vessels.features["edge_index"])
+    dead_end = edge_keys(c.state.graph).index((1, 5, 0))
+    alpha = np.asarray(vessels.edge_color)[:, 3]
+    assert (alpha[edge_index == dead_end] == 0).all()
+    assert (alpha[edge_index != dead_end] > 0).all()
+    assert c.state.graph.number_of_edges() == 6  # display only
+
+    c.on_path_check.setChecked(False)
+    assert (np.asarray(vessels.edge_color)[:, 3] > 0).all()
+
+    c.prune_button.click()
+    assert c.vessel_count.text() == "5 vessels in the network; 5 on an inlet-to-outlet path."
+
+
+def test_show_only_on_path_hides_a_vessel_to_an_open_end_prune_keeps(make_napari_viewer):
+    """The solve opened end 5: Prune keeps 1 -> 5 and finds nothing to prune,
+    while the path display hides it, counting designated inlets and outlets only."""
+    from haemolynx.haemodynamics import open_ends as oe
+
+    viewer = make_napari_viewer()
+    G = _four_way_network()
+    oe.keep_on_graph(G, oe.OpenEndConditions(model=oe.TERMINAL_RESISTANCE, to_outlet={5: 0.1}))
+    results = ResultLayers()
+    _apply_layers(viewer, results.stage_finished("build_network", network(G)))
+    c = _post_processing_controls(
+        viewer, SimpleNamespace(value=""), results=lambda: results,
+        boundary_roles=lambda: {"inlet": (0,), "outlet": (4,)},
+        regenerate=lambda graph: None, running=lambda: False,
+    )
+    c.scan_button.click()
+    assert c.vessel_count.text() == "6 vessels in the network; 5 on an inlet-to-outlet path."
+    c.on_path_check.setChecked(True)
+    vessels = viewer.layers[VESSELS]
+    edge_index = np.asarray(vessels.features["edge_index"])
+    dead_end = edge_keys(c.state.graph).index((1, 5, 0))
+    alpha = np.asarray(vessels.edge_color)[:, 3]
+    assert (alpha[edge_index == dead_end] == 0).all() and (alpha[edge_index != dead_end] > 0).all()
+    c.prune_button.click()
+    assert "Nothing to prune" in c.status.text()

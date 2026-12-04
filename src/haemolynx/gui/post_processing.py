@@ -141,6 +141,9 @@ __all__ = [
     "ALL_VESSELS_IN_VIEWER",
     "CONNECTIVITY_EXPORT_CHOICES",
     "INLET_TO_OUTLET_ONLY",
+    "hide_off_path",
+    "on_path_branch_ids",
+    "vessel_count_text",
     "default_connectivity_csv_path",
     "ADDED",
     "ADDED_NODES",
@@ -960,6 +963,57 @@ def default_connectivity_csv_path(values: Any) -> str:
 ALL_VESSELS_IN_VIEWER = "All vessels in the viewer"
 INLET_TO_OUTLET_ONLY = "Only vessels between an inlet and an outlet"
 CONNECTIVITY_EXPORT_CHOICES = (ALL_VESSELS_IN_VIEWER, INLET_TO_OUTLET_ONLY)
+
+
+def on_path_branch_ids(
+    graph: Any, inlets: Iterable[Any], outlets: Iterable[Any]
+) -> frozenset[int] | None:
+    """The branchIDs of the vessels on some path from a designated inlet to a
+    designated outlet (a vessel leaving the image is neither): the vessels the
+    connectivity CSV's :data:`INLET_TO_OUTLET_ONLY` lists, by the same rule.
+    None while *graph* has no inlet or no outlet."""
+    from haemolynx.graph.connectivity import inlet_to_outlet_vessels
+
+    inlets = [n for n in inlets if n in graph]
+    outlets = [n for n in outlets if n in graph]
+    if not inlets or not outlets:
+        return None
+    kept = inlet_to_outlet_vessels(graph, inlets, outlets)
+    return frozenset(i for i, key in enumerate(edge_keys(graph)) if key in kept)
+
+
+def vessel_count_text(total: int, on_path: Iterable[int] | None) -> str:
+    """The tab's vessel count: every vessel, and those on an inlet-to-outlet
+    path (*on_path*, None without an inlet or an outlet)."""
+    if on_path is None:
+        return f"{total:,} vessels in the network; no inlet or outlet to count a path between."
+    return f"{total:,} vessels in the network; {len(list(on_path)):,} on an inlet-to-outlet path."
+
+
+def hide_off_path(
+    colours: np.ndarray,
+    us: Sequence[Any],
+    vs: Sequence[Any],
+    keys: Sequence[Any],
+    on_path_edges: Iterable[Sequence[Any]],
+) -> np.ndarray:
+    """*colours* (n, 4) RGBA with every drawn segment made fully transparent
+    unless its vessel ``(u, v, key)`` (the layer's own columns, either way
+    round) is in *on_path_edges*: display only, the network is untouched.
+
+    Matched by the vessel's ends, not its branchID: the layer on screen may be
+    drawn from another graph than the one the tab edits (a loaded run draws its
+    whole network), and branchIDs count in each graph's own edge order."""
+    kept = set()
+    for u, v, k in on_path_edges:
+        kept.add((u, v, k))
+        kept.add((v, u, k))
+    colours = np.array(colours, dtype=float)
+    off = np.fromiter(
+        ((u, v, int(k)) not in kept for u, v, k in zip(us, vs, keys)), dtype=bool, count=len(colours)
+    )
+    colours[off, 3] = 0.0
+    return colours
 
 
 # --- Manual loop review ---------------------------------------------------------

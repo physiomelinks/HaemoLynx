@@ -13193,6 +13193,9 @@ def _post_processing_controls(
         INLET_TO_OUTLET_ONLY,
         default_connectivity_csv_path,
         describe_vessels,
+        hide_off_path,
+        on_path_branch_ids,
+        vessel_count_text,
         junction_label,
         junction_marker_layer,
         junction_table_rows,
@@ -13407,6 +13410,13 @@ def _post_processing_controls(
 
     prune_button = QPushButton("Prune disconnected and dead-end branches")
     prune_button.setToolTip(tips["prune"])
+    vessel_count = QLabel("")
+    vessel_count.setObjectName("haemolynx_post_processing_vessel_count")
+    vessel_count.setToolTip(tips["vessel_count"])
+    vessel_count.setWordWrap(True)
+    on_path_check = QCheckBox("Show only vessels on an inlet-to-outlet path")
+    on_path_check.setObjectName("haemolynx_post_processing_on_path_check")
+    on_path_check.setToolTip(tips["show_on_path"])
     # The connectivity export: built here, because it exports the network
     # this page edits, but placed on the Export tab with the run's other files.
     connectivity_box = QGroupBox("Network connectivity")
@@ -13672,7 +13682,9 @@ def _post_processing_controls(
     layout.addWidget(review_box)
     layout.addWidget(raw_box)
     layout.addWidget(edit_box)
+    layout.addWidget(vessel_count)
     layout.addWidget(prune_button)
+    layout.addWidget(on_path_check)
     layout.addWidget(QLabel("What was changed:"))
     layout.addWidget(log_box)
     layout.addWidget(undo_button)
@@ -13820,6 +13832,43 @@ def _post_processing_controls(
             return branch_ids_of(state.graph, state.graph.edges(list(state.scan.junctions), keys=True))
         return []
 
+    #: The last count's key and branchIDs on a path: recolour runs on every
+    #: click, and the path search need not.
+    on_path_cache: dict = {}
+
+    def update_vessel_count():
+        """Show the vessel count of the network on screen; return the branchIDs
+        on a path from a designated inlet to a designated outlet (None without
+        an inlet or an outlet), read as the connectivity export reads them."""
+        graph = graph_on_screen()
+        if graph is None:
+            vessel_count.setText("")
+            return None
+        roles = boundary_roles_with_edits(boundary_roles(), graph)
+        inlets = tuple(roles.get("inlet", ()) or ())
+        outlets = tuple(roles.get("outlet", ()) or ())
+        key = (id(graph), graph.number_of_nodes(), graph.number_of_edges(), inlets, outlets)
+        if on_path_cache.get("key") != key:
+            on_path_cache["key"] = key
+            on_path_cache["ids"] = on_path_branch_ids(graph, inlets, outlets)
+        on_path = on_path_cache["ids"]
+        vessel_count.setText(vessel_count_text(graph.number_of_edges(), on_path))
+        return on_path
+
+    def on_show_on_path(checked: bool) -> None:
+        if checked and state.scan is None:
+            on_path_check.setChecked(False)
+            status.setText("Scan the network first.")
+            return
+        vessels = layer(VESSELS)
+        drawn = _layer_features(vessels).get("edge_index", ()) if vessels is not None else ()
+        if checked and state.graph is not None and len(set(np.asarray(drawn).tolist())) != state.graph.number_of_edges():
+            # The viewer shows another network than the one this tab edits (a
+            # loaded run draws its whole network): draw the tab's, as an edit does.
+            redraw_network()
+            return
+        recolour()
+
     def recolour_rings() -> None:
         """The chosen item's (or junction's) ring cyan, the others magenta:
         in place, no rebuild."""
@@ -13838,6 +13887,7 @@ def _post_processing_controls(
         """Colour the vessels layer (and its tubes) by status, and the rings
         by which is chosen: cheap, no rebuild."""
         recolour_rings()
+        on_path = update_vessel_count()
         vessels = layer(VESSELS)
         if vessels is None or state.scan is None:
             return
@@ -13865,7 +13915,13 @@ def _post_processing_controls(
             added=added_vessel_ids(state.graph) if state.graph is not None else (),
             listed=listed_ids(),
         )
-        vessels.edge_color = status_colours(labels)
+        colours = status_colours(labels)
+        if on_path_check.isChecked() and on_path is not None and {"u", "v", "key"} <= set(features):
+            keys = edge_keys(graph_on_screen())
+            colours = hide_off_path(
+                colours, features["u"], features["v"], features["key"], (keys[i] for i in on_path)
+            )
+        vessels.edge_color = colours
         vessels.visible = True
         # A vessels layer drawn as tubes retints them on its own edge_color
         # event; retinting again rebuilds the whole mesh a second time.
@@ -14017,6 +14073,8 @@ def _post_processing_controls(
     def refresh_buttons() -> None:
         """Which of the two hand-over buttons applies now, and why."""
         busy = bool(running())
+        if not busy:
+            update_vessel_count()
         held = is_paused()
         pending = has_pending_edits(state.graph)
         regenerate_graph_button.setEnabled(not busy and pending)
@@ -16121,6 +16179,7 @@ def _post_processing_controls(
     loop_delete_button.clicked.connect(on_loop_delete)
     loop_keep_button.clicked.connect(on_loop_keep)
     prune_button.clicked.connect(on_prune)
+    on_path_check.toggled.connect(on_show_on_path)
     export_connectivity_button.clicked.connect(on_export_connectivity)
     connectivity_map_button.clicked.connect(on_connectivity_map)
     click_delete_button.clicked.connect(lambda: arm("delete"))
@@ -16225,6 +16284,8 @@ def _post_processing_controls(
         branch_ids=branch_ids,
         delete_ids_button=delete_ids_button,
         prune_button=prune_button,
+        vessel_count=vessel_count,
+        on_path_check=on_path_check,
         export_connectivity_button=export_connectivity_button,
         export_connectivity=export_connectivity,
         connectivity_box=connectivity_box,

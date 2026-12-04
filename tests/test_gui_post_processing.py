@@ -1595,3 +1595,92 @@ def test_the_bridge_cut_is_one_green_point_or_none():
     assert spec.data.tolist() == [[1.0, 2.0, 3.0]]
     assert spec.options["face_color"] == list(NEW_NODE_COLOUR)
     assert bridge_cut_layer(None).data.shape == (0, 3)
+
+
+# --- The vessel count and the inlet-to-outlet display ---------------------------
+
+from haemolynx.graph.connectivity import connectivity_rows  # noqa: E402
+from haemolynx.gui.post_processing import (  # noqa: E402
+    hide_off_path,
+    on_path_branch_ids,
+    vessel_count_text,
+)
+
+
+def _route_with_dead_end_and_island() -> nx.MultiGraph:
+    """Inlet 0 -> 1 -> outlet 2, a dead end 1 -> 3, and an island 4 - 5."""
+    G = nx.MultiGraph()
+    for u, v in [(0, 1), (1, 2), (1, 3), (4, 5)]:
+        G.add_edge(u, v, length=10.0)
+    return G
+
+
+def test_on_path_branch_ids_are_the_vessels_the_inlet_to_outlet_export_lists():
+    G = _route_with_dead_end_and_island()
+    keys = edge_keys(G)
+    on_path = on_path_branch_ids(G, [0], [2])
+    assert on_path == {keys.index((0, 1, 0)), keys.index((1, 2, 0))}
+    exported = connectivity_rows(G, [0], [2], only_inlet_to_outlet=True)
+    assert {int(row["Branch ID"]) for row in exported} == on_path
+
+
+def test_on_path_branch_ids_need_an_inlet_and_an_outlet_in_the_graph():
+    G = _route_with_dead_end_and_island()
+    assert on_path_branch_ids(G, [0], []) is None
+    assert on_path_branch_ids(G, [99], [2]) is None
+    # Inlet and outlet on different pieces: none on a path, not None.
+    assert on_path_branch_ids(G, [0], [5]) == frozenset()
+
+
+def test_vessel_count_text():
+    assert vessel_count_text(1029, {1, 2, 3}) == (
+        "1,029 vessels in the network; 3 on an inlet-to-outlet path."
+    )
+    assert vessel_count_text(4, None) == (
+        "4 vessels in the network; no inlet or outlet to count a path between."
+    )
+
+
+def test_hide_off_path_makes_only_off_path_segments_transparent():
+    colours = np.ones((4, 4))
+    us, vs, keys = [0, 0, 1, 2], [1, 1, 2, 3], [0, 0, 0, 0]
+    hidden = hide_off_path(colours, us, vs, keys, [(0, 1, 0), (3, 2, 0)])  # either way round
+    assert hidden[:, 3].tolist() == [1.0, 1.0, 0.0, 1.0]
+    assert hidden[:, :3].tolist() == colours[:, :3].tolist()
+    assert colours[2, 3] == 1.0  # the input is left alone
+    assert hide_off_path(np.ones((2, 4)), [0, 1], [1, 2], [0, 0], [])[:, 3].tolist() == [0.0, 0.0]
+
+
+def test_hide_off_path_reads_a_layer_drawn_from_another_graph():
+    """A loaded run draws its whole network while the tab edits the network
+    kept for flow, whose edge order differs: the on-path vessels are matched
+    by their ends, so the route stays and everything else goes."""
+    from haemolynx.gui.results import edge_polylines
+
+    drawn = nx.MultiGraph()
+    for u, v in [(4, 5), (1, 3), (6, 7), (1, 2), (0, 1), (8, 9)]:
+        drawn.add_edge(u, v, voxels=[(float(u), 0.0, 0.0), (float(v), 1.0, 0.0)])
+    tab = _route_with_dead_end_and_island()  # 0-1, 1-2, 1-3, 4-5 in another order
+    keys = edge_keys(tab)
+    on_path = on_path_branch_ids(tab, [0], [2])
+    _paths, identity = edge_polylines(drawn)
+    shown = hide_off_path(
+        np.ones((len(identity["u"]), 4)), identity["u"], identity["v"], identity["key"],
+        (keys[i] for i in on_path),
+    )[:, 3] > 0
+    kept = {frozenset((u, v)) for u, v, s in zip(identity["u"], identity["v"], shown) if s}
+    assert kept == {frozenset((0, 1)), frozenset((1, 2))}
+
+
+def test_on_path_branch_ids_leave_out_a_vessel_to_an_open_image_end():
+    """Prune keeps the dead end 1 -> 3 when the solve opened it; the path
+    display does not: only designated inlets and outlets count."""
+    from haemolynx.graph.post_processing import prune_disconnected_branches
+    from haemolynx.haemodynamics import open_ends as oe
+
+    G = _route_with_dead_end_and_island()
+    oe.keep_on_graph(G, oe.OpenEndConditions(model=oe.TERMINAL_RESISTANCE, to_outlet={3: 0.1}))
+    keys = edge_keys(G)
+    assert on_path_branch_ids(G, [0], [2]) == {keys.index((0, 1, 0)), keys.index((1, 2, 0))}
+    pruned, _stats = prune_disconnected_branches(G, [0], [2])
+    assert pruned.has_edge(1, 3)  # Prune itself unchanged

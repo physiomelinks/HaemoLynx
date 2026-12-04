@@ -967,6 +967,15 @@ POST_PROCESSING_TOOLTIPS: dict[str, str] = {
         "and dead-end branches, trees or loops reaching no outlet. Two vessels "
         "left meeting where one hung become one"
     ),
+    "vessel_count": (
+        "How many vessels the network on screen holds, and how many of them "
+        "lie on some path from an inlet to an outlet"
+    ),
+    "show_on_path": (
+        "Show only the vessels on a path from an inlet to an outlet; vessels "
+        "leaving the image do not count as either. Display only: nothing is "
+        "removed, and unticking shows them again"
+    ),
     "connectivity_choice": (
         "Which vessels the connectivity CSV lists: every vessel in the viewer, "
         "or only those on some inlet-to-outlet path (no dead ends or pieces cut "
