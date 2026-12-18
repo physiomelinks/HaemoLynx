@@ -25,6 +25,25 @@ Why a rule or default is what it is (benchmarks, grids, Stack A and Stack E numb
 
 ---
 
+## Design principles
+
+Harvey's five, in full in [`docs/notes/design_principles.md`](docs/notes/design_principles.md); weigh every
+change, review and proposal against them:
+
+1. **Rubbish in, rubbish out**: the segmentation must be near perfect and quick to correct (hence the built-in
+   classifier); the graph stages cannot make up for a poor mask.
+2. **Skeletonisation's known faults each have a remedy**: braids in large vessels (thick-vessel skeletonisation),
+   their width counted as their branches' length (zero-resistance bridges, no branch order); in small vessels
+   spurious loops (lumen loop checks), merged neighbours (guards), interior dead ends (facing-end joins). Every
+   common fault is searchable in Post processing.
+3. **Correct at the graph step**, not the skeletonisation step (fixed algorithms).
+4. **Everything visible**: every parameter shown in the canvas or Post processing, so a biologist can diagnose
+   and fix problems.
+5. **A lean panel**: seldom-changed settings nested and hidden; the GUI built for simple models, modular for
+   advanced users.
+
+---
+
 ## Development setup
 
 ```bash
