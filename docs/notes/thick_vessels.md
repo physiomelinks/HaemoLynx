@@ -2,6 +2,8 @@
 
 Moved verbatim out of CLAUDE.md on 2026-10-22 (commit before the move: 1a9c2ebc). These are design notes and dated measurements: what was measured, on what, and why a rule or default is what it is. They are history, not the contract, and are not kept up to date line by line; CLAUDE.md and the code are the current state.
 
+The design principles this area serves are in [design_principles.md](design_principles.md) (principle 2).
+
 ## preprocessing/thick_vessels.py
 
 **`preprocessing/thick_vessels.py`** — `use_thick_vessel_skeletonisation`: Lee thinning of the

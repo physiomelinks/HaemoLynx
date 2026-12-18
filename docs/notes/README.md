@@ -1,6 +1,6 @@
 # Design notes and measurement history
 
-CLAUDE.md is the contract: layout, conventions, rules, and what each module is for. This folder
+CLAUDE.md and `docs/agents/` are the contract: layout, conventions, rules, and what each module is for. This folder
 holds what used to sit beside it there: why a rule or default is what it is, the marked grids it
 was fitted on, the benchmarks, and the Stack A and Stack E numbers. Each file was moved verbatim
 out of CLAUDE.md on 2026-10-22. They are dated history and are not kept up to date line by line,
@@ -10,6 +10,7 @@ Add a new measurement history here (or to the matching `PLAN_*.md`), not to CLAU
 
 | File | Covers |
 |------|--------|
+| [design_principles.md](design_principles.md) | Harvey's five design principles (2026-12-19): the segmentation first, skeletonisation's known faults and their remedies, correct at the graph step, everything visible, a lean panel |
 | [inputs.md](inputs.md) | One raw image per run, optional raw image |
 | [vessel_masks_and_boundaries.md](vessel_masks_and_boundaries.md) | Mask loading, global masks, masks found by name, stumps, the hop fallback, mask switches, the Large/small tiers, boundary nodes after hand edits |
 | [downsample_and_crop.md](downsample_and_crop.md) | Downsample on import, binarising a crop |
