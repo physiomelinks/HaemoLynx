@@ -338,7 +338,8 @@ def test_every_count_of_the_topology_steps_in_words_is_the_real_one():
         "fifteen": 15, "sixteen": 16, "seventeen": 17,
     }
     root = Path(__file__).resolve().parents[1]
-    files = [*sorted((root / "src" / "haemolynx").rglob("*.py")), root / "CLAUDE.md"]
+    files = [*sorted((root / "src" / "haemolynx").rglob("*.py")), root / "CLAUDE.md",
+             *sorted((root / "docs" / "agents").glob("*.md"))]
     counts = {}
     for path in files:
         text = path.read_text(encoding="utf-8")
