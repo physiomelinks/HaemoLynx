@@ -234,8 +234,9 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
   point derivation and two plotly writers each answered that separately, and drew vessels in
   slightly different places; this is the one answer.
 - **`gui/boundary_picking.py`** — the four boundary roles' coordinate and volume settings as napari
-  Points and Shapes layers, and back. Pure, like the rest of `gui/` bar `_widget.py` and
-  `log_view.py` (the only two that touch Qt, and only inside functions): settings in,
+  Points and Shapes layers, and back. Pure, like the rest of `gui/` bar the modules that
+  touch Qt (`_widget.py`, `log_view.py`, `help_view.py`, `canvas_illumination.py`, `rotation_movie.py`, and
+  only inside functions): settings in,
   layer specs out, layer data in, settings out, nothing importing napari. `rectangle_from_box` and
   `box_from_rectangle` are exact inverses, which is what lets an edited layer *be* the setting.
 - **`gui/run_snapshot.py`** / **`gui/stage_checkpoints.py`** — save a finished run to a `.haemorun`

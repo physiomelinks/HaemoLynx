@@ -29,7 +29,8 @@ haemolynx/
 │   │                       #   glossary.py: every statistic's definition and unit (a new statistic needs a term)
 │   ├── optimisation/       # "Optimise settings": segmentation/graph search, FWHM search, ring-fit search
 │   ├── gui/                # napari plugin. Most modules are pure (settings in, layer specs out, no napari)
-│   │                       #   _widget.py (the panel) and log_view.py are the only ones touching Qt
+│   │                       #   _widget.py (the panel), log_view.py, help_view.py, canvas_illumination.py and
+│   │                       #   rotation_movie.py touch Qt, only inside functions
 │   │                       #   batch_run.py: a batch, no Qt; batch_run_cli.py: the one gui module allowed to print
 │   │                       #   setting_tooltips.py, chrome_tooltips.py: hover text
 │   │                       #   stage_help.py: one help page per tab (human-written)
