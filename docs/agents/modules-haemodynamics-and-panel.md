@@ -5,7 +5,7 @@ Agent reference, linked from `CLAUDE.md`. Read the section you need.
 ## Key modules (quick reference)
 
 Each entry says what a module is for and the rules a change to it must keep. Why a rule or
-default is what it is (the marked grids it was fitted on, benchmarks, Stack A and Stack E numbers)
+default is what it is (grids, benchmarks, dataset numbers)
 is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each heading below.
 **Keep entries here short:** a new measurement history goes in `docs/notes/` or the matching
 `PLAN_*.md`, not in this file.

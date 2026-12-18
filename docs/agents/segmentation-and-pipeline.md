@@ -16,8 +16,7 @@ Agent reference, linked from `CLAUDE.md`. Read the section you need.
 2. **Large arteriole/venule masks** — `use_ilastik_large_vessel_segmentation` (requires `use_large_vessel_masks=True`).
 3. **Small arteriole/venule masks** — `use_ilastik_small_vessel_segmentation` (requires `use_small_vessel_masks_for_boundary_assignment=True`).
 
-**The vessel masks are segmented from the run's raw image** (2026-10-24, Harvey;
-`PLAN_batch_run.md`). Each classifier gets its own channels of it -- `ilastik_arteriole_channels`,
+**The vessel masks are segmented from the run's raw image** (`PLAN_batch_run.md`). Each classifier gets its own channels of it -- `ilastik_arteriole_channels`,
 `ilastik_venule_channels` and the two `ilastik_small_*_channels`, counting from 0 like
 `raw_image_channel` -- kept separate, or the whole file when unset.
 - `io.ilastik.write_ilastik_channels` writes them, plane by plane, to
@@ -30,8 +29,7 @@ Agent reference, linked from `CLAUDE.md`. Read the section you need.
 
 Shared settings: `ilastik_output_dir`, `ilastik_output_suffix`. Every one of them is declared in `pipeline/schema.py`, with its prerequisites; `pipeline/checks.py` (`haemolynx.pipeline.preflight`) is what tells a user which required paths are missing before any work starts. Outputs are named `{image stem}_segmented` for the main image and `{image stem}_{large|small}_{arteriole|venule}_segmented` for the masks: the arteriole and venule classifiers are usually run on the one raw stack, and with one name the venule run overwrote the arteriole's (or, reusing existing output, read it back as its own).
 
-**The vessel label is named, and reuse is by provenance** (2026-10-22, `PLAN_dale_review_fixes.md`
-item 4, `io/ilastik.py`). Simple Segmentation numbers the labels 1 to N, so a two-label output is
+**The vessel label is named, and reuse is by provenance** (`io/ilastik.py`). Simple Segmentation numbers the labels 1 to N, so a two-label output is
 `{1, 2}` whichever is the vessel; it used to be read with its minority as vessel (inside out where
 vessels are the majority) and a one-class output as solid vessel. Each classifier now has its own
 label setting -- `ilastik_vessel_label`, `ilastik_arteriole_vessel_label`,
@@ -49,14 +47,13 @@ before this) is segmented again once. ilastik is run `--readonly` with `--output
 suffix (without it ilastik writes the project's saved format, HDF5 by default), and it names a
 multipage TIFF `.tiff` whatever it is asked for, which is where the runner looks: in a folder of
 its own (`io.ilastik.export_folder`), since the export is named after its input and, in the raw
-image's folder, was the raw image. Checked by hand
-on Windows with ilastik 1.4.1rc2 and Harvey's claudin project (2026-10-22). The generic loader
+image's folder, was the raw image. The generic loader
 still guesses the minority for a user-supplied mask of two labels, now with a warning once per
 label set (`io.load._warn_minority_guess`).
 
 Users may also supply **pre-segmented** masks only (no ilastik call) — typical for tutorial data and many tests.
 
-**The HaemoLynx classifier** (`haemolynx.classifier`, Harvey's request 2026-11-04) is the in-repo
+**The HaemoLynx classifier** (`haemolynx.classifier`) is the in-repo
 alternative to ilastik, trained in the panel: each classifier row's "Train..." opens
 `_widget._ClassifierTrainingWindow` (pure parts: `gui/classifier_training.py`), where painted labels
 train a random forest and only the plane in view is classified (`classifier.preview.LiveClassifier`).

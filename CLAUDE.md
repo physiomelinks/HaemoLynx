@@ -1,8 +1,8 @@
 # HaemoLynx — repository guide for AI assistants
 
-HaemoLynx turns 3D microvascular microscopy into **NetworkX graphs** with haemodynamic edge weights, VTK exports, and network statistics. The pipeline accepts **already-segmented** binary masks (TIFF/H5) or can **run segmentation in-repo via ilastik** (headless) when configured.
-
-**Segmentation is in scope.** HaemoLynx integrates ilastik for pixel classification inference on the main vessel volume and on optional large/small arteriole–venule channels. What stays **outside** this repo is **training** ilastik projects (`.ilp` classifiers): users train those manually in the [ilastik](https://www.ilastik.org/) GUI, then point the pipeline at the exported project and raw/unsegmented images.
+HaemoLynx turns 3D microvascular microscopy into **NetworkX graphs** with haemodynamic edge weights, VTK exports, and network statistics. The pipeline accepts **already-segmented** binary masks (TIFF/H5) or segments the raw image itself: with
+HaemoLynx's own pixel classifier, trained in the panel, or with ilastik run headless on a project the user
+trained in the [ilastik](https://www.ilastik.org/) GUI (training ilastik projects stays outside this repo).
 
 ---
 
@@ -89,7 +89,7 @@ The short form; each rule in full, with the functions to use, is in `docs/agents
   `requires`, a tooltip in `gui/setting_tooltips.py` (at most 35 words) and `advanced=True` unless most runs change
   it. Renamed values keep old configs loading through `value_aliases` / `replaces`.
 - **Generated configs** `examples/*_config.yaml` come from `examples/regenerate_configs.py`, never by hand.
-- **Input contract**: binary vessel masks at skeletonization; classifier training is always manual.
+- **Input contract**: binary vessel masks at skeletonization; classifier training is always manual (labels painted by a person).
 - **Axis order**: arrays are `(z, y, x)`; loaders take `axis_order` and runs pass `io.axis_order_for_run(settings)`.
 - **Voxel sizes**: metadata is `(x, y, z)`, array spacing `(z, y, x)`; convert once with
   `io.voxel_size_zyx_from_xyz`. Graph `pos` and `voxels` are microns (`scale=(1,1,1)`); images and masks take

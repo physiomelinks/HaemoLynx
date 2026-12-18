@@ -5,7 +5,7 @@ Agent reference, linked from `CLAUDE.md`. Read the section you need.
 ## Key modules (quick reference)
 
 Each entry says what a module is for and the rules a change to it must keep. Why a rule or
-default is what it is (the marked grids it was fitted on, benchmarks, Stack A and Stack E numbers)
+default is what it is (grids, benchmarks, dataset numbers)
 is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each heading below.
 **Keep entries here short:** a new measurement history goes in `docs/notes/` or the matching
 `PLAN_*.md`, not in this file.
@@ -35,7 +35,7 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
     chose keeps its role; loading a config or `.haemorun` never searches; nothing searches
     outside the panel.
 - **Vessel classes by size** (`graph/vessel_size_classes.py`, `classify_vessels_by_size`, Harvey's
-  convention 2026-10-27; `docs/notes/vessel_masks_and_boundaries.md`) — with no masks, each vessel
+  convention; `docs/notes/vessel_masks_and_boundaries.md`) — with no masks, each vessel
   is classed wide, mid or narrow by its measured width against two thresholds the run states (no
   default). It rides on the global masks' tags and `Unknown_*` labels, so every capillary reader acts
   on the narrow class, but every output names the classes by their widths (`size_class_title`,
@@ -78,7 +78,7 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
   greying all ask these, **never the raw flags** (`tests/test_vessel_mask_switches.py`). What reads
   a role's own files (loading, ilastik, the file checks, batch matching, the panel's mask search)
   asks `vessel_mask_files_in_use` instead: the split below puts the small masks in use with no files.
-- **Large masks split by width** (`io/vessel_mask_split.py`, Harvey's request 2026-11-02) — with
+- **Large masks split by width** (`io/vessel_mask_split.py`) — with
   only large masks given, `split_large_vessel_masks_by_diameter` (shown only while the small-mask
   switch is off; `graph.small_vessel_masks_split_from_large`) cuts each into the part where a ball
   `large_vessel_mask_split_diameter_um` wide fits **in the run's segmentation**, centred in the
@@ -157,9 +157,8 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
   never where that cuts vessels off), loops inside one lumen, short loops, doubled stretches
   (`graph/doubled_stretches.py`: rewired, never deleted whole, bridges never touched; with
   `lumen_cleanup_guard_rejoins`, on, a rejoin makes no join that would close a loop inside one
-  lumen, as the pair rewire never does: `_join_closes_loop_in_one_lumen`). Harvey turned both on
-  (2026-10-26) though they failed `PLAN_clean_graph.md`'s kill criteria on Stack A (more loops round
-  holes over 10 um, a few more dead ends); off is the clean-up as it was. Then dangling bridges,
+  lumen, as the pair rewire never does: `_join_closes_loop_in_one_lumen`). Both are on (Harvey's
+  choice; why: `docs/notes/graph_building.md`); off is the clean-up as it was. Then dangling bridges,
   the stub prune. What only the wider
   of two vessels sees as doubled is listed, not resolved ("Stretches doubled in one lumen",
   `network_review.find_doubled_stretches`). `lumen_cleanup` builds
@@ -267,9 +266,8 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
   (E1: a wall ring round the chain, and whose), `inside_walls` (E2: walls enclosing a point, a
   lumen shared with another centreline), `walls_ahead` (E3: the walls running on past the tip)
   and `route_ahead` (E4: the walls followed round the vessel's turns, a tracker) measure only, a
-  window at a time. Nothing reads them, not even the census or the review lists: Harvey's grids
-  DR1 and DR2 gave none at 90% (the marks follow shape, not the stain), and he closed the plan
-  without carrying them further (2026-10-25).
+  window at a time. Nothing reads them, not even the census or the review lists: no measure reached 90%
+  on Harvey's grids (`docs/notes/dead_ends_and_open_ends.md`).
 - **Flow states** — the solve writes `graph.FLOW_STATE` (`solved`, `blind_end`, `closed_end`,
   `no_boundary`) beside `FLOW_SOLVED`. `blind_end` and `closed_end` flows and drops are exactly 0:
   **call `graph.zero_flows_behind_dead_ends` after any new `set_edge_flows` on a marked graph.**
@@ -322,14 +320,12 @@ is in [`docs/notes/`](docs/notes/README.md), one file per area, named in each he
   wall are drawn on to it (`join_dead_ends_at_walls`), forks are bridged (`bridge_forks`), centreline ends are
   extended through the segmentation (`thick_vessel_extend_centreline_ends`, on, not yet checked on
   a fresh grid), and blind vessels beyond a bridge the stub prune would take go with it. A vessel
-  carrying on from a thick centreline's end is bridged like any other: the taper rule that left it
-  as vessel failed its fresh grid P (Harvey, 2026-10-25) and was dropped (Stack A: 12 more bridges,
-  network resistance -10%); the wall join and the fork
-  rule beat marking all one way there (`docs/notes/thick_vessels.md`). The clean-up still leaves an
+  carrying on from a thick centreline's end is bridged like any other (the taper rule that
+  left it as vessel failed its fresh grid and was dropped; `docs/notes/thick_vessels.md`). The clean-up still leaves an
   edge marked `THICK_TAPER` (a graph saved before) alone as it does a bridge. Bridges
   are not measured (the widest diameter at their ends, `diameter_source="bridge"`), get no branch
   order, and statistics contract them (`contract_bridges`).
-- **`graph/junction_bridges.py`** (`junction_bridges`, off; Harvey's request 2026-11-04) — at every
+- **`graph/junction_bridges.py`** (`junction_bridges`, off) — at every
   junction no bridge meets and no recorded thick lumen holds, each vessel under `NARROWER_THAN`
   (0.8) of the widest there is cut as far along it as the widest's radius, the stretch an
   `IS_ZERO_RESISTANCE` bridge marked `JUNCTION_BRIDGE` that keeps its vessel's mask tags. Drawn from

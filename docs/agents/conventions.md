@@ -108,8 +108,7 @@ Agent reference, linked from `CLAUDE.md`. Read the section you need.
   - `viscosity_law="capillary_power_law"` is the earlier law, kept for comparison (raises
     `haemodynamics.PlaceholderViscosityWarning` between 7 and 100 µm); `"constant"` is plasma
     everywhere, for separating geometry from viscosity.
-  - The in vitro form was wrong until 2026-10-13 (it used the in vivo `μ₀.₄₅`): plasma-column runs
-    before then overstate capillary resistance, 3.4× at 5 µm. The ratios between the laws are in
+  - The ratios between the laws, and the in vitro form's earlier error, are in
     `docs/notes/diameters_and_haemodynamics.md`.
 - **Skeletonization** — use `skimage.morphology.skeletonize(..., method="lee")` via
   `preprocessing.skeletonize_volume`, not deprecated `skeletonize_3d`. Both loaders skeletonize

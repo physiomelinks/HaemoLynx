@@ -26,6 +26,5 @@ against the user's own judgement:
 6. **Before relying on a rule, check it on a fresh grid** it was not fitted on. Turn each kind of
    case the marks revealed into a synthetic fixture, so the tests pin it.
 
-The first grid was the Stack A loop review (`outputs/loop_review/`, 2026-10-08). Hole size, the
-measure assumed, did not separate the user's marks. Whether a gap lies inside the loop and the
-loop runs through the mask did.
+Example: on the first grid (loops), hole size, the measure assumed, did not separate the marks;
+whether a gap lies inside the loop and the loop runs through the mask did.
