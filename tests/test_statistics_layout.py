@@ -72,6 +72,20 @@ def test_a_corner_of_three_axes_is_not_flat():
     assert compute_junction_shape(G)["Junction Angle Sum Median (degrees)"] == pytest.approx(270.0, abs=1e-6)
 
 
+def test_a_bend_at_the_node_does_not_widen_the_junction():
+    """Two vessels leave 40 degrees apart, each stepping 2 um sideways right
+    at the node first, as a skeleton's centreline does where vessels merge.
+    The junction's smallest angle is their 40 degrees, not the wider one the
+    step at the node gives."""
+    c = np.array([50.0, 50.0, 50.0])
+    half = math.radians(20.0)
+    left = [c, c + (0, 0, -2), c + (0, 0, -2) + 30 * np.array([0, math.cos(half), -math.sin(half)])]
+    right = [c, c + (0, 0, 2), c + (0, 0, 2) + 30 * np.array([0, math.cos(half), math.sin(half)])]
+    G = _network([left, right, [c, c + (0, -30, 0)]])
+    (smallest, _middle, _largest), = junction_angle_triples(G)
+    assert smallest == pytest.approx(40.0, abs=1.0)
+
+
 def test_a_vessel_is_read_along_its_first_microns_not_its_chord():
     """It leaves along x and turns after 10 um: read 8 um out, it runs along x."""
     c = np.array([50.0, 50.0, 50.0])

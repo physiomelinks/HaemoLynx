@@ -214,6 +214,20 @@ def _iter_parent_daughter_junctions(
         yield node, labelled[parent_i], daughter_items
 
 
+JUNCTION_SKIP_UM = 5.0
+
+
+def junction_skip_um(reach_um: float, vessel_length_um: float) -> float:
+    """How far from the node a direction read *reach_um* along a vessel of
+    *vessel_length_um* starts: halfway to that point (halfway along a vessel
+    shorter than it), and at most :data:`JUNCTION_SKIP_UM` microns out.
+
+    Where vessels merge, the skeleton puts the node into the fork and its
+    centrelines bend sideways there, so a direction read from the node itself
+    comes out too wide."""
+    return max(0.0, min(JUNCTION_SKIP_UM, reach_um / 2.0, vessel_length_um / 2.0))
+
+
 def _point_along_polyline(
     points: np.ndarray, distance_um: float
 ) -> Optional[np.ndarray]:
@@ -248,7 +262,8 @@ def _outgoing_unit_tangent(
     data: dict,
     tangent_length_um: float,
 ) -> Optional[np.ndarray]:
-    """Unit vector leaving ``node`` along this edge's local centreline."""
+    """Unit vector leaving ``node`` along this edge's local centreline: from
+    :func:`junction_skip_um` along it to ``tangent_length_um`` along it."""
     try:
         points = edge_polyline(G, u, v, data)
     except (TypeError, ValueError):
@@ -259,10 +274,12 @@ def _outgoing_unit_tangent(
         path = points[::-1]
     else:
         return None
+    skip = junction_skip_um(tangent_length_um, float(cumulative_lengths(path)[-1]))
+    start = path[0] if skip <= 0.0 else _point_along_polyline(path, skip)
     dest = _point_along_polyline(path, tangent_length_um)
-    if dest is None:
+    if start is None or dest is None:
         return None
-    vec = np.asarray(dest, dtype=float) - np.asarray(path[0], dtype=float)
+    vec = np.asarray(dest, dtype=float) - np.asarray(start, dtype=float)
     norm = float(np.linalg.norm(vec))
     if norm <= 0.0:
         return None
