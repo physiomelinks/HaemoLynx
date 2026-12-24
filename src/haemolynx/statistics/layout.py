@@ -6,7 +6,8 @@ Three measures of the statistics CSV (``PLAN_synthetic_physiology.md``; Harvey,
 
 - **Junction shape** (:func:`compute_junction_shape`): at every junction of
   three vessels, the three angles between them, each vessel's direction read
-  :data:`JUNCTION_DIRECTION_REACH_UM` along its centreline from the node. A
+  to :data:`JUNCTION_DIRECTION_REACH_UM` along its centreline, starting halfway
+  there (:func:`~.bifurcation.junction_skip_um`) past the bend at the node. A
   wide, flat Y has a smallest angle near 120 degrees and angles summing to 360;
   two vessels leaving a node together make an acute pair
   (:data:`ACUTE_JUNCTION_DEG`).
@@ -19,8 +20,9 @@ Three measures of the statistics CSV (``PLAN_synthetic_physiology.md``; Harvey,
   Clark-Evans ratio of their positions: 1 at random, above 1 evenly spaced,
   below 1 bunched).
 
-On Stack A's run the junctions are wide and flat (smallest angle median 97
-degrees, 1% acute, sum 356), 4.8% of the box lies beyond 50 um of a capillary
+On Stack A's run, read from the node itself before the read started past it,
+the junctions are wide and flat (smallest angle median 97 degrees, 1% acute,
+sum 356), 4.8% of the box lies beyond 50 um of a capillary
 and its columns are evenly spread (Clark-Evans 0.90); the synthetic networks
 of grid D1d were not (``docs/notes/synthetic.md``).
 """
@@ -37,6 +39,7 @@ from haemolynx.geometry import resample_at_step
 from haemolynx.visualization.geometry import edge_polyline
 
 from ._sampling import REPRODUCIBILITY_SEED
+from .bifurcation import junction_skip_um
 
 #: How far along each vessel from the node its direction is read, in microns:
 #: past a centreline's last voxel of wobble at the node, short of its bend.
@@ -80,11 +83,12 @@ def _polyline(G, u, v, data) -> Optional[np.ndarray]:
 
 
 def _direction(points: np.ndarray, reach_um: float) -> Optional[np.ndarray]:
-    """The unit direction from *points*' first point to the point *reach_um*
-    along it (its last, when it is shorter)."""
+    """The unit direction from :func:`~.bifurcation.junction_skip_um` along
+    *points* to the point *reach_um* along it (its last, when it is shorter)."""
     dense = resample_at_step(points, 1.0)
     k = min(len(dense) - 1, max(1, int(round(reach_um))))
-    step = dense[k] - dense[0]
+    start = max(0, min(k - 1, int(round(junction_skip_um(reach_um, len(dense) - 1)))))
+    step = dense[k] - dense[start]
     norm = float(np.linalg.norm(step))
     return step / norm if norm > 1e-9 else None
 

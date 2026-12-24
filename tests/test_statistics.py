@@ -32,6 +32,7 @@ from haemolynx.statistics import (
     compute_k_core_structure,
     export_branch_order_statistics_to_csv,
 )
+from haemolynx.statistics.bifurcation import junction_skip_um
 from haemolynx.statistics.shape import box_counting_fractal_dimension
 
 
@@ -1311,6 +1312,54 @@ def test_daughter_daughter_angle_is_between_the_two_daughters_not_the_parent():
 
     assert result["Daughter-Daughter Angle Sample Count"] == 1
     assert result["Mean Daughter-Daughter Angle (degrees)"] == pytest.approx(90.0, abs=1e-9)
+
+
+def _daughter_with_bend_at_the_node(G, node, end, direction, sideways, branch_order):
+    """A daughter whose centreline first steps 2 um sideways off the node, as
+    a skeleton's does where two vessels merge, then runs straight for 30 um
+    along *direction*."""
+    start = np.asarray(G.nodes[node]["pos"], dtype=float)
+    bend = start + 2.0 * np.asarray(sideways, dtype=float)
+    far = bend + 30.0 * np.asarray(direction, dtype=float)
+    G.add_node(end, pos=tuple(far))
+    G.add_edge(
+        node,
+        end,
+        key=0,
+        branch_order=branch_order,
+        length=2.0 + 30.0,
+        voxels=[tuple(start), tuple(bend), tuple(far)],
+    )
+
+
+def test_daughter_daughter_angle_is_read_past_the_bend_at_the_node():
+    """Two daughters leave the parent 40 degrees apart, but each centreline
+    bends 2 um sideways right at the node, as a skeleton does where two
+    vessels merge. The angle is the 40 degrees of their straight runs, not
+    the wider one the bend at the node gives."""
+    half = math.radians(20.0)
+    G = nx.MultiGraph()
+    G.add_node(0, pos=(0.0, -30.0, 0.0))
+    G.add_node(1, pos=(0.0, 0.0, 0.0))
+    _straight_edge(G, 0, 1, "B01")
+    _daughter_with_bend_at_the_node(
+        G, 1, 2, (0.0, math.cos(half), -math.sin(half)), (0.0, 0.0, -1.0), "B02"
+    )
+    _daughter_with_bend_at_the_node(
+        G, 1, 3, (0.0, math.cos(half), math.sin(half)), (0.0, 0.0, 1.0), "B02"
+    )
+
+    result = compute_daughter_daughter_angles(G)
+
+    assert result["Daughter-Daughter Angle Sample Count"] == 1
+    assert result["Mean Daughter-Daughter Angle (degrees)"] == pytest.approx(40.0, abs=1.0)
+
+
+def test_junction_skip_um_caps_at_five_and_halves_on_short_vessels():
+    assert junction_skip_um(10.0, 30.0) == pytest.approx(5.0)
+    assert junction_skip_um(8.0, 30.0) == pytest.approx(4.0)
+    assert junction_skip_um(10.0, 4.0) == pytest.approx(2.0)
+    assert junction_skip_um(10.0, 0.0) == pytest.approx(0.0)
 
 
 def test_daughter_daughter_angle_needs_at_least_two_daughters():

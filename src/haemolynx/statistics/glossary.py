@@ -208,7 +208,7 @@ _add(T, "Fractal Dimension (Node Positions)", "dimensionless", "Box-counting dim
 _add(T, "Fractal Dimension (Centreline)", "dimensionless", "Box-counting dimension of points every 1 um along every vessel's centreline, the usual vascular measure.")
 _add(T, "Fractal Dimension (Node Positions | Centreline) R^2", "dimensionless", "R^2 of the log-log fit the dimension is the slope of; low means the network does not scale over the box sizes fitted.", pattern=r"Fractal Dimension \((Node Positions|Centreline)\) R\^2")
 _add(T, "Fractal Dimension (Node Positions | Centreline) Box Sizes (microns)", "um", "The smallest and largest box edge the dimension was fitted over (from twice the sampling step to half the network's extent, while at least 10 boxes are occupied).", pattern=r"Fractal Dimension \((Node Positions|Centreline)\) Box Sizes \(microns\)")
-_add(T, "Mean Daughter-Daughter Angle (degrees)", "degrees", "The mean angle between each pair of daughter vessels at a junction with a unique parent, along their tangents over the first 10 um.")
+_add(T, "Mean Daughter-Daughter Angle (degrees)", "degrees", "The mean angle between each pair of daughter vessels at a junction with a unique parent, along their tangents from 5 to 10 um out (past the bend a skeleton's centrelines make at the node).")
 _add(T, "Daughter-Daughter Angle Sample Count", "count", "Daughter pairs measured.")
 
 # -- Density ------------------------------------------------------------------
@@ -299,7 +299,7 @@ _add(T, "Flowing Over All Median Intercapillary Distance", "dimensionless", "The
 
 # -- Junction shape -----------------------------------------------------------
 T = "Junction shape"
-_add(T, "Three-Vessel Junctions Measured", "count", "Junctions where exactly three vessel ends meet, each vessel's direction read 8 um along its centreline from the node.")
+_add(T, "Three-Vessel Junctions Measured", "count", "Junctions where exactly three vessel ends meet, each vessel's direction read from 4 to 8 um along its centreline (past the bend at the node).")
 _add(T, "Junctions of Four or More Vessels", "count", "Junctions of four or more vessel ends, not measured.")
 _add(T, "Junction Smallest Angle Median (degrees)", "degrees", "The median over three-vessel junctions of the smallest of the three angles between its vessels: 120 for a symmetric Y, near 0 where two vessels leave together.")
 _add(T, "Junction Smallest Angle 25th Percentile (degrees)", "degrees", "The 25th percentile of the same smallest angle.")

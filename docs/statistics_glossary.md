@@ -65,7 +65,7 @@ names it lists.
 | Fractal Dimension (Centreline) | dimensionless | Box-counting dimension of points every 1 um along every vessel's centreline, the usual vascular measure. |
 | Fractal Dimension (Node Positions | Centreline) R^2 | dimensionless | R^2 of the log-log fit the dimension is the slope of; low means the network does not scale over the box sizes fitted. |
 | Fractal Dimension (Node Positions | Centreline) Box Sizes (microns) | um | The smallest and largest box edge the dimension was fitted over (from twice the sampling step to half the network's extent, while at least 10 boxes are occupied). |
-| Mean Daughter-Daughter Angle (degrees) | degrees | The mean angle between each pair of daughter vessels at a junction with a unique parent, along their tangents over the first 10 um. |
+| Mean Daughter-Daughter Angle (degrees) | degrees | The mean angle between each pair of daughter vessels at a junction with a unique parent, along their tangents from 5 to 10 um out (past the bend a skeleton's centrelines make at the node). |
 | Daughter-Daughter Angle Sample Count | count | Daughter pairs measured. |
 
 ## Density and volume
@@ -168,7 +168,7 @@ names it lists.
 
 | Statistic | Unit | Definition |
 |---|---|---|
-| Three-Vessel Junctions Measured | count | Junctions where exactly three vessel ends meet, each vessel's direction read 8 um along its centreline from the node. |
+| Three-Vessel Junctions Measured | count | Junctions where exactly three vessel ends meet, each vessel's direction read from 4 to 8 um along its centreline (past the bend at the node). |
 | Junctions of Four or More Vessels | count | Junctions of four or more vessel ends, not measured. |
 | Junction Smallest Angle Median (degrees) | degrees | The median over three-vessel junctions of the smallest of the three angles between its vessels: 120 for a symmetric Y, near 0 where two vessels leave together. |
 | Junction Smallest Angle 25th Percentile (degrees) | degrees | The 25th percentile of the same smallest angle. |
