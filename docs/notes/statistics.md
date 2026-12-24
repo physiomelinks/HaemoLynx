@@ -139,3 +139,29 @@ Stack A's run: junction smallest angle median 97 degrees, 1.2% acute, angles sum
 0.5% of the box beyond 50 um of a vessel, 90th percentile 34.7 um; columns 21% of the length,
 Clark-Evans 0.90. The three cost 0.6 s together on it. The vessel classes gained their 90th
 percentile tortuosity beside the mean and median.
+
+## Junction angles read past the node (2026-12-17)
+
+Against Y-shaped masks of known angle (`tests/integration/test_junction_angle_phantoms.py`, a
+parent of 3 um radius and daughters of 2.55 um at the defaults), the angles read from the node
+itself came out wide wherever the daughters leave close together: where vessels merge, the
+skeleton puts the node into the fork (5 um for the 40 degree Y, 2 for 60, none for 120) and
+its centrelines bend sideways there. Every
+vessel's direction now starts halfway to the point it is read to, at most 5 um out
+(`statistics.bifurcation.junction_skip_um`): 5 to 10 um for the emergence and daughter-daughter
+angles, 4 to 8 um for the junction shape.
+
+| True angle | Daughter-daughter, from the node | Now | Smallest junction angle, from the node | Now |
+|---|---|---|---|---|
+| 40 | 59.6 | 37.6 | 65.1 | 42.8 |
+| 60 | 71.3 | 58.2 | 75.9 | 64.3 |
+| 90 | 98.1 | 89.0 | 100.3 | 90.4 |
+| 120 | 117.5 | 120.1 | 116.9 | 116.2 |
+
+The 40 degree Y's two emergence angles (20 each) read 31.5 and 28.0 from the node, 19.6 and 18.0
+now. Reading 5 to 15 um would be closer still (within 2.6 degrees for the daughter-daughter angle
+on these four) but reaches past a bend 10 um out, which `tests/test_statistics_layout.py` keeps
+the junction shape short of. On the Nerve crop at the panel's defaults (62 junctions of three)
+the junction smallest angle median went from 95.7 to 83.7 degrees and the acute share from 0 to
+0.05; Stack A's 97 degrees (2026-10-25, above) was read from the node and has not been read
+again.
