@@ -239,8 +239,9 @@ def test_the_trees_take_the_templates_fine_turn_and_keep_their_length(run_templa
     org = run_template.organisation
     assert org.tree_curvature_by_vessel_deg and org.tree_fine_curvature_deg is not None
     wobbly = replace(run_template, organisation=replace(org, tree_fine_curvature_deg=org.tree_fine_curvature_deg + 25.0))
+    turns = [np.median(_tree_turns(generate_network(wobbly, seed=seed), 2.0)) for seed in range(1, 6)]
+    assert np.median(turns) == pytest.approx(wobbly.organisation.tree_fine_curvature_deg, rel=0.08)
     G = generate_network(wobbly, seed=1)
-    assert np.median(_tree_turns(G, 2.0)) == pytest.approx(wobbly.organisation.tree_fine_curvature_deg, rel=0.08)
     smooth = generate_network(replace(wobbly, organisation=replace(org, tree_fine_curvature_deg=None)), seed=1)
     tree_length = lambda H: sum(d["length"] for *_e, d in H.edges(data=True) if d.get(SYNTHETIC_CLASS) != "capillary")  # noqa: E731
     # The bows are drawn shorter by what the wobble adds: the trees keep their length.
